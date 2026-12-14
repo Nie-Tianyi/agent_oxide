@@ -1200,32 +1200,32 @@ mod tests {
         );
     }
 
+    struct FailingClient;
+    impl LLMClient for FailingClient {
+        async fn generate(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::StreamingNotSupported)
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<
+            futures_util::stream::BoxStream<
+                'static,
+                Result<crate::provider::StreamChunk, ProviderError>,
+            >,
+            ProviderError,
+        > {
+            panic!("FailingClient::stream should not be called");
+        }
+    }
+
     #[tokio::test]
     async fn test_macro_compact_failure_preserves_old_summary() {
         // A client that always fails — compaction must not remove the
         // previous summary when the new one cannot be produced.
-        struct FailingClient;
-        impl LLMClient for FailingClient {
-            async fn generate(
-                &self,
-                _req: CompletionRequest,
-            ) -> Result<CompletionResponse, ProviderError> {
-                Err(ProviderError::StreamingNotSupported)
-            }
-            async fn stream(
-                &self,
-                _req: CompletionRequest,
-            ) -> Result<
-                futures_util::stream::BoxStream<
-                    'static,
-                    Result<crate::provider::StreamChunk, ProviderError>,
-                >,
-                ProviderError,
-            > {
-                panic!("FailingClient::stream should not be called");
-            }
-        }
-
         let hook: MacroCompactHook<FailingClient> =
             MacroCompactHook::new("test-model".into(), 10, 2, FailingClient);
         let mem = make_memory_with_history(6);
@@ -1242,6 +1242,7 @@ mod tests {
                 format!("{COMPACT_SUMMARY_MARKER}\n\nvaluable old summary"),
             ));
         }
+        hook.on_run_start("test", "", &mem).await;
         hook.on_llm_start("test", &mem).await;
         assert_eq!(
             summary_count(&mem),
@@ -1255,28 +1256,6 @@ mod tests {
         // The H1 regression anchor: before the summarise-first redesign,
         // the drain happened BEFORE the summariser call, so a failed
         // summarisation permanently destroyed every drained message.
-        struct FailingClient;
-        impl LLMClient for FailingClient {
-            async fn generate(
-                &self,
-                _req: CompletionRequest,
-            ) -> Result<CompletionResponse, ProviderError> {
-                Err(ProviderError::http_message("summariser down"))
-            }
-            async fn stream(
-                &self,
-                _req: CompletionRequest,
-            ) -> Result<
-                futures_util::stream::BoxStream<
-                    'static,
-                    Result<crate::provider::StreamChunk, ProviderError>,
-                >,
-                ProviderError,
-            > {
-                panic!("FailingClient::stream should not be called");
-            }
-        }
-
         let hook: MacroCompactHook<FailingClient> =
             MacroCompactHook::new("test-model".into(), 10, 2, FailingClient);
         let mem = make_memory_with_history(6);

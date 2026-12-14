@@ -272,17 +272,21 @@ mod tests {
 
     // ── Mock LLM client ────────────────────────────────────────────────
 
-    /// A mock [`LLMClient`] that panics if `generate` or `stream` are
-    /// called — the tests below only exercise builder construction, never
-    /// the agent loop.
     struct MockClient;
 
     impl LLMClient for MockClient {
         async fn generate(
             &self,
-            _req: CompletionRequest,
+            req: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
-            unreachable!("MockClient::generate should not be called in builder tests")
+            let tools = req.tools.unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].function.name, "mock_tool");
+            assert_eq!(
+                tools[0].function.parameters,
+                Some(serde_json::json!({"type":"object","properties":{}}))
+            );
+            Err(ProviderError::StreamingNotSupported)
         }
 
         async fn stream(
@@ -353,12 +357,28 @@ mod tests {
         assert!(mem.messages()[0].content.contains("test bot"));
     }
 
-    #[test]
-    fn tool_registration_does_not_panic() {
+    #[tokio::test]
+    async fn tools_and_hooks_reach_the_request() {
+        struct Record(usize, Arc<std::sync::Mutex<Vec<usize>>>);
+        impl AgentHook for Record {
+            fn on_step_start(&self, _: &str, _: usize, _: usize) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+        let log = Arc::new(std::sync::Mutex::new(vec![]));
         let agent = Agent::builder(MockClient, "m")
+            .streaming(false)
             .tool(MockTool::new("mock_tool"))
+            .hook(Record(1, log.clone()))
+            .hook(Record(2, log.clone()))
             .build();
-        let _ = agent;
+        assert!(matches!(
+            agent.run("go").await,
+            Err(crate::engine::AgentError::Provider(
+                ProviderError::StreamingNotSupported
+            ))
+        ));
+        assert_eq!(*log.lock().unwrap(), [1, 2]);
     }
 
     #[test]
@@ -403,15 +423,5 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages.messages()[0].role, Role::User);
         assert_eq!(messages.messages()[1].role, Role::System);
-    }
-
-    #[test]
-    fn hooks_are_accepted() {
-        // Minimal hook — just verify the builder accepts it.
-        struct NoopHook;
-        impl AgentHook for NoopHook {}
-
-        let agent = Agent::builder(MockClient, "m").hook(NoopHook).build();
-        assert_eq!(agent.model(), "m");
     }
 }

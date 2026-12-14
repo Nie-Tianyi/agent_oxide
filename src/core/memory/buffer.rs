@@ -167,9 +167,26 @@ mod tests {
     }
 
     #[test]
-    fn test_new_creates_empty() {
-        let mem = Memory::new();
-        assert!(mem.messages().is_empty());
+    fn constructors_preserve_messages_and_reset_usage() {
+        let msgs = vec![user_msg("a"), assistant_msg("b")];
+        for (case, mem, count) in [
+            ("new", Memory::new(), 0),
+            ("default", Memory::default(), 0),
+            ("capacity", Memory::with_capacity(5), 0),
+            ("empty builder", MemoryBuilder::new().build(), 0),
+            ("from", Memory::from(msgs.clone()), 2),
+            (
+                "builder",
+                Memory::builder().with_messages(msgs.clone()).build(),
+                2,
+            ),
+        ] {
+            assert_eq!(mem.messages(), &msgs[..count], "{case}");
+            assert!(
+                mem.last_usage.is_none() && mem.usage_history.is_empty(),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -201,21 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn test_from_vec() {
-        let msgs = vec![user_msg("a"), assistant_msg("b")];
-        let mem = Memory::from(msgs);
-        assert_eq!(mem.len(), 2);
-    }
-
-    #[test]
-    fn test_builder_with_messages() {
-        let mem = Memory::builder()
-            .with_messages(vec![user_msg("preloaded")])
-            .build();
-        assert_eq!(mem.len(), 1);
-    }
-
-    #[test]
     fn test_len_and_is_empty() {
         let mut mem = Memory::new();
         assert!(mem.is_empty());
@@ -223,12 +225,6 @@ mod tests {
         mem.push(user_msg("a"));
         assert!(!mem.is_empty());
         assert_eq!(mem.len(), 1);
-    }
-
-    #[test]
-    fn test_last_usage_defaults_to_none() {
-        let mem = Memory::new();
-        assert!(mem.last_usage.is_none());
     }
 
     #[test]
@@ -243,18 +239,5 @@ mod tests {
         assert_eq!(mem.last_usage.as_ref().unwrap().prompt_tokens, 100);
         assert_eq!(mem.last_usage.as_ref().unwrap().completion_tokens, 50);
         assert_eq!(mem.last_usage.as_ref().unwrap().total_tokens, 150);
-    }
-
-    #[test]
-    fn test_from_vec_has_last_usage_none() {
-        let msgs = vec![user_msg("a")];
-        let mem = Memory::from(msgs);
-        assert!(mem.last_usage.is_none());
-    }
-
-    #[test]
-    fn test_builder_has_last_usage_none() {
-        let mem = Memory::builder().build();
-        assert!(mem.last_usage.is_none());
     }
 }

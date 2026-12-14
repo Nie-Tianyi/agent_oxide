@@ -428,45 +428,35 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_clean_json() {
-        let title = parse_title_response(r#"{"title": "Refactor API client"}"#);
-        assert_eq!(title.as_deref(), Some("Refactor API client"));
-    }
-
-    #[test]
-    fn test_parse_json_in_code_block() {
-        let text = "Some preamble\n```json\n{\"title\": \"Fix login button\"}\n```\nMore text";
-        let title = parse_title_response(text);
-        assert_eq!(title.as_deref(), Some("Fix login button"));
-    }
-
-    #[test]
-    fn test_parse_bare_json_with_surrounding_text() {
-        let text = "Here you go: {\"title\": \"Debug failing CI tests\"} done.";
-        let title = parse_title_response(text);
-        assert_eq!(title.as_deref(), Some("Debug failing CI tests"));
-    }
-
-    #[test]
-    fn test_parse_title_trims_whitespace() {
-        let title = parse_title_response(r#"{"title": "  Add OAuth auth  "}"#);
-        assert_eq!(title.as_deref(), Some("Add OAuth auth"));
-    }
-
-    #[test]
-    fn test_parse_missing_title_returns_none() {
-        assert!(parse_title_response(r#"{"other": "value"}"#).is_none());
-    }
-
-    #[test]
-    fn test_parse_empty_title_returns_none() {
-        assert!(parse_title_response(r#"{"title": "   "}"#).is_none());
-    }
-
-    #[test]
-    fn test_parse_malformed_returns_none() {
-        assert!(parse_title_response("not json at all").is_none());
-        assert!(parse_title_response("").is_none());
-        assert!(parse_title_response("{unclosed").is_none());
+    fn parses_title_responses() {
+        for (case, raw, expected) in [
+            (
+                "clean",
+                r#"{"title":"Refactor API client"}"#,
+                Some("Refactor API client"),
+            ),
+            (
+                "fence",
+                r#"Some preamble
+```json
+{"title":"Fix login button"}
+```
+More text"#,
+                Some("Fix login button"),
+            ),
+            (
+                "bare",
+                r#"Here you go: {"title":"Debug CI"} done."#,
+                Some("Debug CI"),
+            ),
+            ("trim", r#"{"title":"  Add OAuth  "}"#, Some("Add OAuth")),
+            ("missing", r#"{"other":"value"}"#, None),
+            ("blank", r#"{"title":"   "}"#, None),
+            ("invalid", "not json at all", None),
+            ("empty", "", None),
+            ("unclosed", "{unclosed", None),
+        ] {
+            assert_eq!(parse_title_response(raw).as_deref(), expected, "{case}");
+        }
     }
 }

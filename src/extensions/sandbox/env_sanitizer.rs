@@ -8,7 +8,6 @@
 //! excluded from the allowlist — they execute code on import; project
 //! tooling should go through `workspace_root/bin` on `PATH` instead.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -70,8 +69,14 @@ pub fn sanitize(cmd: &mut Command, workspace_root: &Path, enabled: bool) {
 /// Returns the values of environment variables that are safe to pass
 /// to child processes.
 pub fn collect_safe_vars() -> std::collections::HashMap<String, String> {
+    safe_vars_from(|key| std::env::var(key).ok())
+}
+
+fn safe_vars_from(
+    read: impl Fn(&str) -> Option<String>,
+) -> std::collections::HashMap<String, String> {
     // Variables we consider safe for child processes.
-    let safe_keys: HashSet<&str> = [
+    let safe_keys = [
         // Standard
         "PATH",
         "HOME",
@@ -117,19 +122,11 @@ pub fn collect_safe_vars() -> std::collections::HashMap<String, String> {
         "GITHUB_ACTIONS",
         // pkg-config
         "PKG_CONFIG_PATH",
-    ]
-    .into_iter()
-    .collect();
-
-    let mut preserved = std::collections::HashMap::new();
-
-    for key in &safe_keys {
-        if let Ok(val) = std::env::var(key) {
-            preserved.insert(key.to_string(), val);
-        }
-    }
-
-    preserved
+    ];
+    safe_keys
+        .into_iter()
+        .filter_map(|key| read(key).map(|value| (key.to_owned(), value)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -137,33 +134,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sanitize_disabled_no_changes() {
-        // When sanitize is disabled, the command's environment is
-        // untouched (we verify by checking no panic occurs).
-        let mut cmd = std::process::Command::new("echo");
-        sanitize(&mut cmd, Path::new("/tmp"), false);
-        drop(cmd);
-    }
-
-    #[test]
-    fn test_sanitize_does_not_crash() {
-        // Smoke test — verify sanitize() doesn't panic with
-        // various inputs.
-        let mut cmd = std::process::Command::new("echo");
-        sanitize(&mut cmd, Path::new("/tmp"), true);
-        drop(cmd);
-    }
-
-    #[test]
-    fn test_collect_safe_vars_includes_core_vars() {
-        let vars = collect_safe_vars();
-        // PATH should be present on all platforms
-        assert!(vars.contains_key("PATH"), "PATH should be in safe vars");
+    fn command_environment_respects_switch_and_workspace_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        for (enabled, has_bin) in [(false, false), (true, false), (true, true)] {
+            if has_bin {
+                std::fs::create_dir(&bin).unwrap();
+            }
+            let mut cmd = Command::new("echo");
+            cmd.env("TEST_MARKER", "keep");
+            sanitize(&mut cmd, tmp.path(), enabled);
+            let vars: std::collections::HashMap<_, _> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().to_uppercase(), v.unwrap()))
+                .collect();
+            assert_eq!(vars.contains_key("TEST_MARKER"), !enabled);
+            if enabled {
+                let mut expected: Vec<_> = std::env::var_os("PATH")
+                    .iter()
+                    .flat_map(std::env::split_paths)
+                    .collect();
+                if has_bin {
+                    expected.insert(0, bin.clone());
+                }
+                let actual: Vec<_> = vars
+                    .get("PATH")
+                    .into_iter()
+                    .flat_map(std::env::split_paths)
+                    .collect();
+                assert_eq!(actual, expected, "bin={has_bin}");
+            }
+        }
     }
 
     #[test]
     fn test_collect_safe_vars_excludes_secrets() {
-        let vars = collect_safe_vars();
+        let vars = safe_vars_from(|_| Some("present".into()));
         // LD_PRELOAD must never be in the safe list
         assert!(
             !vars.contains_key("LD_PRELOAD"),
@@ -182,7 +188,7 @@ mod tests {
 
     #[test]
     fn test_collect_safe_vars_excludes_code_loading_paths() {
-        let vars = collect_safe_vars();
+        let vars = safe_vars_from(|_| Some("present".into()));
         // Code-loading path variables execute code on import — they must
         // never reach sandboxed child processes.
         for key in ["PYTHONPATH", "NODE_PATH", "RUSTC_WRAPPER"] {
@@ -194,60 +200,21 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_safe_vars_includes_windows_vars() {
-        let _vars = collect_safe_vars();
-        #[cfg(target_os = "windows")]
-        {
-            // On Windows, critical system vars should be in the safe list.
-            // We can't assert they exist in the environment, but we
-            // can verify our safe-key list includes them.
+    fn platform_and_tooling_variables_are_preserved() {
+        let vars = safe_vars_from(|key| Some(format!("value-{key}")));
+        for key in [
+            "SYSTEMROOT",
+            "COMSPEC",
+            "USERPROFILE",
+            "HOME",
+            "PATH",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "JAVA_HOME",
+            "NPM_CONFIG_USERCONFIG",
+        ] {
+            assert_eq!(vars[key], format!("value-{key}"));
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            // On Unix, HOME should be in the safe list.
-            // (It may or may not be set in the environment, but the key
-            // is in the safe set.)
-        }
-    }
-
-    #[test]
-    fn test_collect_safe_vars_includes_dev_tooling() {
-        let vars = collect_safe_vars();
-        // These keys should be in the safe set (whether or not they're
-        // actually set in the environment).
-        // We test that the set contains these key names by checking
-        // that they're listed in the safe_keys literal. Since the
-        // collect function only adds keys that exist in the env,
-        // and we can't control the CI/test environment, we do a
-        // structural test instead.
-        //
-        // Verify the function was called successfully — the call above is
-        // the assertion (it would panic on error). Check the result is a
-        // well-formed map: env values can never contain NUL bytes.
-        assert!(vars.values().all(|v| !v.contains('\0')));
-    }
-
-    #[test]
-    fn test_sanitize_with_workspace_bin() {
-        // Create a temp workspace with a bin directory.
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path();
-        std::fs::create_dir_all(ws.join("bin")).unwrap();
-
-        let mut cmd = std::process::Command::new("echo");
-        sanitize(&mut cmd, ws, true);
-
-        // On stable Rust we can't inspect Command's env directly,
-        // but we can verify no panic occurred.
-        drop(cmd);
-    }
-
-    #[test]
-    fn test_sanitize_without_workspace_bin() {
-        // Workspace without a bin directory should still work.
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cmd = std::process::Command::new("echo");
-        sanitize(&mut cmd, tmp.path(), true);
-        drop(cmd);
     }
 }

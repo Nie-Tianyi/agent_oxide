@@ -364,34 +364,24 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_json_bare() {
-        assert_eq!(
-            extract_json(r#"Here is the result: {"value": 42}"#).as_deref(),
-            Some(r#"{"value": 42}"#)
-        );
-    }
-
-    #[test]
-    fn test_extract_json_fence() {
-        let raw = "```json\n{\"value\": 42}\n```";
-        assert_eq!(extract_json(raw).as_deref(), Some(r#"{"value": 42}"#));
-    }
-
-    #[test]
-    fn test_extract_json_none() {
+    fn extract_and_parse_json() {
+        for (case, raw) in [
+            ("bare", r#"Here is the result: {"value": 42}"#),
+            ("fence", "```json\n{\"value\": 42}\n```"),
+            ("plain", r#"{"value": 42}"#),
+        ] {
+            assert_eq!(
+                extract_json(raw).as_deref(),
+                Some(r#"{"value": 42}"#),
+                "{case}"
+            );
+            assert_eq!(
+                parse_structured::<Mock>(raw).unwrap(),
+                Mock { value: 42 },
+                "{case}"
+            );
+        }
         assert!(extract_json("no json here").is_none());
-    }
-
-    #[test]
-    fn test_parse_structured_ok() {
-        let parsed: Mock = parse_structured(r#"{"value": 7}"#).unwrap();
-        assert_eq!(parsed, Mock { value: 7 });
-    }
-
-    #[test]
-    fn test_parse_structured_fence() {
-        let parsed: Mock = parse_structured("```json\n{\"value\": 8}\n```").unwrap();
-        assert_eq!(parsed, Mock { value: 8 });
     }
 
     #[test]

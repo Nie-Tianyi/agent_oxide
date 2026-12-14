@@ -256,9 +256,15 @@ mod tests {
 
     #[test]
     fn test_record_creates_session_if_missing() {
-        let tracker = make_tracker();
-        // Recording on a never-seen session should not panic.
+        let tracker = make_tracker_with_limits(1, 10);
         tracker.record("new_session", "read");
+        assert!(
+            tracker
+                .check("new_session", "read")
+                .unwrap_err()
+                .contains("quota exceeded")
+        );
+        assert!(tracker.check("other", "read").is_ok());
     }
 
     #[test]

@@ -270,19 +270,21 @@ mod tests {
         r
     }
 
-    /// Mock LLM client mirroring the engine's test style — calls are never
-    /// reached in these tests, the agent is only built.
     #[derive(Clone)]
     struct MockClient {
-        _calls: Arc<Mutex<Vec<String>>>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl LLMClient for MockClient {
         async fn generate(
             &self,
-            _req: CompletionRequest,
+            req: CompletionRequest,
         ) -> Result<CompletionResponse, crate::provider::ProviderError> {
-            unreachable!("generate must not be called in registry tests")
+            self.calls
+                .lock()
+                .unwrap()
+                .extend(req.tools.unwrap().into_iter().map(|t| t.function.name));
+            Err(crate::provider::ProviderError::StreamingNotSupported)
         }
 
         async fn stream(
@@ -428,8 +430,8 @@ mod tests {
 
     // ── register_subagents ───────────────────────────────────────────────────
 
-    #[test]
-    fn register_subagents_builds_agent_smoke() {
+    #[tokio::test]
+    async fn register_subagents_preserves_parent_tools() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("researcher.md"),
@@ -443,21 +445,24 @@ mod tests {
 
         // Building must succeed: each def is wired as a tool on the
         // parent builder without clobbering existing tools.
-        let _agent = register_subagents(
-            Agent::builder(
-                MockClient {
-                    _calls: Arc::new(Mutex::new(vec![])),
-                },
-                "parent-model",
-            ),
-            MockClient {
-                _calls: Arc::new(Mutex::new(vec![])),
-            },
+        let calls = Arc::new(Mutex::new(vec![]));
+        let client = MockClient {
+            calls: calls.clone(),
+        };
+        let agent = register_subagents(
+            Agent::builder(client.clone(), "parent-model")
+                .streaming(false)
+                .tool(MockTool { name: "read" }),
+            client,
             &registry,
             &parent_registry,
             memory,
             "parent-model",
         )
         .build();
+        agent.run("list").await.unwrap_err();
+        let mut names = calls.lock().unwrap();
+        names.sort();
+        assert_eq!(*names, ["read", "researcher"]);
     }
 }

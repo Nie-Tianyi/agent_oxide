@@ -135,16 +135,14 @@ mod tests {
     }
 
     #[test]
-    fn test_new_is_empty() {
-        let r = ToolRegistry::new();
-        assert!(r.is_empty());
-        assert_eq!(r.len(), 0);
-    }
-
-    #[test]
-    fn test_default_is_empty() {
-        let r = ToolRegistry::default();
-        assert!(r.is_empty());
+    fn empty_constructors() {
+        for (case, r) in [
+            ("new", ToolRegistry::new()),
+            ("default", ToolRegistry::default()),
+        ] {
+            assert!(r.is_empty(), "{case}");
+            assert_eq!(r.len(), 0, "{case}");
+        }
     }
 
     #[test]
@@ -160,8 +158,14 @@ mod tests {
     fn test_register_replaces_existing() {
         let mut r = ToolRegistry::new();
         r.register(Arc::new(MockTool { name: "mock" }));
-        r.register(Arc::new(MockTool { name: "mock" }));
+        let replacement: Arc<dyn Tool> = Arc::new(MockTool { name: "mock" });
+        r.register(replacement.clone());
         assert_eq!(r.len(), 1);
+        assert!(Arc::ptr_eq(r.get("mock").unwrap(), &replacement));
+        let mut stream = r.execute_stream("mock", "{}").unwrap().unwrap();
+        assert!(
+            matches!(futures_executor::block_on(stream.next()),Some(Progress::Done(output)) if output=="mock result")
+        );
     }
 
     #[test]

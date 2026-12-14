@@ -48,7 +48,7 @@ agent_oxide/
 │       ├── skills/         # SkillDef, SkillRegistry, ActiveSkills
 │       ├── subagent/       # SubagentTool — spawn child agents as tools
 │       └── agent_kit/      # NOOA — NVIDIA OO Agents-style ergonomics
-└── examples/               # NOOA examples: feedback / inventory / note-taking agents
+└── examples/               # NOOA examples (feedback / inventory / note-taking) + full_stack_agent (core API)
 ```
 
 > The public API is flat: every module in `src/core/` and `src/extensions/`

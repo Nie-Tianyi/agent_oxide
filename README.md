@@ -229,7 +229,7 @@ agent_oxide/
 │       ├── observability/  # TraceEvent, TraceStore, RunMetrics — full-chain tracing
 │       ├── sandbox/        # Sandbox runtime — WorkspaceFs, ShellFilter, SandboxHook, ShellTool, ShellRunner
 │       └── agent_kit/      # NOOA — NVIDIA OO Agents-style ergonomics
-├── examples/               # NOOA examples: feedback / inventory / note-taking agents
+├── examples/               # NOOA examples (feedback / inventory / note-taking) + full_stack_agent (core API)
 └── docs/
     ├── beginner-developer-guide.md
     ├── senior-developer-guide.md

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`examples/full_stack_agent.rs`** — a core-API (non-NOOA) reference
+  wiring: one agent carrying every hook the crate ships
+  (`ObservabilityHook`, `PersistenceHook`, `SkillHook`, `MicroCompactHook`,
+  `MacroCompactHook`, `SandboxHook`) and every tool it ships (`ShellTool`,
+  `SkillTool`, `SubagentTool`), plus example-local `#[tool]` wrappers
+  (`read` / `ls`) over `WorkspaceFs`.  Its module docs map the assembly to
+  the seven chronological phases of a run (run start → step → before/after
+  LLM call → before/after tool call → run finish) and name what each hook
+  implements in each phase; the example prints the same map and a live,
+  phase-tagged `AgentEvent` stream, auto-answering `InterventionRequired`
+  through the `ResponseRouter`.  Runs an offline assembly audit when
+  `DEEPSEEK_API` is unset.
+
 ## [0.7.0] - 2026-09-02
 
 ### Added

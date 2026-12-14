@@ -332,12 +332,8 @@ mod tests {
     fn timeout_marks_observation() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
-        #[cfg(target_os = "windows")]
-        let command = r#"{"command": "ping -n 5 127.0.0.1", "timeout_secs": 1}"#;
-        #[cfg(not(target_os = "windows"))]
-        let command = r#"{"command": "sleep 5", "timeout_secs": 1}"#;
-
-        let mut stream = tool.execute_stream(command).unwrap();
+        let command = serde_json::json!({"command": crate::sandbox::shell_runner::SLOW_COMMAND, "timeout_secs": 1});
+        let mut stream = tool.execute_stream(&command.to_string()).unwrap();
         let done = drive_to_done(&mut stream);
         assert!(
             done.contains("timed out"),

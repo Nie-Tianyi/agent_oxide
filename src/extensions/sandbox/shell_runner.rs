@@ -142,6 +142,13 @@ impl ShellRunner {
                 watchdog::kill_tree(pid);
                 break child.wait().map_err(ShellRunnerError::Io)?;
             }
+            // Windows can deny taskkill in a restricted environment. The
+            // owned handle still lets us stop the shell if it remains alive.
+            #[cfg(windows)]
+            if watchdog.kill_finished() {
+                let _ = child.kill();
+                break child.wait().map_err(ShellRunnerError::Io)?;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(WAIT_POLL),
@@ -358,6 +365,13 @@ fn read_bounded(
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+pub(super) const SLOW_COMMAND: &str = if cfg!(windows) {
+    "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 5"
+} else {
+    "sleep 5"
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -465,13 +479,7 @@ mod tests {
     #[test]
     fn timeout_kills_process() {
         let tmp = tempfile::tempdir().unwrap();
-        // ping -n 5 sleeps ~4s on Windows; sleep 5 on Unix.  Both must
-        // be killed by the 1-second watchdog.
-        #[cfg(target_os = "windows")]
-        let command = "ping -n 5 127.0.0.1";
-        #[cfg(not(target_os = "windows"))]
-        let command = "sleep 5";
-
+        let command = SLOW_COMMAND;
         let out = make_runner(&tmp).run(command, Some(1)).unwrap();
         assert!(out.timed_out, "process must have been killed by watchdog");
         #[cfg(not(target_os = "windows"))]
@@ -550,15 +558,14 @@ mod tests {
     #[test]
     fn working_directory_is_workspace_root() {
         let tmp = tempfile::tempdir().unwrap();
-        #[cfg(target_os = "windows")]
-        let out = make_runner(&tmp).run("cd", None).unwrap();
-        #[cfg(not(target_os = "windows"))]
-        let out = make_runner(&tmp).run("pwd", None).unwrap();
-        let ws = tmp.path().to_string_lossy().to_lowercase();
-        assert!(
-            out.stdout.to_lowercase().contains(&ws),
-            "cwd must be the workspace root: {:?}",
-            out.stdout
+        let mut runner = make_runner(&tmp);
+        runner.config.max_output_bytes = tmp.path().as_os_str().len() * 4 + 128;
+        let out = runner
+            .run(if cfg!(windows) { "cd" } else { "pwd" }, None)
+            .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(out.stdout.trim()).unwrap(),
+            tmp.path().canonicalize().unwrap()
         );
     }
 

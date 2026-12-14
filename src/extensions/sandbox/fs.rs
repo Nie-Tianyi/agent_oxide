@@ -756,7 +756,7 @@ fn glob_base_prefix(pattern: &str) -> String {
     let mut parts: Vec<&str> = normalized.split('/').collect();
     let first_glob = parts
         .iter()
-        .position(|p| p.contains(['*', '?', '[', '{']))
+        .position(|p| p.contains(['*', '?', '[']))
         .unwrap_or(parts.len());
     parts.truncate(first_glob);
     parts.join("/")
@@ -1386,6 +1386,7 @@ mod tests {
 
     #[test]
     fn test_glob_base_prefix() {
+        assert_eq!(glob_base_prefix("tmp/{id}/src/*.rs"), "tmp/{id}/src");
         assert_eq!(glob_base_prefix("*.rs"), "");
         assert_eq!(glob_base_prefix("src/**/*.rs"), "src");
         assert_eq!(glob_base_prefix("src/tui/*.rs"), "src/tui");

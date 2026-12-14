@@ -120,6 +120,15 @@ impl Watchdog {
         self.fired.load(Ordering::Relaxed)
     }
 
+    #[cfg(windows)]
+    pub(super) fn kill_finished(&self) -> bool {
+        self.fired()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+    }
+
     /// Signal that the process finished normally and wait for the watchdog
     /// thread to exit.
     ///

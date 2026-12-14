@@ -48,9 +48,9 @@ impl std::fmt::Debug for BuildConfig {
 impl Default for BuildConfig {
     fn default() -> Self {
         Self {
-            max_steps: 50,
-            max_retries: 3,
-            streaming: true,
+            max_steps: crate::engine::DEFAULT_MAX_STEPS,
+            max_retries: crate::engine::DEFAULT_MAX_RETRIES,
+            streaming: crate::engine::DEFAULT_STREAMING,
             memory: None,
             extra_hooks: Vec::new(),
             pending_hints: None,

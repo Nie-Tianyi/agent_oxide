@@ -409,17 +409,7 @@ fn make_tool_adapter(
     // Auto-derived arguments struct — the method signature IS the contract.
     let arg_idents: Vec<&Ident> = args.iter().map(|(i, _)| i).collect();
     let arg_tys: Vec<&Type> = args.iter().map(|(_, t)| t).collect();
-    let args_struct = if args.is_empty() {
-        quote! {
-            #[doc(hidden)]
-            #[allow(non_camel_case_types)]
-            #[derive(agent_oxide::agent_kit::serde::Deserialize, agent_oxide::agent_kit::schemars::JsonSchema)]
-            #[serde(crate = "agent_oxide::agent_kit::serde")]
-            #[schemars(crate = "agent_oxide::agent_kit::schemars")]
-            struct #args_struct_name {}
-        }
-    } else {
-        quote! {
+    let args_struct = quote! {
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
             #[derive(agent_oxide::agent_kit::serde::Deserialize, agent_oxide::agent_kit::schemars::JsonSchema)]
@@ -428,7 +418,6 @@ fn make_tool_adapter(
             struct #args_struct_name {
                 #( #arg_idents: #arg_tys ),*
             }
-        }
     };
 
     // Delegate to the user's method (through the deserialized args struct);

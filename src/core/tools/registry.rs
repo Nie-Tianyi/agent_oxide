@@ -13,6 +13,7 @@ use super::ToolError;
 use super::tool::Tool;
 
 /// Registry of named tools. Thread-safe via `Arc<dyn Tool>`.
+#[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
 }
@@ -20,9 +21,7 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
-        Self {
-            tools: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Register a tool, keyed by [`Tool::name()`].
@@ -87,12 +86,6 @@ impl ToolRegistry {
                 None
             }
         }
-    }
-}
-
-impl Default for ToolRegistry {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -225,5 +218,18 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"a"));
         assert!(names.contains(&"b"));
+    }
+
+    #[test]
+    fn clone_shares_tools_but_not_membership() {
+        let mut parent = ToolRegistry::new();
+        parent.register(Arc::new(MockTool { name: "shared" }));
+        let mut child = parent.clone();
+        assert!(Arc::ptr_eq(
+            parent.get("shared").unwrap(),
+            child.get("shared").unwrap()
+        ));
+        child.register(Arc::new(MockTool { name: "only-child" }));
+        assert!(!parent.has("only-child"));
     }
 }

@@ -83,9 +83,9 @@ impl<C: LLMClient> AgentBuilder<C> {
             tools: Vec::new(),
             hooks: Vec::new(),
             system_prompt: None,
-            max_steps: 50,
-            max_retries: 3,
-            streaming: true,
+            max_steps: crate::engine::DEFAULT_MAX_STEPS,
+            max_retries: crate::engine::DEFAULT_MAX_RETRIES,
+            streaming: crate::engine::DEFAULT_STREAMING,
         }
     }
 

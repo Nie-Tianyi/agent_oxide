@@ -185,15 +185,11 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     max_iterations: usize,
     max_retries: usize,
 ) -> Result<T, GenerationError> {
+    let registry = Arc::new(tools.cloned().unwrap_or_default());
     let mut attempt = 0;
     loop {
-        let registry = Arc::new(match tools {
-            Some(src) => clone_registry(src),
-            None => ToolRegistry::new(),
-        });
-
         let memory: SharedMemory = std::sync::Arc::new(std::sync::RwLock::new(Memory::new()));
-        let ctx = EngineContext::builder(client.clone(), memory, registry, model)
+        let ctx = EngineContext::builder(client.clone(), memory, Arc::clone(&registry), model)
             .max_steps(max_iterations)
             .build();
         let agent = Agent::new(ctx);
@@ -228,16 +224,6 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Deep-copy a `ToolRegistry` (it does not implement `Clone`; the `Arc`s
-/// inside it are cheap to share).
-fn clone_registry(src: &ToolRegistry) -> ToolRegistry {
-    let mut reg = ToolRegistry::new();
-    for (_, tool) in src.iter() {
-        reg.register(tool.clone());
-    }
-    reg
-}
 
 /// Assemble the user prompt: optional JSON-Schema instruction, the method
 /// docstring + arguments, and (on retry) the previous parse error.
@@ -274,29 +260,10 @@ fn build_prompt<T: JsonSchema>(
 /// as JSON (fences and leading prose tolerated).
 fn finish<T: DeserializeOwned + JsonSchema>(raw: &str) -> Result<T, String> {
     if std::any::type_name::<T>() == std::any::type_name::<String>() {
-        // T is String — wrap in a JSON string literal.
-        return serde_json::from_str::<T>(&json_escape(raw)).map_err(|e| e.to_string());
+        return serde_json::from_value(serde_json::Value::String(raw.to_owned()))
+            .map_err(|e| e.to_string());
     }
     parse_structured::<T>(raw)
-}
-
-/// Escape `s` as a JSON string literal (with surrounding quotes).
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Pretty-printed JSON Schema for `T`.
@@ -392,8 +359,9 @@ mod tests {
 
     #[test]
     fn test_finish_string_passthrough() {
-        let out: String = finish("hello world").unwrap();
-        assert_eq!(out, "hello world");
+        for raw in ["", "hello world", "\"\\\n\t\r\0\u{1f}", "中文🙂"] {
+            assert_eq!(finish::<String>(raw).unwrap(), raw, "{raw:?}");
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub struct ChoiceMessage {
 }
 
 /// Token-usage statistics for a completion.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Usage {
     /// Tokens consumed by the input (prompt + context).
     pub prompt_tokens: u32,

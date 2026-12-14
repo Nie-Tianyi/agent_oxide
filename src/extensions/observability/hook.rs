@@ -135,35 +135,10 @@ impl AgentHook for ObservabilityHook {
         };
 
         let cumulative_usage = match self.memory.read() {
-            Ok(usage) => {
-                let history = &usage.usage_history;
-                if history.is_empty() {
-                    usage.last_usage.clone().unwrap_or(crate::provider::Usage {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        total_tokens: 0,
-                    })
-                } else {
-                    let mut total = crate::provider::Usage {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        total_tokens: 0,
-                    };
-                    for u in history {
-                        total.prompt_tokens += u.prompt_tokens;
-                        total.completion_tokens += u.completion_tokens;
-                        total.total_tokens += u.total_tokens;
-                    }
-                    total
-                }
-            }
+            Ok(memory) => memory.cumulative_usage(),
             Err(_) => {
                 tracing::error!("memory lock poisoned — reporting zero cumulative usage");
-                crate::provider::Usage {
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_tokens: 0,
-                }
+                Default::default()
             }
         };
 

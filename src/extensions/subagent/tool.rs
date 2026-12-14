@@ -351,30 +351,8 @@ fn emit_subagent_trace(
         let duration = start.elapsed();
         let usage = memory
             .read()
-            .ok()
-            .and_then(|mem| {
-                if mem.usage_history.is_empty() {
-                    mem.last_usage.clone()
-                } else {
-                    let mut total = crate::provider::Usage {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        total_tokens: 0,
-                    };
-                    for u in &mem.usage_history {
-                        total.prompt_tokens += u.prompt_tokens;
-                        total.completion_tokens += u.completion_tokens;
-                        total.total_tokens += u.total_tokens;
-                    }
-                    Some(total)
-                }
-            })
-            .unwrap_or(crate::provider::Usage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_tokens: 0,
-            });
-
+            .map(|mem| mem.cumulative_usage())
+            .unwrap_or_default();
         store.metrics.add_subagent(description.to_string());
         store.metrics.add_token_usage(&usage);
 

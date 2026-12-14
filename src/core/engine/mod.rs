@@ -44,3 +44,7 @@ pub use context::{EngineContext, EngineContextBuilder};
 pub use hooks::AgentHook;
 pub use panic::panic_message;
 pub use response_router::{ResponseRouter, next_request_id};
+
+pub(crate) const DEFAULT_MAX_STEPS: usize = 50;
+pub(crate) const DEFAULT_MAX_RETRIES: usize = 3;
+pub(crate) const DEFAULT_STREAMING: bool = true;

@@ -2223,4 +2223,36 @@ mod tests {
             .await;
         }
     }
+
+    #[test]
+    fn builder_defaults_and_overrides_match() {
+        let client = || ScriptedStreamClient::new([]);
+        let ctx = || EngineContext::builder(client(), Default::default(), Default::default(), "m");
+        let settings =
+            |c: &EngineContext<ScriptedStreamClient>| (c.max_steps, c.max_retries, c.streaming);
+        let kit = crate::agent_kit::BuildConfig::default();
+        let defaults = (kit.max_steps, kit.max_retries, kit.streaming);
+        assert_eq!(defaults, (50, 3, true));
+        assert_eq!(settings(&ctx().build()), defaults);
+        assert_eq!(
+            settings(&Agent::builder(client(), "m").build().ctx),
+            defaults
+        );
+        let custom = (4, 0, false);
+        assert_eq!(
+            settings(&ctx().max_steps(4).max_retries(0).streaming(false).build()),
+            custom
+        );
+        assert_eq!(
+            settings(
+                &Agent::builder(client(), "m")
+                    .max_steps(4)
+                    .max_retries(0)
+                    .streaming(false)
+                    .build()
+                    .ctx
+            ),
+            custom
+        );
+    }
 }

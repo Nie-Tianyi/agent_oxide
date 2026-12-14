@@ -10,7 +10,7 @@ use crate::provider::{Message, Usage};
 
 // ── Memory ────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Memory {
     pub messages: Vec<Message>,
     /// Token usage from the most recent LLM response.
@@ -34,23 +34,15 @@ pub type PendingHints = Arc<std::sync::Mutex<Vec<Message>>>;
 
 // ── Builder ───────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MemoryBuilder {
     messages: Vec<Message>,
-}
-
-impl Default for MemoryBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl MemoryBuilder {
     /// Create a new empty [`MemoryBuilder`].
     pub fn new() -> Self {
-        Self {
-            messages: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Pre-populate the builder with existing messages.
@@ -60,11 +52,7 @@ impl MemoryBuilder {
     }
 
     pub fn build(self) -> Memory {
-        Memory {
-            messages: self.messages,
-            last_usage: None,
-            usage_history: Vec::new(),
-        }
+        self.messages.into()
     }
 }
 
@@ -72,31 +60,27 @@ impl MemoryBuilder {
 
 impl Memory {
     pub fn new() -> Self {
-        Self {
-            messages: Vec::new(),
-            last_usage: None,
-            usage_history: Vec::new(),
-        }
+        Self::default()
     }
-
     pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            messages: Vec::with_capacity(cap),
-            last_usage: None,
-            usage_history: Vec::new(),
-        }
+        Vec::with_capacity(cap).into()
     }
-
     pub fn builder() -> MemoryBuilder {
-        MemoryBuilder {
-            messages: Vec::new(),
-        }
+        MemoryBuilder::new()
     }
-}
 
-impl Default for Memory {
-    fn default() -> Self {
-        Self::new()
+    pub(crate) fn cumulative_usage(&self) -> Usage {
+        if self.usage_history.is_empty() {
+            return self.last_usage.clone().unwrap_or_default();
+        }
+        self.usage_history
+            .iter()
+            .fold(Usage::default(), |mut sum, u| {
+                sum.prompt_tokens += u.prompt_tokens;
+                sum.completion_tokens += u.completion_tokens;
+                sum.total_tokens += u.total_tokens;
+                sum
+            })
     }
 }
 
@@ -104,8 +88,7 @@ impl From<Vec<Message>> for Memory {
     fn from(messages: Vec<Message>) -> Self {
         Self {
             messages,
-            last_usage: None,
-            usage_history: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -239,5 +222,26 @@ mod tests {
         assert_eq!(mem.last_usage.as_ref().unwrap().prompt_tokens, 100);
         assert_eq!(mem.last_usage.as_ref().unwrap().completion_tokens, 50);
         assert_eq!(mem.last_usage.as_ref().unwrap().total_tokens, 150);
+    }
+
+    #[test]
+    fn usage_totals_prefer_history() {
+        let mut mem = Memory::new();
+        let totals = |m: &Memory| {
+            let u = m.cumulative_usage();
+            (u.prompt_tokens, u.completion_tokens, u.total_tokens)
+        };
+        assert_eq!(totals(&mem), (0, 0, 0));
+        let u = Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            total_tokens: 3,
+        };
+        mem.last_usage = Some(u.clone());
+        assert_eq!(totals(&mem), (1, 2, 3));
+        mem.usage_history.push(u.clone());
+        assert_eq!(totals(&mem), (1, 2, 3));
+        mem.usage_history.push(u);
+        assert_eq!(totals(&mem), (2, 4, 6));
     }
 }

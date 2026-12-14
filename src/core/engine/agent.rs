@@ -49,6 +49,12 @@ pub enum AgentError {
     /// The provider response contained no choices.
     #[error("response has no choices")]
     NoChoices,
+    /// The provider ended a stream without a terminal choice.
+    #[error("stream ended before receiving finish_reason")]
+    IncompleteStream,
+    /// The reason is unsupported or inconsistent with the accumulated calls.
+    #[error("invalid stream finish reason: {0:?}")]
+    InvalidFinishReason(FinishReason),
     /// Conversation memory could not be accessed (e.g. lock poisoned).
     #[error("memory error: {0}")]
     Memory(String),
@@ -615,7 +621,7 @@ impl<C: LLMClient> Agent<C> {
     /// │  │  ├─ emit_chunk_events()     │ │  ←─ forward Token/ReasoningToken to TUI
     /// │  │  └─ acc.ingest()            │ │  ←─ accumulate into final message
     /// │  │                             │ │
-    /// │  │ 3. into_assistant_message() │ │  ←─ materialize the full response
+    /// │  │ 3. finish()                 │ │  ←─ validate and materialize the response
     /// │  │ 4. on_llm_end() hooks       │ │
     /// │  └──────────┬──────────────────┘ │
     /// │             │                     │
@@ -667,7 +673,9 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// # Terminal branches (after the inner loop completes)
     ///
-    /// The assistant message is inspected to decide what happens next:
+    /// Validate the terminal choice before updating memory or invoking hooks.
+    /// A missing or inconsistent finish reason fails the run, even after tokens
+    /// have been displayed. Only the following validated outcomes proceed:
     ///
     /// | Condition | Action | Rationale |
     /// |-----------|--------|-----------|
@@ -684,7 +692,7 @@ impl<C: LLMClient> Agent<C> {
     /// |                    |                                | The partial message |
     /// |                    |                                | stays in context so |
     /// |                    |                                | the model can continue. |
-    /// | **Neither**        | [`finish_run`] → **return** |   | The model produced a |
+    /// | **Stop**           | [`finish_run`] → **return** | The model produced a |
     /// |                    |                                | final text answer. |
     /// |                    |                                | Push to memory, emit |
     /// |                    |                                | `RunCompleted`, then |
@@ -776,7 +784,7 @@ impl<C: LLMClient> Agent<C> {
                 .await
                 {
                     Ok(Some(result)) => result,
-                    Ok(None) => break, // stream exhausted normally
+                    Ok(None) => break, // validate completion after draining usage
                     Err(_elapsed) => {
                         tracing::error!(
                             timeout_secs = STREAM_CHUNK_TIMEOUT_SECS,
@@ -801,7 +809,7 @@ impl<C: LLMClient> Agent<C> {
 
             // ── Materialize the full assistant message from accumulated
             //    deltas, then notify hooks.
-            let (assistant_msg, finish_reason) = acc.into_assistant_message();
+            let (assistant_msg, finish_reason) = acc.finish()?;
 
             // ── Write usage to memory so hooks (e.g. MacroCompact) can
             //    read the exact prompt-token count in the next on_llm_start.
@@ -818,17 +826,11 @@ impl<C: LLMClient> Agent<C> {
             }
 
             // ── Decide next action ──
-            let has_tool_calls = assistant_msg
-                .tool_calls
-                .as_ref()
-                .is_some_and(|tcs| !tcs.is_empty());
-            let is_truncated = matches!(finish_reason, Some(FinishReason::Length));
-
-            if has_tool_calls {
+            if finish_reason == FinishReason::ToolCalls {
                 // Tool calls → execute them, push results to memory, loop
                 // again so the LLM can see the tool outputs.
                 self.execute_tool_calls(&assistant_msg, &tx).await?;
-            } else if is_truncated {
+            } else if finish_reason == FinishReason::Length {
                 // Truncated → push the partial message to memory and spin
                 // again.  The next LLM call will see its own partial output
                 // in context and continue generation.
@@ -1005,10 +1007,12 @@ impl<C: LLMClient> Agent<C> {
 /// # `BTreeMap` ordering
 ///
 /// A [`BTreeMap<u32, _>`] is used instead of [`HashMap`] so that when we
-/// materialize the tool calls in [`into_assistant_message`], they are emitted
+/// materialize the tool calls in [`StreamAccumulator::finish`], they are emitted
 /// in the same order the LLM declared them.  Tool execution order matters:
 /// the LLM may intend `tool[0]` to run before `tool[1]`.
 struct StreamAccumulator {
+    /// Usage-only chunks do not count as model choices.
+    saw_choice: bool,
     /// Accumulated text content (the assistant's "answer" text).
     content: String,
     /// Accumulated reasoning / chain-of-thought text.
@@ -1018,8 +1022,7 @@ struct StreamAccumulator {
     /// The `finish_reason` from the terminal chunk; `None` until the
     /// final chunk arrives.
     finish_reason: Option<FinishReason>,
-    /// Token usage from the terminal chunk (present only in the final
-    /// SSE event alongside the non-null `finish_reason`).
+    /// Usage may arrive in a separate chunk after the terminal choice.
     usage: Option<Usage>,
     /// Indices of tool calls that have already been announced via a
     /// [`ToolCallStart`](AgentEvent::ToolCallStart) event.  Prevents
@@ -1041,6 +1044,7 @@ struct ToolCallAccumulator {
 impl StreamAccumulator {
     fn new() -> Self {
         Self {
+            saw_choice: false,
             content: String::new(),
             reasoning: String::new(),
             tool_calls: BTreeMap::new(),
@@ -1070,6 +1074,7 @@ impl StreamAccumulator {
     /// This method is deliberately infallible — SSE parse errors are handled
     /// upstream in [`stream_with_retry`], and this is pure string accumulation.
     fn ingest(&mut self, chunk: &StreamChunk) {
+        self.saw_choice |= !chunk.choices.is_empty();
         for choice in &chunk.choices {
             if let Some(ref c) = choice.delta.content {
                 self.content.push_str(c);
@@ -1108,8 +1113,6 @@ impl StreamAccumulator {
                 self.finish_reason = Some(fr.clone());
             }
         }
-        // Capture usage from the terminal chunk (present only in the final
-        // SSE event alongside the non-null `finish_reason`).
         if let Some(ref u) = chunk.usage {
             self.usage = Some(u.clone());
         }
@@ -1134,8 +1137,7 @@ impl StreamAccumulator {
 
     /// Materialize all accumulated deltas into a single assistant [`Message`].
     ///
-    /// Consumes `self`.  Returns the complete message plus the `finish_reason`
-    /// from the terminal chunk (if any).
+    /// Require an explicit terminal reason before committing any deltas.
     ///
     /// # Tool-call materialization
     ///
@@ -1147,7 +1149,20 @@ impl StreamAccumulator {
     ///
     /// An empty tool-calls list is normalized to `None` (the provider
     /// distinguishes "no tool calls" from "empty tool-calls list").
-    fn into_assistant_message(self) -> (Message, Option<FinishReason>) {
+    fn finish(self) -> Result<(Message, FinishReason), AgentError> {
+        if !self.saw_choice {
+            return Err(AgentError::NoChoices);
+        }
+        let reason = self.finish_reason.ok_or(AgentError::IncompleteStream)?;
+        match (&reason, self.tool_calls.is_empty()) {
+            (FinishReason::Stop, true) if self.content.trim().is_empty() => {
+                return Err(AgentError::NoOutput);
+            }
+            (FinishReason::Stop | FinishReason::Length, true)
+            | (FinishReason::ToolCalls, false) => {}
+            _ => return Err(AgentError::InvalidFinishReason(reason)),
+        }
+
         let tool_calls: Vec<ToolCall> = self
             .tool_calls
             .into_values()
@@ -1180,7 +1195,7 @@ impl StreamAccumulator {
             tool_call_id: None,
             name: None,
         };
-        (msg, self.finish_reason)
+        Ok((msg, reason))
     }
 }
 
@@ -1484,10 +1499,7 @@ mod tests {
         )
         .unwrap();
         acc.ingest(&chunk);
-        let (msg, finish_reason) = acc.into_assistant_message();
-        assert_eq!(msg.content, "Hello");
-        assert!(msg.tool_calls.is_none());
-        assert!(finish_reason.is_none());
+        assert!(matches!(acc.finish(), Err(AgentError::IncompleteStream)));
     }
 
     #[test]
@@ -1736,9 +1748,19 @@ mod tests {
         }
     }
 
-    /// Scripted streaming LLM client — yields a fixed chunk sequence once.
+    type Script = Vec<Result<StreamChunk, ProviderError>>;
+
+    /// One chunk sequence per model step.
     struct ScriptedStreamClient {
-        chunks: Mutex<Vec<Result<StreamChunk, ProviderError>>>,
+        steps: Mutex<VecDeque<Script>>,
+    }
+
+    impl ScriptedStreamClient {
+        fn new<const N: usize>(steps: [Script; N]) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+            }
+        }
     }
 
     impl LLMClient for ScriptedStreamClient {
@@ -1756,7 +1778,12 @@ mod tests {
             futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
             ProviderError,
         > {
-            let chunks = std::mem::take(&mut *self.chunks.lock().unwrap());
+            let chunks = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected model step");
             Ok(Box::pin(futures_util::stream::iter(chunks)))
         }
     }
@@ -1780,6 +1807,174 @@ mod tests {
             .unwrap()
         };
         vec![Ok(chunk(text, None)), Ok(chunk("", Some("stop")))]
+    }
+
+    fn delta(value: serde_json::Value, reason: Option<&str>) -> StreamChunk {
+        serde_json::from_value(serde_json::json!({
+            "id":"1","object":"c","created":1,"model":"m",
+            "choices":[{"index":0,"delta":value,"finish_reason":reason}]
+        }))
+        .unwrap()
+    }
+
+    fn usage_only() -> StreamChunk {
+        let mut chunk = delta(serde_json::json!({}), None);
+        chunk.choices.clear();
+        chunk.usage = Some(Usage {
+            prompt_tokens: 2,
+            completion_tokens: 1,
+            total_tokens: 3,
+        });
+        chunk
+    }
+
+    fn tool_chunk(reason: Option<&str>) -> StreamChunk {
+        delta(
+            serde_json::json!({"tool_calls":[{
+                "index":0,"id":"call_1","type":"function",
+                "function":{"name":"echo","arguments":"{}"}
+            }]}),
+            reason,
+        )
+    }
+
+    struct RecordingTool(Arc<AtomicBool>);
+
+    impl crate::tools::Tool for RecordingTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "Record execution"
+        }
+        fn parameter_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn execute_stream(&self, _: &str) -> Result<crate::tools::ProgressStream, ToolError> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(crate::tools::ProgressStream::done("ok".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_failures_never_commit_or_execute() {
+        use crate::persistence::{PersistenceConfig, load_conversation, save_conversation};
+        let dir = tempfile::tempdir().unwrap();
+        let config = PersistenceConfig::default();
+        let text = |reason| delta(serde_json::json!({"content":"partial"}), reason);
+        for (chunks, expected) in [
+            (vec![], AgentError::NoChoices),
+            (vec![Ok(usage_only())], AgentError::NoChoices),
+            (
+                vec![Ok(delta(serde_json::json!({"role":"assistant"}), None))],
+                AgentError::IncompleteStream,
+            ),
+            (
+                vec![Ok(text(None)), Ok(usage_only())],
+                AgentError::IncompleteStream,
+            ),
+            (vec![Ok(tool_chunk(None))], AgentError::IncompleteStream),
+            (final_answer_chunks("  "), AgentError::NoOutput),
+            (
+                vec![Ok(tool_chunk(Some("stop")))],
+                AgentError::InvalidFinishReason(FinishReason::Stop),
+            ),
+            (
+                vec![Ok(tool_chunk(Some("length")))],
+                AgentError::InvalidFinishReason(FinishReason::Length),
+            ),
+            (
+                vec![Ok(text(Some("tool_calls")))],
+                AgentError::InvalidFinishReason(FinishReason::ToolCalls),
+            ),
+            (
+                vec![Ok(text(Some("content_filter")))],
+                AgentError::InvalidFinishReason(FinishReason::ContentFilter),
+            ),
+            (
+                vec![Ok(text(Some("insufficient_system_resource")))],
+                AgentError::InvalidFinishReason(FinishReason::InsufficientSystemResource),
+            ),
+            (
+                vec![Ok(text(Some("unknown")))],
+                AgentError::InvalidFinishReason(FinishReason::Other("unknown".into())),
+            ),
+        ] {
+            let executed = Arc::new(AtomicBool::new(false));
+            let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
+                .tool(RecordingTool(executed.clone()))
+                .streaming(true)
+                .build();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let err = agent.run_with_events("hi", tx).await.unwrap_err();
+            assert!(!executed.load(Ordering::SeqCst));
+            assert_eq!(err.to_string(), expected.to_string());
+            let mut lifecycle = Vec::new();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentEvent::RunFailed { .. } => lifecycle.push("failed"),
+                    AgentEvent::Done => lifecycle.push("done"),
+                    AgentEvent::RunCompleted { .. } | AgentEvent::ToolCall { .. } => {
+                        panic!("invalid stream committed")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(lifecycle, ["failed", "done"]);
+            let memory = agent.memory().read().unwrap();
+            assert!(memory.usage_history.is_empty() && memory.last_usage.is_none());
+            assert!(!memory.messages.iter().any(|m| m.role == Role::Assistant));
+            save_conversation("failed", dir.path(), &memory, &config).unwrap();
+            let restored = load_conversation("failed", dir.path(), &config).unwrap();
+            assert!(!restored.messages.iter().any(|m| m.role == Role::Assistant));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_read_errors_survive_partial_output() {
+        for error in [
+            ProviderError::Parse("bad JSON".into()),
+            ProviderError::http_message("disconnect"),
+        ] {
+            let chunks = vec![
+                Ok(delta(serde_json::json!({"content":"partial"}), None)),
+                Err(error),
+            ];
+            let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
+                .streaming(true)
+                .build();
+            assert!(matches!(
+                agent.run("hi").await,
+                Err(AgentError::Provider(
+                    ProviderError::Parse(_) | ProviderError::Http(_)
+                ))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_continues_after_length_and_tools_and_keeps_trailing_usage() {
+        let mut answer = final_answer_chunks("done");
+        answer.push(Ok(usage_only()));
+        let client = ScriptedStreamClient::new([
+            vec![Ok(delta(
+                serde_json::json!({"content":"prefix"}),
+                Some("length"),
+            ))],
+            vec![Ok(tool_chunk(Some("tool_calls")))],
+            answer,
+        ]);
+        let executed = Arc::new(AtomicBool::new(false));
+        let agent = Agent::builder(client, "test")
+            .streaming(true)
+            .tool(RecordingTool(executed.clone()))
+            .build();
+        assert_eq!(agent.run("hi").await.unwrap(), "done");
+        assert!(executed.load(Ordering::SeqCst));
+        let memory = agent.memory().read().unwrap();
+        assert!(memory.messages.iter().any(|m| m.content == "prefix"));
+        assert!(memory.messages.iter().any(|m| m.role == Role::Tool));
+        assert_eq!(memory.last_usage.as_ref().unwrap().total_tokens, 3);
     }
 
     /// Regression: the final-answer branch must release its memory
@@ -1813,9 +2008,7 @@ mod tests {
     /// `tokio::time::timeout` panics under a bare `block_on`.
     #[test]
     fn test_finish_run_releases_memory_lock_streaming() {
-        let client = ScriptedStreamClient {
-            chunks: Mutex::new(final_answer_chunks("done")),
-        };
+        let client = ScriptedStreamClient::new([final_answer_chunks("done")]);
         let write_locked = Arc::new(AtomicBool::new(false));
         let agent = Agent::builder(client, "test-model")
             .streaming(true)
@@ -1942,9 +2135,7 @@ mod tests {
     async fn ordered_hooks_streaming_multi_thread() {
         for fail in [false, true] {
             check_order(
-                ScriptedStreamClient {
-                    chunks: Mutex::new(final_answer_chunks("done")),
-                },
+                ScriptedStreamClient::new([final_answer_chunks("done")]),
                 true,
                 fail,
             )

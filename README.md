@@ -29,7 +29,7 @@ persistence, skills, observability, subagents).
 
 ```toml
 [dependencies]
-agent_oxide = "0.8.0"
+agent_oxide = "0.9.0"
 ```
 
 ## Quick start
@@ -124,7 +124,7 @@ Everything ships in **two crates**: `agent_oxide` (all framework code) and
 
 ```toml
 [dependencies]
-agent_oxide = "0.8.0"
+agent_oxide = "0.9.0"
 agent-oxide-macros = "0.8"
 ```
 

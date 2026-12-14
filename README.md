@@ -291,7 +291,7 @@ JSON Schema is lazily generated from `ArgsType` via `schemars`.
 > as a **direct** dependency (standard proc-macro behaviour, like
 > serde/tokio).
 
-#### `AgentHook` trait — 10 lifecycle callbacks
+#### `AgentHook` trait — 11 lifecycle callbacks
 
 All have default no-ops. Naming convention:
 
@@ -307,6 +307,7 @@ Callbacks (all receive `session_id: &str`):
 - `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
 - `on_step_start(&str, step: usize, max_steps: usize)`
 - `on_llm_start(&str, memory: &SharedMemory)`
+- `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (starting at 1).
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
 - `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
@@ -315,7 +316,7 @@ Callbacks (all receive `session_id: &str`):
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
 The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
-The other seven callbacks are synchronous. Release lock guards before awaiting I/O.
+The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
 
 #### `AgentEvent` stream
 

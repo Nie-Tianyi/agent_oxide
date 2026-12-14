@@ -26,6 +26,7 @@ use super::agent::{AgentError, RunOutcome};
 /// | [`on_run_finish`](Self::on_run_finish) | When the task terminates | Run |
 /// | [`on_step_start`](Self::on_step_start) | Top of each ReAct loop iteration | Step |
 /// | [`on_llm_start`](Self::on_llm_start) | Before building context for LLM | LLM |
+/// | [`on_llm_retry`](Self::on_llm_retry) | After backoff, before a retry | LLM |
 /// | [`on_llm_end`](Self::on_llm_end) | After LLM response (success) | LLM |
 /// | [`on_llm_error`](Self::on_llm_error) | When an LLM call fails | LLM |
 /// | [`before_tool_call`](Self::before_tool_call) | Before tool execution | Tool |
@@ -69,6 +70,10 @@ pub trait AgentHook: Send + Sync {
     /// Receives shared memory so the hook can compact or transform
     /// messages in-place (e.g. tool-output clearing).
     async fn on_llm_start(&self, _session_id: &str, _memory: &SharedMemory) {}
+
+    /// Called after backoff, immediately before a retry request is sent.
+    /// The first retry has attempt number 1.
+    fn on_llm_retry(&self, _session_id: &str, _attempt: usize) {}
 
     /// Called after receiving a response from the LLM.
     fn on_llm_end(&self, _session_id: &str, _response: &Message) {}

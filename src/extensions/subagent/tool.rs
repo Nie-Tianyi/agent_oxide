@@ -161,6 +161,7 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
         let parent_memory = Arc::clone(&self.parent_memory);
         let trace_store = self.trace_store.clone();
         let run = SubagentRun {
+            child_store: Arc::default(),
             description: args.description,
             prompt: args.prompt,
             progress_tx,
@@ -197,6 +198,7 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
 /// prompt, and progress channel so [`run_subagent`] stays under the
 /// argument-count threshold.
 struct SubagentRun {
+    child_store: Arc<TraceStore>,
     description: String,
     prompt: String,
     progress_tx: mpsc::UnboundedSender<Progress>,
@@ -211,6 +213,7 @@ async fn run_subagent<C: LLMClient + 'static>(
     run: SubagentRun,
 ) {
     let SubagentRun {
+        child_store,
         description,
         prompt,
         progress_tx,
@@ -223,8 +226,8 @@ async fn run_subagent<C: LLMClient + 'static>(
 
     // 2. Build EngineContext for the sub-agent, with its own observability
     //    hook so internal steps, LLM calls, and tool calls are traced.
-    let child_store = Arc::new(TraceStore::new());
-    let obs_hook = ObservabilityHook::new(child_store, memory.clone());
+
+    let obs_hook = ObservabilityHook::new(child_store.clone(), memory.clone());
     let ctx = EngineContext::builder(llm, memory.clone(), subagent_tools, &config.model)
         .max_steps(config.max_steps)
         .max_retries(config.max_retries)
@@ -251,25 +254,12 @@ async fn run_subagent<C: LLMClient + 'static>(
         .unwrap_or_else(|| std::time::Duration::from_secs(DEFAULT_SUBAGENT_TIMEOUT_SECS));
     let deadline = tokio::time::Instant::now() + timeout;
 
-    let mut tool_call_count: usize = 0;
-    let mut llm_call_count: usize = 0;
-
+    let metrics = &child_store.metrics;
     let result = loop {
         tokio::select! {
             event = sub_rx.recv() => {
                 match event {
-                    Some(evt) => {
-                        // Count tool calls and LLM calls for trace.
-                        if matches!(&evt, crate::engine::AgentEvent::ToolCall { .. }) {
-                            tool_call_count += 1;
-                        }
-                        if matches!(&evt, crate::engine::AgentEvent::RunCompleted { .. }
-                            | crate::engine::AgentEvent::RunFailed { .. })
-                        {
-                            llm_call_count += 1; // rough: RunCompleted follows an LLM call
-                        }
-                        forward_event_to_progress(evt, &progress_tx);
-                    }
+                    Some(evt) => forward_event_to_progress(evt, &progress_tx),
                     None => {
                         // Channel closed — agent task finished or panicked.
                         break agent_handle.await;
@@ -279,30 +269,23 @@ async fn run_subagent<C: LLMClient + 'static>(
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::warn!(
                     timeout_secs = timeout.as_secs(),
-                    tool_calls = tool_call_count,
+                    tool_calls = metrics.tool_calls(),
                     "sub-agent timed out, aborting",
                 );
                 agent_handle.abort();
+                let _ = agent_handle.await;
+                emit_subagent_trace(&trace_store, &description, start, &memory, metrics);
                 let _ = progress_tx.send(Progress::Done(format!(
                     "Sub-agent timed out after {:.0}s",
                     timeout.as_secs_f64()
                 )));
-                // Emit trace even on timeout
-                emit_subagent_trace(&trace_store, &description, start, &memory, tool_call_count, llm_call_count);
                 return;
             }
         }
     };
 
     // 7. Emit subagent trace before the final result.
-    emit_subagent_trace(
-        &trace_store,
-        &description,
-        start,
-        &memory,
-        tool_call_count,
-        llm_call_count,
-    );
+    emit_subagent_trace(&trace_store, &description, start, &memory, metrics);
 
     // 8. Agent finished (or panicked).  Emit final result.
     let duration_ms = start.elapsed().as_millis() as u64;
@@ -311,7 +294,7 @@ async fn run_subagent<C: LLMClient + 'static>(
             tracing::info!(
                 duration_ms = duration_ms,
                 answer_len = answer.len(),
-                tool_calls = tool_call_count,
+                tool_calls = metrics.tool_calls(),
                 "sub-agent finished successfully",
             );
             let _ = progress_tx.send(Progress::Done(answer));
@@ -323,11 +306,7 @@ async fn run_subagent<C: LLMClient + 'static>(
         Err(join_err) => {
             // The agent task panicked.
             let msg = if let Ok(reason) = join_err.try_into_panic() {
-                let reason = reason
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| reason.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".into());
+                let reason = crate::engine::panic_message(&*reason);
                 format!("Sub-agent panicked: {reason}")
             } else {
                 "Sub-agent task was cancelled".into()
@@ -344,8 +323,7 @@ fn emit_subagent_trace(
     description: &str,
     start: Instant,
     memory: &SharedMemory,
-    tool_calls: usize,
-    llm_calls: usize,
+    metrics: &crate::observability::RunMetrics,
 ) {
     if let Some(store) = trace_store {
         let duration = start.elapsed();
@@ -358,9 +336,9 @@ fn emit_subagent_trace(
 
         store.emit(TraceEvent::SubagentFinished {
             description: description.to_string(),
-            steps: 0, // not tracked from parent side
-            llm_calls,
-            tool_calls,
+            steps: metrics.steps(),
+            llm_calls: metrics.llm_calls(),
+            tool_calls: metrics.tool_calls(),
             usage,
             duration,
         });
@@ -652,5 +630,106 @@ mod tests {
         let parent = parent_registry(&["read", "grep"]);
         let child = def_tool_registry(&parent, &[]);
         assert!(child.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn child_metrics_cover_retries_failures_and_timeout() {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Script(&'static str, AtomicUsize);
+        impl LLMClient for Script {
+            async fn generate(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                unreachable!()
+            }
+            async fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<BoxStream<'static, Result<StreamChunk, ProviderError>>, ProviderError>
+            {
+                let n = self.1.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    return Err(ProviderError::http_message("retry"));
+                }
+                let (delta, reason) = if n == 1 {
+                    (
+                        json!({"tool_calls":[
+                        {"index":0,"id":"a","type":"function","function":{"name":"read","arguments":"{}"}},
+                        {"index":1,"id":"b","type":"function","function":{"name":"absent","arguments":"{}"}}
+                        ]}),
+                        "tool_calls",
+                    )
+                } else {
+                    match self.0 {
+                        "timeout" => return Ok(Box::pin(futures_util::stream::pending())),
+                        "failure" => return Err(ProviderError::Parse("bad".into())),
+                        "interrupted" => {
+                            return Ok(Box::pin(futures_util::stream::iter([Err(
+                                ProviderError::http_message("lost"),
+                            )])));
+                        }
+                        _ => (json!({"content":"done"}), "stop"),
+                    }
+                };
+                let chunk = serde_json::from_value(json!({
+                    "id":"1", "model":"m", "object":"c", "created":1,
+                    "choices":[{"index":0,"delta":delta,"finish_reason":reason}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+                }))
+                .unwrap();
+                Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+            }
+        }
+        for (case, prefix, tokens) in [
+            ("success", "done", 6),
+            ("timeout", "Sub-agent timed out", 3),
+            ("failure", "Sub-agent error", 3),
+            ("interrupted", "Sub-agent error", 3),
+        ] {
+            let parent = Arc::new(TraceStore::new());
+            let child = Arc::new(TraceStore::new());
+            let (progress_tx, mut rx) = mpsc::unbounded_channel();
+            let run = SubagentRun {
+                child_store: child.clone(),
+                description: case.into(),
+                prompt: "go".into(),
+                progress_tx,
+            };
+            run_subagent(
+                Script(case, AtomicUsize::new(0)),
+                SubagentConfig {
+                    timeout_secs: Some(3),
+                    ..Default::default()
+                },
+                Arc::new(parent_registry(&["read"])),
+                parent_memory(),
+                Some(parent.clone()),
+                run,
+            )
+            .await;
+            let mut answers = vec![];
+            while let Some(event) = rx.recv().await {
+                if let Progress::Done(answer) = event {
+                    answers.push(answer);
+                }
+            }
+            assert_eq!(answers.len(), 1, "{case}");
+            assert!(answers[0].starts_with(prefix), "{case}: {answers:?}");
+            let m = &child.metrics;
+            assert_eq!(
+                (m.steps(), m.llm_calls(), m.llm_calls_total()),
+                (2, 2, 3),
+                "{case}"
+            );
+            assert_eq!(
+                (m.tool_calls(), m.tool_errors(), m.tool_rejections()),
+                (2, 1, 0),
+                "{case}"
+            );
+            assert_eq!(m.total_tokens(), tokens, "{case}");
+            assert_eq!(parent.metrics.total_tokens(), tokens, "{case}");
+        }
     }
 }

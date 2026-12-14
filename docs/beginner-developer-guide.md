@@ -853,7 +853,7 @@ The [Senior Developer Guide](senior-developer-guide.md) covers everything
 in depth:
 - Implementing your own LLM provider (e.g., Anthropic, OpenAI)
 - Manual `Tool` trait implementations for complex tools
-- The full `AgentHook` lifecycle (10 callbacks)
+- The full `AgentHook` lifecycle (11 callbacks)
 - `EngineContext` advanced wiring
 - Two-tier conversation compaction (Micro + Macro)
 - WorkspaceFs sandbox internals

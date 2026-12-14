@@ -369,4 +369,117 @@ mod tests {
         let out: Mock = finish(r#"{"value": 3}"#).unwrap();
         assert_eq!(out, Mock { value: 3 });
     }
+
+    use crate as agent_oxide;
+    use crate::agent_kit::AgentBlueprint;
+    use crate::provider::{CompletionResponse, ProviderError, StreamChunk};
+    use crate::tools::{Progress, ToolError};
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct RetryClient(Arc<AtomicUsize>);
+    impl LLMClient for RetryClient {
+        async fn generate(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!()
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> Result<
+            futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+            ProviderError,
+        > {
+            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(req.messages.len(), 2, "retry must start with fresh memory");
+            assert_eq!(req.messages[0].role, Role::System);
+            assert_eq!(req.messages[1].role, Role::User);
+            assert!(req.messages[1].content.contains("question"));
+            assert_eq!(req.tools.unwrap().len(), 3);
+            let text = if attempt == 0 {
+                "invalid"
+            } else {
+                r#"{"value":7}"#
+            };
+            let chunk = serde_json::from_value(serde_json::json!({
+                "id":"1", "object":"c", "created":1, "model":"m",
+                "choices":[{"index":0,"finish_reason":"stop","delta":{"content":text}}]
+            }))
+            .unwrap();
+            Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+        }
+    }
+
+    /// Calculate a value.
+    #[derive(Clone, crate::Agent)]
+    struct Calculator {
+        #[agent(client)]
+        client: RetryClient,
+    }
+    #[crate::agent_impl]
+    impl Calculator {
+        /// Return one.
+        fn one(&self) -> i32 {
+            1
+        }
+        /// Double a number.
+        fn double(&self, x: i32) -> i32 {
+            x * 2
+        }
+        /// Divide integers.
+        fn divide(&self, x: i32, y: i32) -> Result<i32, String> {
+            x.checked_div(y).ok_or("bad division".into())
+        }
+        /// Answer the question.
+        #[strategy(code_act, max_retries = 1)]
+        async fn answer(&self, question: String) -> Mock {}
+    }
+
+    #[tokio::test]
+    async fn generated_tools_and_structured_retry() {
+        let calc = Calculator {
+            client: Default::default(),
+        };
+        let mut registry = ToolRegistry::new();
+        calc.blueprint_register_tools(&mut registry);
+        assert_eq!(registry.len(), 3);
+        let divide = registry.get("divide").unwrap();
+        assert_eq!(divide.description().trim(), "Divide integers.");
+        let schema = divide.parameter_schema();
+        for key in ["x", "y"] {
+            assert_eq!(schema["properties"][key]["type"], "integer");
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(key))
+            );
+        }
+        for (name, args, expected) in [
+            ("one", "{}", "1"),
+            ("double", r#"{"x":3}"#, "6"),
+            ("divide", r#"{"x":8,"y":2}"#, "4"),
+        ] {
+            let mut stream = registry.execute_stream(name, args).unwrap().unwrap();
+            assert!(
+                matches!(stream.next().await,Some(Progress::Done(text)) if text==expected),
+                "{name}"
+            );
+        }
+        assert!(
+            matches!(divide.execute_stream(r#"{"x":8,"y":0}"#),Err(ToolError::Execution(e)) if e=="bad division")
+        );
+        assert!(matches!(
+            divide.execute_stream("{}"),
+            Err(ToolError::InvalidArgs(_))
+        ));
+        assert_eq!(
+            calc.answer("question".into()).await.unwrap(),
+            Mock { value: 7 }
+        );
+        assert_eq!(calc.client.0.load(Ordering::SeqCst), 2);
+    }
 }

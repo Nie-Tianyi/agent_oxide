@@ -598,6 +598,7 @@ impl<C: LLMClient> Agent<C> {
 
         Ok(())
     }
+
     async fn run_loop(
         &self,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -648,6 +649,7 @@ impl<C: LLMClient> Agent<C> {
 
         Ok((msg, reason, response.usage))
     }
+
     async fn stream_completion(
         &self,
         request: CompletionRequest,
@@ -682,10 +684,7 @@ impl<C: LLMClient> Agent<C> {
                     return Err(AgentError::StreamTimeout);
                 }
             };
-            let chunk = match chunk_result {
-                Ok(c) => c,
-                Err(e) => return Err(AgentError::Provider(e)),
-            };
+            let chunk = chunk_result?;
             if let Some(tx) = tx {
                 emit_chunk_events(tx, &chunk, &mut acc);
             } else {
@@ -1108,6 +1107,9 @@ async fn with_retry<T, F: Future<Output = Result<T, ProviderError>>>(
         attempt += 1;
         tracing::debug!(attempt, max_retries, ?delay, "retrying LLM request");
         tokio::time::sleep(delay).await;
+        for hook in hooks {
+            hook.on_llm_retry("default", attempt);
+        }
         delay = delay.saturating_mul(2);
     }
 }
@@ -1871,6 +1873,11 @@ mod tests {
             defaults
         );
         let custom = (4, 0, false);
+        let assembled = crate::agent_kit::AgentAssembler::new(client(), "m")
+            .config(kit.max_steps(4).max_retries(0).streaming(false))
+            .build()
+            .unwrap();
+        assert_eq!(settings(&assembled.ctx), custom);
         assert_eq!(
             settings(&ctx().max_steps(4).max_retries(0).streaming(false).build()),
             custom

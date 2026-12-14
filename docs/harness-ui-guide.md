@@ -49,14 +49,14 @@ let agent = Agent::builder(client, "deepseek-chat")
     .build();
 ```
 
-`AgentHook` has 10 callbacks, all default no-ops — sandbox, persistence,
+`AgentHook` has 11 callbacks, all default no-ops — sandbox, persistence,
 observability, compaction, and your own extensions are all just hooks:
 
 | Callback | Can intervene? |
 | -------- | -------------- |
 | `on_run_start` / `on_run_finish` | observe |
 | `on_step_start` | observe |
-| `on_llm_start` / `on_llm_end` / `on_llm_error` | observe |
+| `on_llm_start` / `on_llm_retry` / `on_llm_end` / `on_llm_error` | observe |
 | `before_tool_call` | **block** — return `Err` to reject the call |
 | `after_tool_call` / `on_tool_failed` / `on_tool_rejected` | observe |
 

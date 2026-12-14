@@ -133,9 +133,9 @@ pub enum TraceEvent {
         description: String,
         /// Number of ReAct steps the subagent executed.
         steps: usize,
-        /// Number of LLM calls the subagent made.
+        /// Logical LLM calls, counting retries of one request only once.
         llm_calls: usize,
-        /// Number of tool calls the subagent executed.
+        /// Completed tool calls, including failures and excluding rejections.
         tool_calls: usize,
         /// Token usage from the subagent (aggregated across all its LLM calls).
         usage: Usage,

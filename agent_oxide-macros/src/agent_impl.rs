@@ -552,3 +552,35 @@ fn is_result_type(output: &ReturnType) -> bool {
             )
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_unknown_strategy() {
+        let args: syn::Result<StrategyArgs> = syn::parse_str("other");
+        assert!(
+            args.unwrap()
+                .to_strategy()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unknown strategy")
+        );
+    }
+    #[test]
+    fn rejects_incompatible_impls() {
+        for (input, expected) in [
+            ("impl Display for Demo {}", "inherent"),
+            ("impl<T> Demo<T> {}", "generic"),
+            ("impl Demo {async fn answer(&self) {}}", "return"),
+            (
+                "impl Demo { async fn answer(&self)->Result<String,E>{}}",
+                "plain value",
+            ),
+        ] {
+            let err = expand_impl(syn::parse_str(input).unwrap()).unwrap_err();
+            assert!(err.to_string().contains(expected), "{input}: {err}");
+        }
+    }
+}

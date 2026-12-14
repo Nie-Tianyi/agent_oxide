@@ -5,7 +5,7 @@
 //! Events are dispatched to the [`tracing`] infrastructure via [`TraceStore::emit`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -31,17 +31,6 @@ pub struct ObservabilityHook {
     /// Captured at `before_tool_call` for computing tool execution duration,
     /// keyed by tool call ID.
     tool_starts: Mutex<HashMap<String, Instant>>,
-
-    /// 1-indexed current step number.
-    current_step: AtomicUsize,
-    /// Total LLM calls (including retries) in the current run.
-    llm_call_count: AtomicUsize,
-    /// Total tool calls (excluding rejections) in the current run.
-    tool_call_count: AtomicUsize,
-    /// Total LLM errors in the current run.
-    llm_error_count: AtomicUsize,
-    /// Total tool rejections in the current run.
-    tool_rejection_count: AtomicUsize,
 }
 
 impl ObservabilityHook {
@@ -52,11 +41,6 @@ impl ObservabilityHook {
             run_start: Mutex::new(None),
             llm_start: Mutex::new(None),
             tool_starts: Mutex::new(HashMap::new()),
-            current_step: AtomicUsize::new(0),
-            llm_call_count: AtomicUsize::new(0),
-            tool_call_count: AtomicUsize::new(0),
-            llm_error_count: AtomicUsize::new(0),
-            tool_rejection_count: AtomicUsize::new(0),
         }
     }
 
@@ -73,11 +57,6 @@ impl AgentHook for ObservabilityHook {
     async fn on_run_start(&self, session_id: &str, user_input: &str, _memory: &SharedMemory) {
         // Reset per-run accumulators.
         self.store.reset_metrics();
-        self.llm_call_count.store(0, Ordering::Relaxed);
-        self.tool_call_count.store(0, Ordering::Relaxed);
-        self.llm_error_count.store(0, Ordering::Relaxed);
-        self.tool_rejection_count.store(0, Ordering::Relaxed);
-        self.current_step.store(0, Ordering::Relaxed);
         if let Ok(mut ts) = self.tool_starts.lock() {
             ts.clear();
         }
@@ -145,9 +124,9 @@ impl AgentHook for ObservabilityHook {
         self.emit(TraceEvent::RunFinished {
             outcome: outcome_str,
             total_duration: duration,
-            total_steps: self.current_step.load(Ordering::Relaxed),
-            total_llm_calls: self.llm_call_count.load(Ordering::Relaxed),
-            total_tool_calls: self.tool_call_count.load(Ordering::Relaxed),
+            total_steps: self.store.metrics.steps(),
+            total_llm_calls: self.store.metrics.llm_calls_total(),
+            total_tool_calls: self.store.metrics.tool_calls(),
             cumulative_usage,
         });
 
@@ -160,7 +139,6 @@ impl AgentHook for ObservabilityHook {
     // ── Step lifecycle ─────────────────────────────────────────────────────────
 
     fn on_step_start(&self, _session_id: &str, step: usize, _max_steps: usize) {
-        self.current_step.store(step, Ordering::Relaxed);
         self.store.metrics.step_count.store(step, Ordering::Relaxed);
         self.emit(TraceEvent::StepStarted { step });
     }
@@ -168,7 +146,11 @@ impl AgentHook for ObservabilityHook {
     // ── LLM lifecycle ──────────────────────────────────────────────────────────
 
     async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let step = self.current_step.load(Ordering::Relaxed);
+        let step = self.store.metrics.steps();
+        self.store
+            .metrics
+            .total_llm_calls
+            .fetch_add(1, Ordering::Relaxed);
         let message_count = memory.read().map(|m| m.len()).unwrap_or(0);
 
         let now = Instant::now();
@@ -183,8 +165,19 @@ impl AgentHook for ObservabilityHook {
         });
     }
 
+    fn on_llm_retry(&self, _: &str, _: usize) {
+        self.store
+            .metrics
+            .total_llm_retries
+            .fetch_add(1, Ordering::Relaxed);
+        self.store
+            .metrics
+            .total_llm_calls
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn on_llm_end(&self, _session_id: &str, _response: &Message) {
-        let step = self.current_step.load(Ordering::Relaxed);
+        let step = self.store.metrics.steps();
         let duration = self
             .llm_start
             .lock()
@@ -206,12 +199,6 @@ impl AgentHook for ObservabilityHook {
 
         self.store.metrics.add_token_usage(&usage);
         self.store.metrics.add_step_tokens(step, usage.clone());
-
-        self.llm_call_count.fetch_add(1, Ordering::Relaxed);
-        self.store
-            .metrics
-            .total_llm_calls
-            .fetch_add(1, Ordering::Relaxed);
 
         let finish_reason = _response
             .tool_calls
@@ -236,7 +223,7 @@ impl AgentHook for ObservabilityHook {
         attempt: usize,
         will_retry: bool,
     ) {
-        let step = self.current_step.load(Ordering::Relaxed);
+        let step = self.store.metrics.steps();
         let duration = self
             .llm_start
             .lock()
@@ -245,18 +232,6 @@ impl AgentHook for ObservabilityHook {
             .map(|start| start.elapsed())
             .unwrap_or_default();
 
-        self.llm_call_count.fetch_add(1, Ordering::Relaxed);
-        self.llm_error_count.fetch_add(1, Ordering::Relaxed);
-        self.store
-            .metrics
-            .total_llm_calls
-            .fetch_add(1, Ordering::Relaxed);
-        if will_retry {
-            self.store
-                .metrics
-                .total_llm_retries
-                .fetch_add(1, Ordering::Relaxed);
-        }
         self.store.metrics.add_error(error.to_string());
 
         self.emit(TraceEvent::LlmCallFailed {
@@ -271,7 +246,7 @@ impl AgentHook for ObservabilityHook {
     // ── Tool lifecycle ─────────────────────────────────────────────────────────
 
     fn before_tool_call(&self, _session_id: &str, tool_call: &ToolCall) -> Result<(), AgentError> {
-        let step = self.current_step.load(Ordering::Relaxed);
+        let step = self.store.metrics.steps();
 
         if let Ok(mut ts) = self.tool_starts.lock() {
             ts.insert(tool_call.id.clone(), Instant::now());
@@ -295,7 +270,6 @@ impl AgentHook for ObservabilityHook {
             .map(|start| start.elapsed())
             .unwrap_or_default();
 
-        self.tool_call_count.fetch_add(1, Ordering::Relaxed);
         self.store
             .metrics
             .total_tool_calls
@@ -322,7 +296,6 @@ impl AgentHook for ObservabilityHook {
             .map(|start| start.elapsed())
             .unwrap_or_default();
 
-        self.tool_call_count.fetch_add(1, Ordering::Relaxed);
         self.store
             .metrics
             .total_tool_calls
@@ -349,10 +322,9 @@ impl AgentHook for ObservabilityHook {
         if let Ok(mut ts) = self.tool_starts.lock() {
             ts.remove(&tool_call.id);
         }
-        self.tool_rejection_count.fetch_add(1, Ordering::Relaxed);
         self.store
             .metrics
-            .total_tool_errors
+            .total_tool_rejections
             .fetch_add(1, Ordering::Relaxed);
 
         self.emit(TraceEvent::ToolCallRejected {
@@ -360,5 +332,46 @@ impl AgentHook for ObservabilityHook {
             tool_name: tool_call.function.name.clone(),
             reason: error.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn counts_started_calls_and_separates_rejections() {
+        let store = Arc::new(TraceStore::new());
+        let memory = SharedMemory::default();
+        let h = ObservabilityHook::new(store.clone(), memory.clone());
+        let m = &store.metrics;
+        h.on_run_start("s", "", &memory).await;
+        h.on_step_start("s", 1, 3);
+        h.on_llm_start("s", &memory).await;
+        assert_eq!((m.steps(), m.llm_calls(), m.llm_calls_total()), (1, 1, 1));
+        h.on_llm_error("s", &ProviderError::http_message("busy"), 0, true);
+        assert_eq!(m.llm_calls_total(), 1, "backoff is not a request");
+        h.on_llm_retry("s", 1);
+        assert_eq!((m.llm_calls(), m.llm_calls_total()), (1, 2));
+        let tc: ToolCall = serde_json::from_value(serde_json::json!({
+            "index":0, "id":"1", "type":"function",
+            "function":{"name":"test","arguments":"{}"}
+        }))
+        .unwrap();
+        h.before_tool_call("s", &tc).unwrap();
+        h.on_tool_rejected("s", &tc, "no");
+        assert_eq!(
+            (m.tool_calls(), m.tool_errors(), m.tool_rejections()),
+            (0, 0, 1)
+        );
+        h.on_run_start("s", "new", &memory).await;
+        assert_eq!(
+            (
+                m.steps(),
+                m.llm_calls(),
+                m.llm_calls_total(),
+                m.tool_rejections()
+            ),
+            (0, 0, 0, 0)
+        );
     }
 }

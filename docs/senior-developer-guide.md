@@ -651,7 +651,7 @@ share across agents (e.g., parent agent and subagents).
 
 ### Hook interface
 
-See the [full trait](../src/core/engine/hooks.rs) and [0.8 migration examples](migration-guide-0.7.0-to-0.8.0.md).
+See the [full trait](../src/core/engine/hooks.rs) and [0.9 migration examples](migration-guide-0.7.0-to-0.9.0.md).
 The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
 The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
 

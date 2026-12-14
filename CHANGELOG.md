@@ -7,12 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-15
+
+This is the first crates.io release after 0.7.0. See the
+[0.7 to 0.9 migration guide](docs/migration-guide-0.7.0-to-0.9.0.md)
+for hook signatures, provider requirements and event handling.
+
 ### Breaking changes
 
-- Three lifecycle callbacks now use async methods. The engine awaits each hook in registration order. Both public `block_on` exports were removed. See the [0.8 migration guide](docs/migration-guide-0.7.0-to-0.8.0.md).
+- `on_run_start`, `on_llm_start` and `on_run_finish` are now async.
+  The engine awaits hooks in registration order. Both public `block_on`
+  exports were removed.
+- Streaming and non-streaming completions must supply a consistent finish
+  reason. The engine rejects incomplete responses, blank final answers and
+  malformed tool batches before committing the response or executing tools.
+  Update exhaustive matches on `AgentError` for the new variants.
 
 ### Added
 
+- `agent_oxide::async_trait` is available for hook implementations.
+- The optional `on_llm_retry` callback fires after backoff, just before the
+  next attempt. `RunMetrics::llm_calls()` counts logical calls and
+  `llm_calls_total()` includes retries.
+- `ToolRegistry` implements `Clone`. Copies share tool instances and maintain
+  independent registration maps.
 - **`examples/full_stack_agent.rs`** — a core-API (non-NOOA) reference
   wiring: one agent carrying every hook the crate ships
   (`ObservabilityHook`, `PersistenceHook`, `SkillHook`, `MicroCompactHook`,
@@ -25,6 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   phase-tagged `AgentEvent` stream, auto-answering `InterventionRequired`
   through the `ResponseRouter`.  Runs an offline assembly audit when
   `DEEPSEEK_API` is unset.
+
+### Fixed
+
+- The engine retains trailing usage chunks and preserves the original call
+  ID and result position when a parallel tool task panics.
+- Subagent traces report actual steps and logical calls, including work
+  completed before timeout. Tool rejections have their own counter.
+- Compaction discards stale summaries when history changes during generation.
+- Windows shell timeouts use the child handle as a fallback. Glob patterns
+  now work under directories with literal braces in their names.
 
 ## [0.7.0] - 2026-09-02
 
@@ -275,5 +303,7 @@ Breaking changes above are documented with before/after code in
   (`collapsible_if`); no behavioral change.
 
 
+[Unreleased]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.7.0...v0.9.0
 [0.6.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.5.0...v0.6.0
 [0.5.1]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.5.0...v0.5.1

@@ -125,7 +125,8 @@ Everything ships in **two crates**: `agent_oxide` (all framework code) and
 ```toml
 [dependencies]
 agent_oxide = "0.9.0"
-agent-oxide-macros = "0.8"
+# Optional. The main crate re-exports the macros.
+agent-oxide-macros = "0.9.0"
 ```
 
 Every feature is a module of `agent_oxide`:
@@ -454,7 +455,7 @@ Tests are **inline** (`#[cfg(test)] mod tests { ... }`) co-located with source
 | [agent-kit-guide.md](docs/agent-kit-guide.md) | NOOA full reference — macros, strategies, structured output, `into_agent` |
 | [nooa-agent-guide.md](docs/nooa-agent-guide.md) | Step-by-step tutorial — define your first NOOA agent, one concept at a time |
 | [harness-ui-guide.md](docs/harness-ui-guide.md) | Build your own Harness (orchestration, SKILLs, plugins) and UI layers with the core APIs |
-| [0.7 to 0.8 migration](docs/migration-guide-0.7.0-to-0.8.0.md) | Async hook signatures, ordering and cancellation |
+| [0.7 to 0.9 migration](docs/migration-guide-0.7.0-to-0.9.0.md) | Async hooks, response validation, retries and cancellation |
 | [migration-guide-0.5.1-to-0.6.0.md](docs/migration-guide-0.5.1-to-0.6.0.md) | Upgrade downstream crates from 0.5.1 to 0.6.0 — every breaking change with before/after code |
 
 ## License

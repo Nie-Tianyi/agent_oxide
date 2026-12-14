@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A single message in a conversation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     /// The role of the message author.
     pub role: Role,
@@ -85,7 +85,7 @@ impl Role {
 }
 
 /// A tool call emitted by the model in a streaming or non-streaming response.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     /// Tool-call index within the choice.
     #[serde(default)]
@@ -101,7 +101,7 @@ pub struct ToolCall {
 }
 
 /// The kind of tool call — currently only `Function` is supported.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum ToolCallKind {
@@ -110,7 +110,7 @@ pub enum ToolCallKind {
     Function,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallFunction {
     #[serde(default)]
     pub name: String,

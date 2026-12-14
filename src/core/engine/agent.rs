@@ -267,11 +267,7 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// Returns the final assistant text on success.
     pub async fn run(&self, user_input: &str) -> Result<String, AgentError> {
-        if self.ctx.streaming {
-            self.run_streaming_loop(user_input, None).await
-        } else {
-            self.run_non_streaming_loop(user_input, None).await
-        }
+        self.run_inner(user_input, None).await
     }
 
     pub async fn run_with_events(
@@ -279,10 +275,23 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         tx: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<String, AgentError> {
-        if self.ctx.streaming {
-            self.run_streaming_loop(user_input, Some(tx)).await
-        } else {
-            self.run_non_streaming_loop(user_input, Some(tx)).await
+        self.run_inner(user_input, Some(tx)).await
+    }
+
+    // Finalize only after the loop has returned and dropped all lock guards.
+    async fn run_inner(
+        &self,
+        user_input: &str,
+        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<String, AgentError> {
+        let result = match self.begin_run(user_input, &tx).await {
+            Err(err) => Err(err),
+            Ok(()) if self.ctx.streaming => self.run_streaming_loop(tx.clone()).await,
+            Ok(()) => self.run_non_streaming_loop(tx.clone()).await,
+        };
+        match result {
+            Ok(answer) => self.finish_run(answer, &tx).await,
+            Err(err) => self.fail_run(err, &tx).await,
         }
     }
 
@@ -332,13 +341,14 @@ impl<C: LLMClient> Agent<C> {
     }
 
     /// Begin a run: notify hooks, emit RunStarted, push user message.
-    fn begin_run(
+    async fn begin_run(
         &self,
         user_input: &str,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         for hook in &self.ctx.hooks {
-            hook.on_run_start("default", user_input, &self.ctx.memory);
+            hook.on_run_start("default", user_input, &self.ctx.memory)
+                .await;
         }
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::RunStarted {
@@ -358,18 +368,18 @@ impl<C: LLMClient> Agent<C> {
 
     /// Run step-level hooks (on_step_start + on_llm_start) and return the
     /// context vector for the LLM call.
-    fn prepare_llm_call(&self, steps: usize) -> Result<Vec<Message>, AgentError> {
+    async fn prepare_llm_call(&self, steps: usize) -> Result<Vec<Message>, AgentError> {
         for hook in &self.ctx.hooks {
             hook.on_step_start("default", steps, self.ctx.max_steps);
         }
         for hook in &self.ctx.hooks {
-            hook.on_llm_start("default", &self.ctx.memory);
+            hook.on_llm_start("default", &self.ctx.memory).await;
         }
         Ok(self.lock_memory_read()?.to_context_vec())
     }
 
     /// Emit failure events, notify hooks, and return the error.
-    fn fail_run(
+    async fn fail_run(
         &self,
         err: AgentError,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -387,7 +397,8 @@ impl<C: LLMClient> Agent<C> {
                     error: err.to_string(),
                 },
                 &self.ctx.memory,
-            );
+            )
+            .await;
         }
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::Done);
@@ -396,7 +407,7 @@ impl<C: LLMClient> Agent<C> {
     }
 
     /// Emit success events, notify hooks, and return the answer.
-    fn finish_run(
+    async fn finish_run(
         &self,
         answer: String,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -413,7 +424,8 @@ impl<C: LLMClient> Agent<C> {
                     answer: answer.clone(),
                 },
                 &self.ctx.memory,
-            );
+            )
+            .await;
         }
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::Done);
@@ -693,17 +705,12 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// This method does **not** directly handle cancellation — the caller
     /// (typically a TUI) should wrap the future in a [`tokio::select!`] with
-    /// a cancellation channel, then call [`fail_run`] or send `AgentEvent::Cancelled`
+    /// a cancellation channel, then send `AgentEvent::Cancelled` and `AgentEvent::Done`
     /// externally.  See the downstream binary for the TUI-side cancellation pattern.
     async fn run_streaming_loop(
         &self,
-        user_input: &str,
         tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        if let Err(e) = self.begin_run(user_input, &tx) {
-            return self.fail_run(e, &tx);
-        }
-
         let mut steps = 0;
         loop {
             if steps >= self.ctx.max_steps {
@@ -712,7 +719,7 @@ impl<C: LLMClient> Agent<C> {
                     max_steps = self.ctx.max_steps,
                     "max steps reached"
                 );
-                return self.fail_run(AgentError::MaxStepsReached(self.ctx.max_steps), &tx);
+                return Err(AgentError::MaxStepsReached(self.ctx.max_steps));
             }
             steps += 1;
 
@@ -723,16 +730,9 @@ impl<C: LLMClient> Agent<C> {
             // between an assistant tool_calls message and its tool
             // results violates the provider API contract.
             {
-                let pending = self.ctx.pending_hints.lock().map_err(memory_poisoned);
-                let mut pending = match pending {
-                    Ok(p) => p,
-                    Err(e) => return self.fail_run(e, &tx),
-                };
+                let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
                 if !pending.is_empty() {
-                    let mut mem = match self.lock_memory() {
-                        Ok(m) => m,
-                        Err(e) => return self.fail_run(e, &tx),
-                    };
+                    let mut mem = self.lock_memory()?;
                     tracing::debug!(hint_count = pending.len(), "draining pending user hints");
                     for msg in pending.drain(..) {
                         mem.push(msg);
@@ -744,10 +744,7 @@ impl<C: LLMClient> Agent<C> {
             //    snapshot the full conversation history from memory.  The
             //    context includes the system prompt, all prior user/assistant
             //    messages, and any tool-call results from previous steps.
-            let messages = match self.prepare_llm_call(steps) {
-                Ok(m) => m,
-                Err(e) => return self.fail_run(e, &tx),
-            };
+            let messages = self.prepare_llm_call(steps).await?;
             let tools = self.ctx.tools.to_tool_defs();
             let request = CompletionRequest::new(&self.ctx.model, messages)
                 .with_stream(true)
@@ -755,17 +752,13 @@ impl<C: LLMClient> Agent<C> {
                 .with_reasoning_effort(ReasoningEffort::Max);
 
             // ── Open SSE stream with retry + exponential backoff ──
-            let mut stream = match stream_with_retry(
+            let mut stream = stream_with_retry(
                 &self.ctx.llm,
                 request.clone(),
                 self.ctx.max_retries,
                 &self.ctx.hooks,
             )
-            .await
-            {
-                Ok(s) => s,
-                Err(e) => return self.fail_run(e, &tx),
-            };
+            .await?;
 
             // ── Per-chunk timeout — prevents hanging forever on a stalled
             //    SSE connection.  120s is long enough for the provider to
@@ -789,12 +782,12 @@ impl<C: LLMClient> Agent<C> {
                             timeout_secs = STREAM_CHUNK_TIMEOUT_SECS,
                             "SSE stream timed out — no chunk received from provider",
                         );
-                        return self.fail_run(AgentError::StreamTimeout, &tx);
+                        return Err(AgentError::StreamTimeout);
                     }
                 };
                 let chunk = match chunk_result {
                     Ok(c) => c,
-                    Err(e) => return self.fail_run(AgentError::Provider(e), &tx),
+                    Err(e) => return Err(AgentError::Provider(e)),
                 };
                 if let Some(ref tx) = tx {
                     emit_chunk_events(tx, &chunk, &mut acc);
@@ -813,10 +806,7 @@ impl<C: LLMClient> Agent<C> {
             // ── Write usage to memory so hooks (e.g. MacroCompact) can
             //    read the exact prompt-token count in the next on_llm_start.
             {
-                let mut mem = match self.lock_memory() {
-                    Ok(m) => m,
-                    Err(e) => return self.fail_run(e, &tx),
-                };
+                let mut mem = self.lock_memory()?;
                 if let Some(ref u) = last_usage {
                     mem.usage_history.push(u.clone());
                 }
@@ -837,17 +827,12 @@ impl<C: LLMClient> Agent<C> {
             if has_tool_calls {
                 // Tool calls → execute them, push results to memory, loop
                 // again so the LLM can see the tool outputs.
-                if let Err(e) = self.execute_tool_calls(&assistant_msg, &tx).await {
-                    return self.fail_run(e, &tx);
-                }
+                self.execute_tool_calls(&assistant_msg, &tx).await?;
             } else if is_truncated {
                 // Truncated → push the partial message to memory and spin
                 // again.  The next LLM call will see its own partial output
                 // in context and continue generation.
-                let mut mem = match self.lock_memory() {
-                    Ok(m) => m,
-                    Err(e) => return self.fail_run(e, &tx),
-                };
+                let mut mem = self.lock_memory()?;
                 mem.push(assistant_msg);
             } else {
                 // Final answer → push to memory and return.  The write
@@ -857,26 +842,18 @@ impl<C: LLMClient> Agent<C> {
                 // thread, so holding the write lock across finish_run
                 // self-deadlocks.
                 {
-                    let mut mem = match self.lock_memory() {
-                        Ok(m) => m,
-                        Err(e) => return self.fail_run(e, &tx),
-                    };
+                    let mut mem = self.lock_memory()?;
                     mem.push(assistant_msg.clone());
                 }
-                return self.finish_run(assistant_msg.content, &tx);
+                return Ok(assistant_msg.content);
             }
         }
     }
 
     async fn run_non_streaming_loop(
         &self,
-        user_input: &str,
         tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        if let Err(e) = self.begin_run(user_input, &tx) {
-            return self.fail_run(e, &tx);
-        }
-
         let mut steps = 0;
         loop {
             if steps >= self.ctx.max_steps {
@@ -885,22 +862,15 @@ impl<C: LLMClient> Agent<C> {
                     max_steps = self.ctx.max_steps,
                     "max steps reached"
                 );
-                return self.fail_run(AgentError::MaxStepsReached(self.ctx.max_steps), &tx);
+                return Err(AgentError::MaxStepsReached(self.ctx.max_steps));
             }
             steps += 1;
 
             // ── Drain any user hints queued during tool execution. ──
             {
-                let pending = self.ctx.pending_hints.lock().map_err(memory_poisoned);
-                let mut pending = match pending {
-                    Ok(p) => p,
-                    Err(e) => return self.fail_run(e, &tx),
-                };
+                let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
                 if !pending.is_empty() {
-                    let mut mem = match self.lock_memory() {
-                        Ok(m) => m,
-                        Err(e) => return self.fail_run(e, &tx),
-                    };
+                    let mut mem = self.lock_memory()?;
                     tracing::debug!(hint_count = pending.len(), "draining pending user hints");
                     for msg in pending.drain(..) {
                         mem.push(msg);
@@ -908,34 +878,27 @@ impl<C: LLMClient> Agent<C> {
                 }
             }
 
-            let messages = match self.prepare_llm_call(steps) {
-                Ok(m) => m,
-                Err(e) => return self.fail_run(e, &tx),
-            };
+            let messages = self.prepare_llm_call(steps).await?;
             let tools = self.ctx.tools.to_tool_defs();
             let request = CompletionRequest::new(&self.ctx.model, messages)
                 .with_stream(false)
                 .with_tools(tools)
                 .with_reasoning_effort(ReasoningEffort::Max);
 
-            let response = match generate_with_retry(
+            let response = generate_with_retry(
                 &self.ctx.llm,
                 request,
                 self.ctx.max_retries,
                 &self.ctx.hooks,
             )
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => return self.fail_run(e, &tx),
-            };
+            .await?;
 
             // ── Capture token usage before consuming `response.choices` ──
             let last_usage = response.usage.clone();
 
             let choice = match response.choices.into_iter().next() {
                 Some(c) => c,
-                None => return self.fail_run(AgentError::NoChoices, &tx),
+                None => return Err(AgentError::NoChoices),
             };
 
             let content = choice.message.content.unwrap_or_default();
@@ -956,10 +919,7 @@ impl<C: LLMClient> Agent<C> {
             // ── Write usage to memory so hooks can read prompt_tokens
             //    in the next on_llm_start invocation.
             {
-                let mut mem = match self.lock_memory() {
-                    Ok(m) => m,
-                    Err(e) => return self.fail_run(e, &tx),
-                };
+                let mut mem = self.lock_memory()?;
                 if let Some(ref u) = last_usage {
                     mem.usage_history.push(u.clone());
                 }
@@ -982,27 +942,19 @@ impl<C: LLMClient> Agent<C> {
 
             if has_tool_calls {
                 // Tool calls: delegate to shared executor.
-                if let Err(e) = self.execute_tool_calls(&msg, &tx).await {
-                    return self.fail_run(e, &tx);
-                }
+                self.execute_tool_calls(&msg, &tx).await?;
             } else if is_truncated {
-                let mut mem = match self.lock_memory() {
-                    Ok(m) => m,
-                    Err(e) => return self.fail_run(e, &tx),
-                };
+                let mut mem = self.lock_memory()?;
                 mem.push(msg);
             } else {
                 // Same deadlock hazard as the streaming loop: drop the
                 // write guard before finish_run, whose on_run_finish
                 // hooks take memory.read() on this thread.
                 {
-                    let mut mem = match self.lock_memory() {
-                        Ok(m) => m,
-                        Err(e) => return self.fail_run(e, &tx),
-                    };
+                    let mut mem = self.lock_memory()?;
                     mem.push(msg);
                 }
-                return self.finish_run(content, &tx);
+                return Ok(content);
             }
         }
     }
@@ -1770,8 +1722,14 @@ mod tests {
         write_locked: Arc<AtomicBool>,
     }
 
+    #[crate::async_trait]
     impl AgentHook for WriteLockFreeHook {
-        fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, memory: &SharedMemory) {
+        async fn on_run_finish(
+            &self,
+            _session_id: &str,
+            _outcome: &RunOutcome,
+            memory: &SharedMemory,
+        ) {
             if memory.try_read().is_err() {
                 self.write_locked.store(true, Ordering::SeqCst);
             }
@@ -1876,5 +1834,121 @@ mod tests {
             !write_locked.load(Ordering::SeqCst),
             "engine must release the memory write lock before on_run_finish hooks run"
         );
+    }
+
+    struct OrderedHook {
+        first: bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[crate::async_trait]
+    impl AgentHook for OrderedHook {
+        async fn on_run_start(&self, _: &str, _: &str, memory: &SharedMemory) {
+            if self.first {
+                tokio::task::yield_now().await;
+                memory
+                    .try_write()
+                    .unwrap()
+                    .push(Message::new(Role::System, "seed"));
+            }
+            assert_eq!(memory.try_read().unwrap().messages.len(), 1);
+            self.log
+                .lock()
+                .unwrap()
+                .push(if self.first { "a-start" } else { "b-start" });
+        }
+
+        async fn on_llm_start(&self, _: &str, memory: &SharedMemory) {
+            assert_eq!(memory.try_read().unwrap().messages.len(), 2);
+            if self.first {
+                tokio::task::yield_now().await;
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(if self.first { "a-llm" } else { "b-llm" });
+        }
+
+        async fn on_run_finish(&self, _: &str, outcome: &RunOutcome, memory: &SharedMemory) {
+            assert!(memory.try_write().is_ok());
+            if self.first {
+                tokio::task::yield_now().await;
+            }
+            self.log.lock().unwrap().push(match (self.first, outcome) {
+                (true, RunOutcome::Success { .. }) => "a-ok",
+                (false, RunOutcome::Success { .. }) => "b-ok",
+                (true, RunOutcome::Error { .. }) => "a-error",
+                (false, RunOutcome::Error { .. }) => "b-error",
+                _ => panic!("unexpected cancellation"),
+            });
+        }
+    }
+
+    async fn check_order<C: LLMClient + 'static>(client: C, streaming: bool, fail: bool) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hook = |first| OrderedHook {
+            first,
+            log: log.clone(),
+        };
+        let agent = Agent::builder(client, "test")
+            .streaming(streaming)
+            .max_steps(if fail { 0 } else { 1 })
+            .hook(hook(true))
+            .hook(hook(false))
+            .build();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move { agent.run_with_events("test", tx).await });
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentEvent::RunStarted { .. } => events.push("start"),
+                AgentEvent::RunCompleted { .. } => events.push("ok"),
+                AgentEvent::RunFailed { .. } => events.push("error"),
+                AgentEvent::Done => {
+                    assert!(matches!(
+                        log.lock().unwrap().last(),
+                        Some(&"b-ok" | &"b-error")
+                    ));
+                    events.push("done");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(task.await.unwrap().is_err(), fail);
+        assert_eq!(events, ["start", if fail { "error" } else { "ok" }, "done"]);
+        let expected = if fail {
+            vec!["a-start", "b-start", "a-error", "b-error"]
+        } else {
+            vec!["a-start", "b-start", "a-llm", "b-llm", "a-ok", "b-ok"]
+        };
+        assert_eq!(*log.lock().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn ordered_hooks_current_thread() {
+        for fail in [false, true] {
+            check_order(
+                ScriptedClient {
+                    responses: Mutex::new(VecDeque::from([plain_response("done")])),
+                },
+                false,
+                fail,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_hooks_streaming_multi_thread() {
+        for fail in [false, true] {
+            check_order(
+                ScriptedStreamClient {
+                    chunks: Mutex::new(final_answer_chunks("done")),
+                },
+                true,
+                fail,
+            )
+            .await;
+        }
     }
 }

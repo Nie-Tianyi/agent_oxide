@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Three lifecycle callbacks now use async methods. The engine awaits each hook in registration order. Both public `block_on` exports were removed. See the [0.8 migration guide](docs/migration-guide-0.7.0-to-0.8.0.md).
+
 ### Added
 
 - **`examples/full_stack_agent.rs`** — a core-API (non-NOOA) reference

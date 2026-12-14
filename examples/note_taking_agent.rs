@@ -60,7 +60,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "buy milk".to_string(),
                     "call bob".to_string(),
                 ])),
-            });
+            })
+            .await;
             println!("example finished (set DEEPSEEK_API to run the live note check)");
             return Ok(());
         }
@@ -72,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Adds the notes through the `add_note` tool, then checks the
     // hook pipeline / context prompt pick them up.
-    validate_context(&agent);
+    validate_context(&agent).await;
 
     // Live: ask — the notes added through the tool must be visible.
     let answer = agent
@@ -106,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Blueprint-level checks that need no LLM: the context hook renders the
 /// notes field, and `agent_context_prompt()` inlines them for generation
 /// methods.
-fn validate_context(agent: &NoteTakingAgent) {
+async fn validate_context(agent: &NoteTakingAgent) {
     // 0. Add notes through the tool — proves the tool writes are visible
     // to both the hook pipeline and `agent_context_prompt()`.
     agent.add_note("buy milk".to_string());
@@ -125,7 +126,7 @@ fn validate_context(agent: &NoteTakingAgent) {
     let mem = std::sync::Arc::new(std::sync::RwLock::new(
         agent_oxide::agent_kit::memory::Memory::new(),
     ));
-    hooks[0].on_llm_start("session", &mem);
+    hooks[0].on_llm_start("session", &mem).await;
     let msgs = mem.read().expect("lock").to_context_vec();
     let injected = msgs
         .iter()

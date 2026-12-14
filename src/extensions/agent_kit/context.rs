@@ -125,8 +125,9 @@ impl Default for ContextBlockHook {
     }
 }
 
+#[crate::async_trait]
 impl AgentHook for ContextBlockHook {
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         let Ok(mut mem) = memory.write() else {
             tracing::error!("memory lock poisoned — context blocks not injected");
             return;
@@ -160,20 +161,20 @@ mod tests {
         std::sync::Arc::new(std::sync::RwLock::new(Memory::new()))
     }
 
-    #[test]
-    fn test_static_block_renders() {
+    #[tokio::test]
+    async fn test_static_block_renders() {
         let hook = ContextBlockHook::new_with(|h| {
             h.add_static("project", 10, "You are working on a Rust project.");
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem);
+        hook.on_llm_start("s", &mem).await;
         let msgs = mem.read().unwrap().to_context_vec();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.starts_with("[CONTEXT:project]"));
     }
 
-    #[test]
-    fn test_dynamic_block_rereads() {
+    #[tokio::test]
+    async fn test_dynamic_block_rereads() {
         let value = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
         let value2 = value.clone();
         let hook = ContextBlockHook::new_with(|h| {
@@ -185,9 +186,9 @@ mod tests {
             });
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem);
+        hook.on_llm_start("s", &mem).await;
         value.store(42, std::sync::atomic::Ordering::Relaxed);
-        hook.on_llm_start("s", &mem);
+        hook.on_llm_start("s", &mem).await;
         let msgs = mem.read().unwrap().to_context_vec();
         assert_eq!(msgs.len(), 1, "remove-then-reinsert keeps exactly one");
         assert!(
@@ -196,24 +197,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_none_omits_block() {
+    #[tokio::test]
+    async fn test_none_omits_block() {
         let hook = ContextBlockHook::new_with(|h| {
             h.add_dynamic("maybe", 10, || None);
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem);
+        hook.on_llm_start("s", &mem).await;
         assert!(mem.read().unwrap().to_context_vec().is_empty());
     }
 
-    #[test]
-    fn test_priority_order() {
+    #[tokio::test]
+    async fn test_priority_order() {
         let hook = ContextBlockHook::new_with(|h| {
             h.add_static("late", 100, "L");
             h.add_static("early", 10, "E");
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem);
+        hook.on_llm_start("s", &mem).await;
         let msgs = mem.read().unwrap().to_context_vec();
         assert!(msgs[0].content.contains("early"));
         assert!(msgs[1].content.contains("late"));

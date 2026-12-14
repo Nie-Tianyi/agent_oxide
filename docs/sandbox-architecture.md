@@ -145,6 +145,6 @@ patterns = ["rm -rf\\s+(/|~)", "sudo\\s+", "shutdown", ...]
 
 4. **Full-chain auditing** — from classification → decision → execution → result, every step is recorded to `.agent/audit.jsonl` for later traceability.
 
-5. **Non-blocking execution** — `Tool::execute` and `AgentHook` methods are synchronous, but `ShellTool` runs the command on a background thread and streams progress over a channel (same pattern as `SubagentTool`) — the tokio worker driving the tool loop stays free, and `InProgress` events reach the TUI live. `ShellRunner::run` itself is a blocking, synchronous API for callers who want direct use (e.g. user `!command` execution).
+5. **Non-blocking execution** — `Tool::execute` and `AgentHook::before_tool_call` are synchronous, but `ShellTool` runs the command on a background thread and streams progress over a channel (same pattern as `SubagentTool`) — the tokio worker driving the tool loop stays free, and `InProgress` events reach the TUI live. `ShellRunner::run` itself is a blocking, synchronous API for callers who want direct use (e.g. user `!command` execution).
 
 6. **Configuration as policy** — the behavior of every security check is not hardcoded but driven by `SandboxConfig`. Users can tune the security level through `.agent/config.toml`.

@@ -49,7 +49,7 @@ let agent = Agent::builder(client, "deepseek-chat")
     .build();
 ```
 
-`AgentHook` has 9 callbacks, all default no-ops — sandbox, persistence,
+`AgentHook` has 10 callbacks, all default no-ops — sandbox, persistence,
 observability, compaction, and your own extensions are all just hooks:
 
 | Callback | Can intervene? |
@@ -58,23 +58,23 @@ observability, compaction, and your own extensions are all just hooks:
 | `on_step_start` | observe |
 | `on_llm_start` / `on_llm_end` / `on_llm_error` | observe |
 | `before_tool_call` | **block** — return `Err` to reject the call |
-| `after_tool_call` / `on_tool_failed` | observe |
+| `after_tool_call` / `on_tool_failed` / `on_tool_rejected` | observe |
 
 Two rules to remember:
 
 - Hooks run in **registration order** — order matters when hooks depend on
   each other (e.g. register sandbox after observability).
-- For async work inside a sync hook (e.g. LLM summarisation), use
-  `agent_oxide::engine::block_on` — a bare `Handle::block_on` panics on tokio worker
-  threads.
+- The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` one hook at a time.
+  Use `.await` for model calls and release any lock guards first.
 
 A trivial plugin — a logging hook:
 
 ```rust,ignore
 struct LoggingHook;
 
+#[agent_oxide::async_trait]
 impl AgentHook for LoggingHook {
-    fn on_run_start(&self, session_id: &str, user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(&self, session_id: &str, user_input: &str, _memory: &SharedMemory) {
         println!("[{session_id}] run: {user_input}");
     }
     fn before_tool_call(&self, _session_id: &str, tool_call: &ToolCall) -> Result<(), AgentError> {

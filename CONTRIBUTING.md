@@ -21,7 +21,7 @@ cd agent_oxide
 ```bash
 cargo build --all              # build the whole workspace
 cargo test --all               # run all tests
-cargo test -p engine <name>    # one crate, or a single test by name
+cargo test -p agent_oxide <name>  # filter tests by name
 cargo clippy --all --all-targets   # lint everything (CI runs this with -D warnings)
 cargo fmt --all --check        # formatting check (CI runs this)
 cargo bench --no-run           # verify benches compile

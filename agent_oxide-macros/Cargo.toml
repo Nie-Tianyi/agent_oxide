@@ -6,7 +6,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-edition = "2024"
+edition.workspace = true
 description = "Proc macros for Agent Oxide — #[derive(Agent)], #[agent_impl], and #[tool]"
 
 [lib]

@@ -50,8 +50,9 @@ impl SkillHook {
     }
 }
 
+#[crate::async_trait]
 impl AgentHook for SkillHook {
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         // Snapshot the active set under a read lock; drop it before taking
         // the memory write lock (never hold two locks at once).
         let skills = match self.active.read() {
@@ -109,17 +110,17 @@ mod tests {
     }
 
     /// Invoke the hook exactly like the engine does and return the messages.
-    fn inject(hook: &SkillHook, memory: &SharedMemory) -> Vec<Message> {
-        hook.on_llm_start("test-session", memory);
+    async fn inject(hook: &SkillHook, memory: &SharedMemory) -> Vec<Message> {
+        hook.on_llm_start("test-session", memory).await;
         memory.read().unwrap().messages().to_vec()
     }
 
-    #[test]
-    fn injects_after_static_system_prompt_before_user() {
+    #[tokio::test]
+    async fn injects_after_static_system_prompt_before_user() {
         let hook = SkillHook::new(active_with(&[("code-review", "Review carefully.")]));
         let memory = memory_with("You are a helpful agent.", "Hello!");
 
-        let messages = inject(&hook, &memory);
+        let messages = inject(&hook, &memory).await;
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(messages[0].content, "You are a helpful agent.");
@@ -129,12 +130,12 @@ mod tests {
         assert_eq!(messages[2].content, "Hello!");
     }
 
-    #[test]
-    fn injects_multiple_skills_sorted_by_name() {
+    #[tokio::test]
+    async fn injects_multiple_skills_sorted_by_name() {
         let hook = SkillHook::new(active_with(&[("zebra", "Striped."), ("alpha", "First.")]));
         let memory = memory_with("Static prompt.", "User.");
 
-        let messages = inject(&hook, &memory);
+        let messages = inject(&hook, &memory).await;
         let injected: Vec<&str> = messages
             .iter()
             .filter(|m| m.content.starts_with(SKILL_MARKER))
@@ -143,13 +144,13 @@ mod tests {
         assert_eq!(injected, vec!["First.", "Striped."]);
     }
 
-    #[test]
-    fn repeated_injection_is_idempotent() {
+    #[tokio::test]
+    async fn repeated_injection_is_idempotent() {
         let hook = SkillHook::new(active_with(&[("code-review", "Review carefully.")]));
         let memory = memory_with("Static prompt.", "User.");
 
-        inject(&hook, &memory);
-        let messages = inject(&hook, &memory);
+        inject(&hook, &memory).await;
+        let messages = inject(&hook, &memory).await;
 
         let injected_count = messages
             .iter()
@@ -158,8 +159,8 @@ mod tests {
         assert_eq!(injected_count, 1);
     }
 
-    #[test]
-    fn empty_active_set_drains_stale_injections() {
+    #[tokio::test]
+    async fn empty_active_set_drains_stale_injections() {
         let hook = SkillHook::new(active_with(&[]));
         let memory = memory_with("Static prompt.", "User.");
         // Simulate an injection from an earlier session.
@@ -168,17 +169,17 @@ mod tests {
             format!("{SKILL_MARKER}\n\nOld skill content."),
         ));
 
-        let messages = inject(&hook, &memory);
+        let messages = inject(&hook, &memory).await;
         assert_eq!(messages.len(), 2); // static + user; stale [SKILL] drained
         assert!(!messages.iter().any(|m| m.content.starts_with(SKILL_MARKER)));
     }
 
-    #[test]
-    fn no_skills_does_not_modify_memory() {
+    #[tokio::test]
+    async fn no_skills_does_not_modify_memory() {
         let hook = SkillHook::new(active_with(&[]));
         let memory = memory_with("Static prompt.", "User.");
 
-        let messages = inject(&hook, &memory);
+        let messages = inject(&hook, &memory).await;
         assert_eq!(messages.len(), 2);
     }
 }

@@ -6,15 +6,9 @@ use super::agent::{AgentError, RunOutcome};
 /// Lifecycle hook for observing and intervening in agent execution.
 ///
 /// All methods have default no-op implementations — implement only
-/// the events you care about. All methods are synchronous.
-///
-/// For async work (e.g. LLM summarisation / macro-compaction), use
-/// [`crate::block_on`] inside a sync hook method.  Do **not** call
-/// `Handle::block_on` directly — hooks run on a tokio worker thread,
-/// where a bare `block_on` panics with "Cannot block_on from within
-/// a runtime".  The agent loop runs in a dedicated tokio task separate
-/// from the TUI thread, so blocking here does not affect the UI.
-/// See [`MacroCompactHook`](crate::compact::MacroCompactHook) for an example.
+/// the events you care about. The engine awaits each hook in registration order
+/// within a run. Never hold a synchronous lock across an await point.
+/// Use `#[agent_oxide::async_trait]` on implementations with async methods.
 ///
 /// ## Naming convention
 ///
@@ -38,18 +32,26 @@ use super::agent::{AgentError, RunOutcome};
 /// | [`after_tool_call`](Self::after_tool_call) | After tool execution (success) | Tool |
 /// | [`on_tool_failed`](Self::on_tool_failed) | When tool execution fails | Tool |
 /// | [`on_tool_rejected`](Self::on_tool_rejected) | When a later hook rejects the call | Tool |
+#[crate::async_trait]
 pub trait AgentHook: Send + Sync {
     // ── Run lifecycle ─────────────────────────────────────────────────────────
 
     /// Called when a new user input begins a full task run.
-    fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {}
+    async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {}
 
-    /// Called when the task terminates — success, error, or cancellation.
+    /// Called after RunCompleted or RunFailed and before Done.
+    /// Aborting the task can interrupt this callback or skip cleanup.
     ///
     /// The [`RunOutcome`] discriminates the three cases.  This is the single
     /// place to hook run-level teardown (audit trail closure, resource summary,
     /// persistence triggers, cleanup).
-    fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, _memory: &SharedMemory) {}
+    async fn on_run_finish(
+        &self,
+        _session_id: &str,
+        _outcome: &RunOutcome,
+        _memory: &SharedMemory,
+    ) {
+    }
 
     // ── Step lifecycle ───────────────────────────────────────────────────────
 
@@ -66,7 +68,7 @@ pub trait AgentHook: Send + Sync {
     ///
     /// Receives shared memory so the hook can compact or transform
     /// messages in-place (e.g. tool-output clearing).
-    fn on_llm_start(&self, _session_id: &str, _memory: &SharedMemory) {}
+    async fn on_llm_start(&self, _session_id: &str, _memory: &SharedMemory) {}
 
     /// Called after receiving a response from the LLM.
     fn on_llm_end(&self, _session_id: &str, _response: &Message) {}

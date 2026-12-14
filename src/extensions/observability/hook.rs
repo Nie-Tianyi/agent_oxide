@@ -66,10 +66,11 @@ impl ObservabilityHook {
     }
 }
 
+#[crate::async_trait]
 impl AgentHook for ObservabilityHook {
     // ── Run lifecycle ──────────────────────────────────────────────────────────
 
-    fn on_run_start(&self, session_id: &str, user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(&self, session_id: &str, user_input: &str, _memory: &SharedMemory) {
         // Reset per-run accumulators.
         self.store.reset_metrics();
         self.llm_call_count.store(0, Ordering::Relaxed);
@@ -113,7 +114,7 @@ impl AgentHook for ObservabilityHook {
         });
     }
 
-    fn on_run_finish(
+    async fn on_run_finish(
         &self,
         _session_id: &str,
         outcome: &crate::engine::RunOutcome,
@@ -191,7 +192,7 @@ impl AgentHook for ObservabilityHook {
 
     // ── LLM lifecycle ──────────────────────────────────────────────────────────
 
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         let step = self.current_step.load(Ordering::Relaxed);
         let message_count = memory.read().map(|m| m.len()).unwrap_or(0);
 

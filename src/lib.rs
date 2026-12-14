@@ -80,12 +80,15 @@ pub use memory::{Memory, PendingHints, SharedMemory};
 pub use core::tools;
 pub use tools::{Progress, ProgressStream, Tool, ToolError, ToolRegistry, tool_to_def};
 
+/// Attribute for implementing asynchronous lifecycle methods on [AgentHook].
+pub use async_trait::async_trait;
+
 /// Agent engine — ReAct loop, `AgentHook` lifecycle, `AgentEvent` streaming.
 pub use core::engine;
 pub use engine::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentHook, CallOrigin, EngineContext,
     EngineContextBuilder, InterventionRequest, InterventionResponse, ResponseRouter, RunOutcome,
-    block_on, next_request_id,
+    next_request_id,
 };
 
 /// Shared workspace utilities.

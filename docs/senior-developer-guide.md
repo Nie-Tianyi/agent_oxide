@@ -649,86 +649,24 @@ share across agents (e.g., parent agent and subagents).
 
 ## 4. AgentHook — The Complete Lifecycle
 
-### Full Trait Definition
+### Hook interface
 
-```rust
-// src/core/engine/hooks.rs
-use agent_oxide::memory::SharedMemory;
-use agent_oxide::provider::{Message, ProviderError};
-use crate::{CallOrigin, InterveneRequest, InterveneResponse, RunOutcome};
-
-pub trait AgentHook: Send + Sync {
-    /// Called once when Agent::run() starts. session_id is a UUID.
-    fn on_run_start(&self, session_id: &str) {}
-
-    /// Called once when the run finishes (success, error, or cancellation).
-    fn on_run_finish(&self, session_id: &str, outcome: &RunOutcome) {}
-
-    /// Called at the start of each ReAct loop iteration.
-    fn on_step_start(&self, session_id: &str, step: usize, max: usize) {}
-
-    /// Called before the LLM call. Receives shared memory for inspection
-    /// or modification. This is where MicroCompact and MacroCompact run.
-    fn on_llm_start(&self, session_id: &str, memory: &SharedMemory) {}
-
-    /// Called after a successful LLM response.
-    fn on_llm_end(&self, session_id: &str, response: &Message) {}
-
-    /// Called when an LLM call fails. `will_retry` is true if the engine
-    /// will attempt again.
-    fn on_llm_error(
-        &self,
-        session_id: &str,
-        error: &ProviderError,
-        attempt: usize,
-        will_retry: bool,
-    ) {}
-
-    /// Called BEFORE tool execution. Return Err(reason) to block the tool.
-    /// This is how SandboxHook enforces security — check permissions, quotas,
-    /// and user approval here.
-    fn before_tool_call(
-        &self,
-        session_id: &str,
-        name: &str,
-        arguments: &str,
-        origin: CallOrigin,
-    ) -> Result<(), String> {
-        Ok(()) // Allow by default
-    }
-
-    /// Called AFTER successful tool execution.
-    fn after_tool_call(
-        &self,
-        session_id: &str,
-        name: &str,
-        output: &str,
-        origin: CallOrigin,
-    ) {}
-
-    /// Called when a tool execution fails.
-    fn on_tool_failed(
-        &self,
-        session_id: &str,
-        name: &str,
-        error: &str,
-        origin: CallOrigin,
-    ) {}
-}
-```
+See the [full trait](../src/core/engine/hooks.rs) and [0.8 migration examples](migration-guide-0.7.0-to-0.8.0.md).
+The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
+The other seven callbacks are synchronous. Release lock guards before awaiting I/O.
 
 ### Callback Execution Order
 
 ```
 agent.run(user_input)
   │
-  ├─ on_run_start(session_id)
+  ├─ on_run_start(session_id, user_input, &memory).await
   │
   ├─ [ReAct Loop]
   │     │
   │     ├─ on_step_start(session_id, step_num, max_steps)
   │     │
-  │     ├─ on_llm_start(session_id, &memory)     ← Compaction happens here
+  │     ├─ on_llm_start(session_id, &memory).await     ← Compaction happens here
   │     │
   │     ├─ [LLM API call]
   │     │     │
@@ -746,7 +684,7 @@ agent.run(user_input)
   │     │
   │     └─ [Loop or exit]
   │
-  └─ on_run_finish(session_id, &outcome)
+  └─ on_run_finish(session_id, &outcome, &memory).await
 ```
 
 ### `before_tool_call` — The Interception Point
@@ -1020,8 +958,9 @@ impl Default for MicroCompactHook {
     }
 }
 
+#[agent_oxide::async_trait]
 impl AgentHook for MicroCompactHook {
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         let mut mem = memory.write().unwrap();
         let total_msgs = mem.messages.len();
         let keep = self.keep_most_recent.min(total_msgs);
@@ -1048,123 +987,9 @@ impl AgentHook for MicroCompactHook {
 
 ### MacroCompaction — LLM Summarisation
 
-**Problem:** When the conversation exceeds a size threshold (default: ~2M chars),
-even MicroCompaction isn't enough.  We need to summarise the middle of the
-conversation.
+When the last prompt exceeds the configured token threshold, `MacroCompactHook` snapshots older non-system messages and the previous summary under one read lock. It releases the lock before calling `self.client.generate(request).await`.
 
-**Solution:** `MacroCompactHook<C>` in `on_llm_start()` checks
-`memory.total_chars()` against a threshold.  If exceeded:
-
-1. Drains all non-System messages from Memory (mutating in-place)
-2. Keeps the most recent N messages (default: 10)
-3. Calls a compact model (cheaper/faster) with a summarisation prompt
-4. Inserts the summary as a System message
-5. The agent continues with a drastically smaller context
-
-```rust
-// src/extensions/hooks/compact.rs
-pub const DEFAULT_COMPACT_CHARS: usize = 2_000_000;  // ~2M chars
-pub const DEFAULT_KEEP_LAST_N: usize = 10;
-
-pub struct MacroCompactHook<C: LLMClient> {
-    client: C,
-    model: String,
-    max_chars: usize,
-    keep_last_n: usize,
-}
-
-impl<C: LLMClient> MacroCompactHook<C> {
-    pub fn new(client: C, model: &str) -> Self {
-        Self {
-            client,
-            model: model.into(),
-            max_chars: DEFAULT_COMPACT_CHARS,
-            keep_last_n: DEFAULT_KEEP_LAST_N,
-        }
-    }
-}
-
-impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let total_chars = {
-            let mem = memory.read().unwrap();
-            mem.total_chars()
-        };
-
-        if total_chars < self.max_chars {
-            return; // Nothing to do
-        }
-
-        // 1. Take all non-System messages except the last N
-        let (to_summarize, to_keep) = {
-            let mut mem = memory.write().unwrap();
-            let system: Vec<_> = mem.messages.iter()
-                .filter(|m| m.role == Role::System)
-                .cloned()
-                .collect();
-            let non_system: Vec<_> = mem.messages.iter()
-                .filter(|m| m.role != Role::System)
-                .cloned()
-                .collect();
-            let split = non_system.len().saturating_sub(self.keep_last_n);
-            let (old, recent) = non_system.split_at(split);
-            (old.to_vec(), recent.to_vec())
-        };
-
-        if to_summarize.is_empty() {
-            return;
-        }
-
-        // 2. Build summarisation prompt
-        let conversation_text: String = to_summarize
-            .iter()
-            .map(|m| format!("{}: {}", m.role, m.content))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let prompt = format!(
-            "Summarize this conversation segment in 2-3 paragraphs:\n\n{conversation_text}"
-        );
-
-        // 3. Call compact model synchronously (block_on inside hook)
-        let runtime = tokio::runtime::Handle::current();
-        let summary = runtime.block_on(async {
-            let request = CompletionRequest {
-                model: self.model.clone(),
-                messages: vec![Message::new(Role::User, prompt)],
-                tools: None,
-                tool_choice: None,
-                stream: false,
-                temperature: Some(0.3),
-                max_tokens: Some(1024),
-            };
-            let response = self.client.generate(request).await?;
-            Ok::<_, ProviderError>(response.message.content)
-        }).unwrap_or_else(|_| "[Summarisation failed]".into());
-
-        // 4. Rebuild memory
-        {
-            let mut mem = memory.write().unwrap();
-            let system: Vec<_> = mem.messages.iter()
-                .filter(|m| m.role == Role::System)
-                .cloned()
-                .collect();
-            mem.messages.clear();
-            mem.messages.extend(system);
-            mem.messages.push(Message::new(
-                Role::System,
-                format!("[Conversation summary]\n{summary}"),
-            ));
-            mem.messages.extend(to_keep);
-        }
-    }
-}
-```
-
-> **Design note:** MacroCompaction uses `tokio::runtime::Handle::block_on`
-> because `on_llm_start` is synchronous (the trait doesn't support async).
-> This blocks the calling thread during summarisation, which is acceptable
-> because it only fires occasionally (~every 2M characters).
+On success, the hook checks the prefix and previous summary again under a write lock before replacing them. A failed request, an empty result or a stale snapshot leaves history intact. The engine awaits this hook before preparing the model request. See the [implementation](../src/extensions/compact/mod.rs).
 
 ---
 

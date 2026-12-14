@@ -29,7 +29,7 @@ persistence, skills, observability, subagents).
 
 ```toml
 [dependencies]
-agent_oxide = "0.6"
+agent_oxide = "0.8.0"
 ```
 
 ## Quick start
@@ -124,8 +124,8 @@ Everything ships in **two crates**: `agent_oxide` (all framework code) and
 
 ```toml
 [dependencies]
-agent_oxide = "0.6"
-agent-oxide-macros = "0.6"
+agent_oxide = "0.8.0"
+agent-oxide-macros = "0.8"
 ```
 
 Every feature is a module of `agent_oxide`:
@@ -201,10 +201,8 @@ impl EchoTool {
 - **Agent Kit** — NOOA (NVIDIA OO Agents-style) ergonomics: class-doc =
   system prompt, sync methods = tools, async methods = LLM generations.
 
-Rust 2024 edition, Tokio async. One crate, many modules: the framework
-uses Rust 2024 native async fn in traits (RPITIT) — do **NOT** use the
-`async-trait` crate. Prefer sync traits for dyn-dispatch; keep async work
-in dedicated components.
+Rust 2024 edition with Tokio. Use native RPITIT for generic providers. For dynamically dispatched hooks,
+use `#[agent_oxide::async_trait]` when overriding async methods.
 
 ### Workspace structure
 
@@ -293,7 +291,7 @@ JSON Schema is lazily generated from `ArgsType` via `schemars`.
 > as a **direct** dependency (standard proc-macro behaviour, like
 > serde/tokio).
 
-#### `AgentHook` trait — 9 lifecycle callbacks
+#### `AgentHook` trait — 10 lifecycle callbacks
 
 All have default no-ops. Naming convention:
 
@@ -314,10 +312,10 @@ Callbacks (all receive `session_id: &str`):
 - `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
 - `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
+- `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
-Hooks run in registration order. For async work inside sync hooks (e.g. LLM
-summarisation), use `engine::block_on` — a bare `Handle::block_on` panics on
-tokio worker threads.
+The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
+The other seven callbacks are synchronous. Release lock guards before awaiting I/O.
 
 #### `AgentEvent` stream
 
@@ -357,8 +355,8 @@ user-invoked tool calls.
    in-place, keeping the most recent N intact (default 10).
 2. **MacroCompact** — `on_llm_start()` checks `prompt_tokens` from the last
    `Usage` against a token threshold (default 1,000,000 tokens); when over,
-   drains old non-System messages (keeping last N), calls a compact model
-   for summarisation via `engine::block_on`, inserts summary as System
+   snapshots old non-System messages (keeping last N), calls a compact model
+   for summarisation using `.await`, inserts summary as System
    message.
 
 Key constants in `src/extensions/compact/mod.rs`: `DEFAULT_COMPACT_TOKEN_LIMIT`,
@@ -430,8 +428,8 @@ cargo build                        # debug build (umbrella crate)
 cargo build --all                  # build all workspace crates
 cargo build --release              # release build
 cargo test --all                   # run all tests
-cargo test -p engine               # one crate's tests
-cargo test -p engine <name>        # single test by name substring
+cargo test -p agent_oxide          # one crate's tests
+cargo test -p agent_oxide <name>   # single test by name substring
 cargo clippy --all                 # lint all crates
 ```
 
@@ -455,6 +453,7 @@ Tests are **inline** (`#[cfg(test)] mod tests { ... }`) co-located with source
 | [agent-kit-guide.md](docs/agent-kit-guide.md) | NOOA full reference — macros, strategies, structured output, `into_agent` |
 | [nooa-agent-guide.md](docs/nooa-agent-guide.md) | Step-by-step tutorial — define your first NOOA agent, one concept at a time |
 | [harness-ui-guide.md](docs/harness-ui-guide.md) | Build your own Harness (orchestration, SKILLs, plugins) and UI layers with the core APIs |
+| [0.7 to 0.8 migration](docs/migration-guide-0.7.0-to-0.8.0.md) | Async hook signatures, ordering and cancellation |
 | [migration-guide-0.5.1-to-0.6.0.md](docs/migration-guide-0.5.1-to-0.6.0.md) | Upgrade downstream crates from 0.5.1 to 0.6.0 — every breaking change with before/after code |
 
 ## License

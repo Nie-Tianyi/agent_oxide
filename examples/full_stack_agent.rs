@@ -46,7 +46,7 @@
 //! |   |            | `on_run_start` | `SandboxHook` | Releases shell-quota slots leaked by a cancelled run |
 //! | 2 | Each ReAct iteration | `on_step_start` | `ObservabilityHook` | Records the 1-indexed step, emits `StepStarted` |
 //! | 3 | Before each LLM call | `on_llm_start` | `MicroCompactHook` | In-place clears stale tool outputs (keeps the most recent 15) |
-//! |   |                     | `on_llm_start` | `MacroCompactHook` | `prompt_tokens` > 1M → summarises old messages via the cheap model (`block_on`) |
+//! |   |                     | `on_llm_start` | `MacroCompactHook` | `prompt_tokens` > 1M → summarises old messages via the cheap model (`.await`) |
 //! |   |                     | `on_llm_start` | `SkillHook` | Drains activated skills into `[SKILL]` System messages, before the history |
 //! |   |                     | `on_llm_start` | `ObservabilityHook` | Starts the LLM-call timer |
 //! | 4 | LLM responds | `on_llm_end` | `ObservabilityHook` | Records call duration + token usage |

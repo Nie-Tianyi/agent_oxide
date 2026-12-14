@@ -55,6 +55,7 @@ impl<C: LLMClient> PersistenceHook<C> {
     }
 }
 
+#[crate::async_trait]
 impl<C: LLMClient> AgentHook for PersistenceHook<C> {
     /// Generate a conversation title from the first user query.
     ///
@@ -67,7 +68,7 @@ impl<C: LLMClient> AgentHook for PersistenceHook<C> {
     ///
     /// Failures are non-fatal — the default thread name fallback is
     /// used instead, and a retry happens on the next run.
-    fn on_run_start(&self, _session_id: &str, user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(&self, _session_id: &str, user_input: &str, _memory: &SharedMemory) {
         if !self.is_new_conversation() {
             return;
         }
@@ -82,12 +83,7 @@ impl<C: LLMClient> AgentHook for PersistenceHook<C> {
         let request =
             CompletionRequest::new(&self.title_model, vec![Message::new(Role::User, prompt)]);
 
-        // Block the agent loop, not the UI — the established pattern for
-        // blocking hooks (see the downstream ProfileHook convention).
-        // A bare `Handle::block_on` would panic here: hooks run on a tokio
-        // worker thread, and blocking a worker is only legal after
-        // `block_in_place` (handled inside `crate::engine::block_on`).
-        let result = crate::engine::block_on(self.client.generate(request));
+        let result = self.client.generate(request).await;
 
         match result {
             Ok(resp) => {
@@ -123,7 +119,7 @@ impl<C: LLMClient> AgentHook for PersistenceHook<C> {
         }
     }
 
-    fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, memory: &SharedMemory) {
+    async fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, memory: &SharedMemory) {
         let Ok(mem) = memory.read() else {
             tracing::error!("memory lock poisoned — conversation not persisted");
             return;
@@ -364,8 +360,8 @@ mod tests {
         assert!(!hook.is_new_conversation());
     }
 
-    #[test]
-    fn test_on_run_start_skips_when_conversation_is_named() {
+    #[tokio::test]
+    async fn test_on_run_start_skips_when_conversation_is_named() {
         let tmp = tempfile::tempdir().unwrap();
         let config = PersistenceConfig::default();
         write_current_thread_name("my-thread", tmp.path(), &config).unwrap();
@@ -373,7 +369,8 @@ mod tests {
         // A custom name must never be overwritten — on_run_start would
         // only modify the marker via a successful title generation, so
         // this exercises the short-circuit path (no LLM call).
-        hook.on_run_start("test", "first query", &make_memory());
+        hook.on_run_start("test", "first query", &make_memory())
+            .await;
         assert_eq!(
             read_current_thread_name(tmp.path(), &config).as_deref(),
             Some("my-thread"),
@@ -381,8 +378,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_on_run_start_generates_title_via_generic_client() {
+    #[tokio::test]
+    async fn test_on_run_start_generates_title_via_generic_client() {
         let tmp = tempfile::tempdir().unwrap();
         let config = PersistenceConfig::default();
         let hook: PersistenceHook<MockTitleClient> = PersistenceHook::new(
@@ -395,8 +392,9 @@ mod tests {
         );
 
         // First query of a fresh conversation — exercises the full
-        // title-generation path, including the `block_on` bridge.
-        hook.on_run_start("test", "Help me refactor the API client", &make_memory());
+        // title-generation path, including the awaited request.
+        hook.on_run_start("test", "Help me refactor the API client", &make_memory())
+            .await;
 
         assert_eq!(
             read_current_thread_name(tmp.path(), &config).as_deref(),

@@ -168,6 +168,7 @@ impl SandboxHook {
     }
 }
 
+#[crate::async_trait]
 impl AgentHook for SandboxHook {
     fn before_tool_call(&self, session_id: &str, tool_call: &ToolCall) -> Result<(), AgentError> {
         // ── Resource quota check (all tools) ────────────────────────
@@ -361,7 +362,7 @@ impl AgentHook for SandboxHook {
         }
     }
 
-    fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {
         // A previous run may have been cancelled — cancellation aborts
         // the agent task and bypasses hooks, so any slots it reserved
         // are still parked here.  Release them so the quota counters
@@ -377,7 +378,7 @@ impl AgentHook for SandboxHook {
         }
     }
 
-    fn on_run_finish(&self, session_id: &str, outcome: &RunOutcome, _memory: &SharedMemory) {
+    async fn on_run_finish(&self, session_id: &str, outcome: &RunOutcome, _memory: &SharedMemory) {
         // Backstop: release any slots that never reached a terminal
         // callback (e.g. a tool task panicked mid-execution, or an
         // external hook rejected the call before our notification ran).
@@ -633,8 +634,8 @@ mod tests {
         Arc::new(std::sync::RwLock::new(crate::memory::Memory::new()))
     }
 
-    #[test]
-    fn test_rejection_by_later_hook_releases_slot() {
+    #[tokio::test]
+    async fn test_rejection_by_later_hook_releases_slot() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_tight_hook(&tmp);
 
@@ -659,7 +660,8 @@ mod tests {
                 answer: "done".into(),
             },
             &make_memory(),
-        );
+        )
+        .await;
         hook.before_tool_call("s", &shell_tool_call("call_3"))
             .unwrap();
     }
@@ -687,8 +689,8 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn test_run_finish_drains_stale_slots() {
+    #[tokio::test]
+    async fn test_run_finish_drains_stale_slots() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_tight_hook(&tmp);
 
@@ -704,7 +706,8 @@ mod tests {
                 error: "boom".into(),
             },
             &make_memory(),
-        );
+        )
+        .await;
 
         // A new run starts with a clean quota.
         hook.before_tool_call("s", &shell_tool_call("call_2"))

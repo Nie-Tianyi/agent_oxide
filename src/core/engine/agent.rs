@@ -52,8 +52,17 @@ pub enum AgentError {
     /// The provider ended a stream without a terminal choice.
     #[error("stream ended before receiving finish_reason")]
     IncompleteStream,
+    /// A non-streaming response omitted its terminal reason.
+    #[error("response missing finish_reason")]
+    MissingFinishReason,
+    /// The provider filtered the response.
+    #[error("response filtered by provider")]
+    ContentFiltered,
+    /// A tool call was incomplete or malformed.
+    #[error("invalid tool call at index {index}: {reason}")]
+    InvalidToolCall { index: usize, reason: &'static str },
     /// The reason is unsupported or inconsistent with the accumulated calls.
-    #[error("invalid stream finish reason: {0:?}")]
+    #[error("invalid finish reason: {0:?}")]
     InvalidFinishReason(FinishReason),
     /// Conversation memory could not be accessed (e.g. lock poisoned).
     #[error("memory error: {0}")]
@@ -64,6 +73,52 @@ pub enum AgentError {
     /// The SSE stream produced no chunk within the timeout window.
     #[error("stream timed out — no data received from provider")]
     StreamTimeout,
+}
+
+enum CompletionAction {
+    FinalAnswer,
+    ExecuteTools,
+    ContinueGeneration,
+}
+
+fn resolve_completion(
+    reason: FinishReason,
+    message: &Message,
+) -> Result<CompletionAction, AgentError> {
+    let calls = message.tool_calls.as_deref().unwrap_or_default();
+    match reason {
+        FinishReason::Stop if calls.is_empty() => {
+            if message.content.trim().is_empty() {
+                return Err(AgentError::NoOutput);
+            }
+            Ok(CompletionAction::FinalAnswer)
+        }
+        FinishReason::Length if calls.is_empty() => Ok(CompletionAction::ContinueGeneration),
+        FinishReason::ToolCalls if !calls.is_empty() => {
+            // Validate the whole batch before any call can have side effects.
+            for (index, call) in calls.iter().enumerate() {
+                let invalid = |reason| AgentError::InvalidToolCall { index, reason };
+                if call.id.trim().is_empty() {
+                    return Err(invalid("missing id"));
+                }
+                if call.function.name.trim().is_empty() {
+                    return Err(invalid("missing function name"));
+                }
+                if !matches!(
+                    serde_json::from_str(&call.function.arguments),
+                    Ok(serde_json::Value::Object(_))
+                ) {
+                    return Err(invalid("arguments must be a JSON object"));
+                }
+            }
+            Ok(CompletionAction::ExecuteTools)
+        }
+        FinishReason::ContentFilter => Err(AgentError::ContentFiltered),
+        FinishReason::InsufficientSystemResource => {
+            Err(ProviderError::InsufficientSystemResource.into())
+        }
+        _ => Err(AgentError::InvalidFinishReason(reason)),
+    }
 }
 
 // ── CallOrigin ────────────────────────────────────────────────────────────────
@@ -677,37 +732,9 @@ impl<C: LLMClient> Agent<C> {
     /// A missing or inconsistent finish reason fails the run, even after tokens
     /// have been displayed. Only the following validated outcomes proceed:
     ///
-    /// | Condition | Action | Rationale |
-    /// |-----------|--------|-----------|
-    /// | **Has tool calls** | [`execute_tool_calls`] → **loop** | The LLM wants to |
-    /// |                    |                                | use a tool; execute |
-    /// |                    |                                | it, push results to |
-    /// |                    |                                | memory, and let the |
-    /// |                    |                                | LLM see the output |
-    /// |                    |                                | next iteration. |
-    /// | **Truncated**      | Push to memory → **loop** |   | `finish_reason` is |
-    /// | (`FinishReason::Length`) |                         | `"length"` — the model |
-    /// |                    |                                | hit its max-token |
-    /// |                    |                                | limit mid-response. |
-    /// |                    |                                | The partial message |
-    /// |                    |                                | stays in context so |
-    /// |                    |                                | the model can continue. |
-    /// | **Stop**           | [`finish_run`] → **return** | The model produced a |
-    /// |                    |                                | final text answer. |
-    /// |                    |                                | Push to memory, emit |
-    /// |                    |                                | `RunCompleted`, then |
-    /// |                    |                                | `Done`, and return. |
-    ///
-    /// # Truncation handling
-    ///
-    /// When the provider returns `FinishReason::Length`, the model's output
-    /// was cut off before it finished.  This typically happens when the model
-    /// is generating a long code block or document.  Instead of returning a
-    /// partial answer, the loop pushes the truncated message to memory and
-    /// spins again — the model will see its own partial output in context and
-    /// continue from where it left off.  The next LLM call naturally
-    /// resumes the thought because the assistant message without tool calls
-    /// but with `finish_reason: "length"` is in the history.
+    /// - Stop returns a non-blank answer.
+    /// - Length keeps partial text for continuation, but rejects tool calls.
+    /// - ToolCalls executes a validated batch and continues the loop.
     ///
     /// # Cancellation
     ///
@@ -804,50 +831,10 @@ impl<C: LLMClient> Agent<C> {
                 }
             }
 
-            // ── Capture token usage before consuming the accumulator ──
-            let last_usage = acc.usage.take();
-
-            // ── Materialize the full assistant message from accumulated
-            //    deltas, then notify hooks.
-            let (assistant_msg, finish_reason) = acc.finish()?;
-
-            // ── Write usage to memory so hooks (e.g. MacroCompact) can
-            //    read the exact prompt-token count in the next on_llm_start.
-            {
-                let mut mem = self.lock_memory()?;
-                if let Some(ref u) = last_usage {
-                    mem.usage_history.push(u.clone());
-                }
-                mem.last_usage = last_usage;
-            }
-
-            for hook in &self.ctx.hooks {
-                hook.on_llm_end("default", &assistant_msg);
-            }
-
-            // ── Decide next action ──
-            if finish_reason == FinishReason::ToolCalls {
-                // Tool calls → execute them, push results to memory, loop
-                // again so the LLM can see the tool outputs.
-                self.execute_tool_calls(&assistant_msg, &tx).await?;
-            } else if finish_reason == FinishReason::Length {
-                // Truncated → push the partial message to memory and spin
-                // again.  The next LLM call will see its own partial output
-                // in context and continue generation.
-                let mut mem = self.lock_memory()?;
-                mem.push(assistant_msg);
-            } else {
-                // Final answer → push to memory and return.  The write
-                // guard MUST be dropped before finish_run: its
-                // on_run_finish hooks (ObservabilityHook,
-                // PersistenceHook) take memory.read() on this same
-                // thread, so holding the write lock across finish_run
-                // self-deadlocks.
-                {
-                    let mut mem = self.lock_memory()?;
-                    mem.push(assistant_msg.clone());
-                }
-                return Ok(assistant_msg.content);
+            let usage = acc.usage.take();
+            let (msg, reason) = acc.finish()?;
+            if let Some(answer) = self.handle_completion(msg, reason, usage, &tx).await? {
+                return Ok(answer);
             }
         }
     }
@@ -895,70 +882,72 @@ impl<C: LLMClient> Agent<C> {
             )
             .await?;
 
-            // ── Capture token usage before consuming `response.choices` ──
-            let last_usage = response.usage.clone();
-
-            let choice = match response.choices.into_iter().next() {
-                Some(c) => c,
-                None => return Err(AgentError::NoChoices),
-            };
-
-            let content = choice.message.content.unwrap_or_default();
-            let tool_calls = choice.message.tool_calls;
-            let has_tool_calls = tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
-            let is_truncated = matches!(&choice.finish_reason, Some(FinishReason::Length));
-            let reasoning = choice.message.reasoning_content;
-
+            let choice = response
+                .choices
+                .into_iter()
+                .next()
+                .ok_or(AgentError::NoChoices)?;
+            let reason = choice
+                .finish_reason
+                .ok_or(AgentError::MissingFinishReason)?;
             let msg = Message {
                 role: Role::Assistant,
-                content: content.clone(),
-                reasoning_content: reasoning.clone(),
-                tool_calls: tool_calls.clone(),
+                content: choice.message.content.unwrap_or_default(),
+                reasoning_content: choice.message.reasoning_content,
+                tool_calls: choice.message.tool_calls.filter(|calls| !calls.is_empty()),
                 tool_call_id: None,
                 name: None,
             };
-
-            // ── Write usage to memory so hooks can read prompt_tokens
-            //    in the next on_llm_start invocation.
+            if let Some(answer) = self
+                .handle_completion(msg, reason, response.usage, &tx)
+                .await?
             {
-                let mut mem = self.lock_memory()?;
-                if let Some(ref u) = last_usage {
-                    mem.usage_history.push(u.clone());
-                }
-                mem.last_usage = last_usage;
-            }
-
-            for hook in &self.ctx.hooks {
-                hook.on_llm_end("default", &msg);
-            }
-
-            // Emit tokens for TUI display (non-streaming: single bulk event).
-            if let Some(ref tx) = tx {
-                if let Some(ref r) = reasoning
-                    && !r.is_empty()
-                {
-                    let _ = tx.send(AgentEvent::ReasoningToken(r.clone()));
-                }
-                let _ = tx.send(AgentEvent::Token(content.clone()));
-            }
-
-            if has_tool_calls {
-                // Tool calls: delegate to shared executor.
-                self.execute_tool_calls(&msg, &tx).await?;
-            } else if is_truncated {
-                let mut mem = self.lock_memory()?;
-                mem.push(msg);
-            } else {
-                // Same deadlock hazard as the streaming loop: drop the
-                // write guard before finish_run, whose on_run_finish
-                // hooks take memory.read() on this thread.
-                {
-                    let mut mem = self.lock_memory()?;
-                    mem.push(msg);
-                }
-                return Ok(content);
+                return Ok(answer);
             }
         }
+    }
+
+    /// Commit a validated step. Only a final answer ends the run.
+    async fn handle_completion(
+        &self,
+        msg: Message,
+        reason: FinishReason,
+        usage: Option<Usage>,
+        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<Option<String>, AgentError> {
+        let action = resolve_completion(reason, &msg)?;
+        {
+            let mut mem = self.lock_memory()?;
+            if let Some(ref u) = usage {
+                mem.usage_history.push(u.clone());
+            }
+            mem.last_usage = usage;
+        }
+        for hook in &self.ctx.hooks {
+            hook.on_llm_end("default", &msg);
+        }
+
+        // Streaming already emitted previews while accumulating deltas.
+        if !self.ctx.streaming
+            && let Some(tx) = tx
+        {
+            if let Some(r) = &msg.reasoning_content
+                && !r.is_empty()
+            {
+                let _ = tx.send(AgentEvent::ReasoningToken(r.clone()));
+            }
+            let _ = tx.send(AgentEvent::Token(msg.content.clone()));
+        }
+        match action {
+            CompletionAction::ExecuteTools => self.execute_tool_calls(&msg, tx).await?,
+            CompletionAction::ContinueGeneration => self.lock_memory()?.push(msg),
+            CompletionAction::FinalAnswer => {
+                let answer = msg.content.clone();
+                self.lock_memory()?.push(msg);
+                return Ok(Some(answer));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1154,14 +1143,6 @@ impl StreamAccumulator {
             return Err(AgentError::NoChoices);
         }
         let reason = self.finish_reason.ok_or(AgentError::IncompleteStream)?;
-        match (&reason, self.tool_calls.is_empty()) {
-            (FinishReason::Stop, true) if self.content.trim().is_empty() => {
-                return Err(AgentError::NoOutput);
-            }
-            (FinishReason::Stop | FinishReason::Length, true)
-            | (FinishReason::ToolCalls, false) => {}
-            _ => return Err(AgentError::InvalidFinishReason(reason)),
-        }
 
         let tool_calls: Vec<ToolCall> = self
             .tool_calls
@@ -1481,7 +1462,7 @@ fn is_retryable(err: &ProviderError) -> bool {
         ProviderError::Http(_) => true,
         ProviderError::Api { status, .. } => status >= &500u16,
         ProviderError::Parse(_) => false,
-        ProviderError::StreamingNotSupported => false,
+        ProviderError::StreamingNotSupported | ProviderError::InsufficientSystemResource => false,
     }
 }
 
@@ -1768,7 +1749,32 @@ mod tests {
             &self,
             _req: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
-            unreachable!("ScriptedStreamClient::generate should not be called (streaming enabled)")
+            // Single-chunk fixtures can exercise the same step in either mode.
+            let mut chunks = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected model step");
+            assert_eq!(chunks.len(), 1);
+            let chunk = chunks.pop().unwrap()?;
+            let mut response = plain_response("");
+            response.usage = chunk.usage;
+            response.choices = chunk
+                .choices
+                .into_iter()
+                .map(|choice| Choice {
+                    index: choice.index,
+                    finish_reason: choice.finish_reason,
+                    message: ChoiceMessage {
+                        role: Role::Assistant,
+                        content: choice.delta.content,
+                        reasoning_content: choice.delta.reasoning_content,
+                        tool_calls: choice.delta.tool_calls,
+                    },
+                })
+                .collect();
+            Ok(response)
         }
 
         async fn stream(
@@ -1856,77 +1862,143 @@ mod tests {
         }
     }
 
+    struct RejectCompletionHook;
+
+    impl AgentHook for RejectCompletionHook {
+        fn on_llm_end(&self, _: &str, _: &Message) {
+            panic!("unvalidated response reached on_llm_end");
+        }
+    }
+
     #[tokio::test]
-    async fn stream_failures_never_commit_or_execute() {
+    async fn failures_never_commit_or_execute() {
         use crate::persistence::{PersistenceConfig, load_conversation, save_conversation};
         let dir = tempfile::tempdir().unwrap();
         let config = PersistenceConfig::default();
         let text = |reason| delta(serde_json::json!({"content":"partial"}), reason);
-        for (chunks, expected) in [
-            (vec![], AgentError::NoChoices),
-            (vec![Ok(usage_only())], AgentError::NoChoices),
-            (
-                vec![Ok(delta(serde_json::json!({"role":"assistant"}), None))],
-                AgentError::IncompleteStream,
-            ),
-            (
-                vec![Ok(text(None)), Ok(usage_only())],
-                AgentError::IncompleteStream,
-            ),
-            (vec![Ok(tool_chunk(None))], AgentError::IncompleteStream),
-            (final_answer_chunks("  "), AgentError::NoOutput),
-            (
-                vec![Ok(tool_chunk(Some("stop")))],
-                AgentError::InvalidFinishReason(FinishReason::Stop),
-            ),
-            (
-                vec![Ok(tool_chunk(Some("length")))],
-                AgentError::InvalidFinishReason(FinishReason::Length),
-            ),
-            (
-                vec![Ok(text(Some("tool_calls")))],
-                AgentError::InvalidFinishReason(FinishReason::ToolCalls),
-            ),
-            (
-                vec![Ok(text(Some("content_filter")))],
-                AgentError::InvalidFinishReason(FinishReason::ContentFilter),
-            ),
-            (
-                vec![Ok(text(Some("insufficient_system_resource")))],
-                AgentError::InvalidFinishReason(FinishReason::InsufficientSystemResource),
-            ),
-            (
-                vec![Ok(text(Some("unknown")))],
-                AgentError::InvalidFinishReason(FinishReason::Other("unknown".into())),
-            ),
-        ] {
-            let executed = Arc::new(AtomicBool::new(false));
-            let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
-                .tool(RecordingTool(executed.clone()))
-                .streaming(true)
-                .build();
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let err = agent.run_with_events("hi", tx).await.unwrap_err();
-            assert!(!executed.load(Ordering::SeqCst));
-            assert_eq!(err.to_string(), expected.to_string());
-            let mut lifecycle = Vec::new();
-            while let Some(event) = rx.recv().await {
-                match event {
-                    AgentEvent::RunFailed { .. } => lifecycle.push("failed"),
-                    AgentEvent::Done => lifecycle.push("done"),
-                    AgentEvent::RunCompleted { .. } | AgentEvent::ToolCall { .. } => {
-                        panic!("invalid stream committed")
-                    }
-                    _ => {}
+        let batch = |id: &str, name: &str, args: &str, reason| {
+            let mut chunk = tool_chunk(Some(reason));
+            chunk.choices[0]
+                .delta
+                .tool_calls
+                .as_mut()
+                .unwrap()
+                .push(ToolCall {
+                    index: 1,
+                    id: id.into(),
+                    kind: ToolCallKind::Function,
+                    function: ToolCallFunction {
+                        name: name.into(),
+                        arguments: args.into(),
+                    },
+                });
+            vec![Ok(chunk)]
+        };
+        let invalid = |reason| AgentError::InvalidToolCall { index: 1, reason };
+        for streaming in [true, false] {
+            for (mut chunks, expected) in [
+                (
+                    batch("2", "echo", "{", "length"),
+                    AgentError::InvalidFinishReason(FinishReason::Length),
+                ),
+                (
+                    batch(" ", "echo", "{}", "tool_calls"),
+                    invalid("missing id"),
+                ),
+                (
+                    batch("2", "", "{}", "tool_calls"),
+                    invalid("missing function name"),
+                ),
+                (
+                    batch("2", "echo", "{", "tool_calls"),
+                    invalid("arguments must be a JSON object"),
+                ),
+                (
+                    batch("2", "echo", "[]", "tool_calls"),
+                    invalid("arguments must be a JSON object"),
+                ),
+                (
+                    vec![Ok(tool_chunk(Some("content_filter")))],
+                    AgentError::ContentFiltered,
+                ),
+                (vec![Ok(text(None))], AgentError::IncompleteStream),
+                (vec![], AgentError::NoChoices),
+                (vec![Ok(usage_only())], AgentError::NoChoices),
+                (
+                    vec![Ok(delta(serde_json::json!({"role":"assistant"}), None))],
+                    AgentError::IncompleteStream,
+                ),
+                (
+                    vec![Ok(text(None)), Ok(usage_only())],
+                    AgentError::IncompleteStream,
+                ),
+                (vec![Ok(tool_chunk(None))], AgentError::IncompleteStream),
+                (final_answer_chunks("  "), AgentError::NoOutput),
+                (
+                    vec![Ok(tool_chunk(Some("stop")))],
+                    AgentError::InvalidFinishReason(FinishReason::Stop),
+                ),
+                (
+                    vec![Ok(tool_chunk(Some("length")))],
+                    AgentError::InvalidFinishReason(FinishReason::Length),
+                ),
+                (
+                    vec![Ok(text(Some("tool_calls")))],
+                    AgentError::InvalidFinishReason(FinishReason::ToolCalls),
+                ),
+                (
+                    vec![Ok(text(Some("content_filter")))],
+                    AgentError::ContentFiltered,
+                ),
+                (
+                    vec![Ok(text(Some("insufficient_system_resource")))],
+                    AgentError::Provider(ProviderError::InsufficientSystemResource),
+                ),
+                (
+                    vec![Ok(text(Some("unknown")))],
+                    AgentError::InvalidFinishReason(FinishReason::Other("unknown".into())),
+                ),
+            ] {
+                if !streaming && chunks.len() != 1 {
+                    continue; // Stream-only EOF and trailing usage cases.
                 }
+                let expected = match expected {
+                    AgentError::IncompleteStream if !streaming => AgentError::MissingFinishReason,
+                    other => other,
+                };
+                if let [Ok(chunk)] = chunks.as_mut_slice() {
+                    chunk.usage = usage_only().usage;
+                }
+                let executed = Arc::new(AtomicBool::new(false));
+                let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
+                    .hook(RejectCompletionHook)
+                    .tool(RecordingTool(executed.clone()))
+                    .streaming(streaming)
+                    .build();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let err = agent.run_with_events("hi", tx).await.unwrap_err();
+                assert!(!executed.load(Ordering::SeqCst));
+                assert_eq!(format!("{err:?}"), format!("{expected:?}"));
+                let mut lifecycle = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        AgentEvent::RunStarted { .. } => lifecycle.push("started"),
+                        AgentEvent::RunFailed { .. } => lifecycle.push("failed"),
+                        AgentEvent::Done => lifecycle.push("done"),
+                        AgentEvent::RunCompleted { .. } | AgentEvent::ToolCall { .. } => {
+                            panic!("invalid response committed")
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(lifecycle, ["started", "failed", "done"]);
+                let memory = agent.memory().read().unwrap();
+                assert!(memory.usage_history.is_empty() && memory.last_usage.is_none());
+                assert!(!memory.messages.iter().any(|m| m.role == Role::Assistant));
+                save_conversation("failed", dir.path(), &memory, &config).unwrap();
+                let restored = load_conversation("failed", dir.path(), &config).unwrap();
+                assert!(!restored.messages.iter().any(|m| m.role == Role::Assistant));
             }
-            assert_eq!(lifecycle, ["failed", "done"]);
-            let memory = agent.memory().read().unwrap();
-            assert!(memory.usage_history.is_empty() && memory.last_usage.is_none());
-            assert!(!memory.messages.iter().any(|m| m.role == Role::Assistant));
-            save_conversation("failed", dir.path(), &memory, &config).unwrap();
-            let restored = load_conversation("failed", dir.path(), &config).unwrap();
-            assert!(!restored.messages.iter().any(|m| m.role == Role::Assistant));
         }
     }
 
@@ -1953,28 +2025,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_continues_after_length_and_tools_and_keeps_trailing_usage() {
-        let mut answer = final_answer_chunks("done");
-        answer.push(Ok(usage_only()));
-        let client = ScriptedStreamClient::new([
-            vec![Ok(delta(
-                serde_json::json!({"content":"prefix"}),
-                Some("length"),
-            ))],
-            vec![Ok(tool_chunk(Some("tool_calls")))],
-            answer,
-        ]);
-        let executed = Arc::new(AtomicBool::new(false));
-        let agent = Agent::builder(client, "test")
-            .streaming(true)
-            .tool(RecordingTool(executed.clone()))
-            .build();
-        assert_eq!(agent.run("hi").await.unwrap(), "done");
-        assert!(executed.load(Ordering::SeqCst));
-        let memory = agent.memory().read().unwrap();
-        assert!(memory.messages.iter().any(|m| m.content == "prefix"));
-        assert!(memory.messages.iter().any(|m| m.role == Role::Tool));
-        assert_eq!(memory.last_usage.as_ref().unwrap().total_tokens, 3);
+    async fn continues_after_length_and_tools_and_keeps_trailing_usage() {
+        for streaming in [true, false] {
+            let answer = if streaming {
+                let mut answer = final_answer_chunks("done");
+                answer.push(Ok(usage_only()));
+                answer
+            } else {
+                let mut chunk = delta(serde_json::json!({"content":"done"}), Some("stop"));
+                chunk.usage = usage_only().usage;
+                vec![Ok(chunk)]
+            };
+            let client = ScriptedStreamClient::new([
+                vec![Ok(delta(
+                    serde_json::json!({"content":"prefix"}),
+                    Some("length"),
+                ))],
+                vec![Ok(tool_chunk(Some("tool_calls")))],
+                answer,
+            ]);
+            let executed = Arc::new(AtomicBool::new(false));
+            let agent = Agent::builder(client, "test")
+                .streaming(streaming)
+                .tool(RecordingTool(executed.clone()))
+                .build();
+            assert_eq!(agent.run("hi").await.unwrap(), "done");
+            assert!(executed.load(Ordering::SeqCst));
+            let memory = agent.memory().read().unwrap();
+            assert!(memory.messages.iter().any(|m| m.content == "prefix"));
+            assert!(memory.messages.iter().any(|m| m.role == Role::Tool));
+            assert_eq!(memory.last_usage.as_ref().unwrap().total_tokens, 3);
+        }
     }
 
     /// Regression: the final-answer branch must release its memory

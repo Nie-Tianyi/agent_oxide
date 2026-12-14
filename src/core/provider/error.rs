@@ -18,6 +18,9 @@ pub enum ProviderError {
     /// Failed to parse the response.
     #[error("provider parse error: {0}")]
     Parse(String),
+    /// The provider terminated generation due to resource exhaustion.
+    #[error("insufficient system resources")]
+    InsufficientSystemResource,
     /// Streaming is not supported by this provider.
     #[error("provider does not support streaming")]
     StreamingNotSupported,

@@ -194,10 +194,11 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
 
 // ── Async runner ─────────────────────────────────────────────────────────────
 
-/// Bundled task inputs for a subagent run — groups the task description,
-/// prompt, and progress channel so [`run_subagent`] stays under the
-/// argument-count threshold.
+/// Inputs and per-run state for one invocation of a subagent.
 struct SubagentRun {
+    /// Shared with the child's observability hook.  A run has only one
+    /// terminal event, even when the child makes several LLM calls.
+    /// Read the hook's counters for both normal completion and timeout.
     child_store: Arc<TraceStore>,
     description: String,
     prompt: String,

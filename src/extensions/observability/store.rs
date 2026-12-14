@@ -141,17 +141,21 @@ impl RunMetrics {
 
     // ── Snapshot helpers (for TUI display) ──
 
-    /// Number of LLM calls (excluding retries).
+    /// Logical LLM calls started in this run, including calls that fail
+    /// during streaming or validation.  Retries belong to the same call.
     pub fn llm_calls(&self) -> usize {
         let total = self.total_llm_calls.load(Ordering::Relaxed);
         let retries = self.total_llm_retries.load(Ordering::Relaxed);
         total.saturating_sub(retries)
     }
 
+    /// All started attempts, including retries that have finished backoff.
     pub fn llm_calls_total(&self) -> usize {
         self.total_llm_calls.load(Ordering::Relaxed)
     }
 
+    /// Completed tool executions, including failures.  Calls rejected by
+    /// a pre-flight hook are tracked separately by [`Self::tool_rejections`].
     pub fn tool_calls(&self) -> usize {
         self.total_tool_calls.load(Ordering::Relaxed)
     }

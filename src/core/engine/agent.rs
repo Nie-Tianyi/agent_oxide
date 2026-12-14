@@ -171,7 +171,7 @@ pub struct InterventionResponse {
 
 /// Describes how an agent run terminated.
 ///
-/// Passed to [`AgentHook::on_run_finish`](crate::AgentHook::on_run_finish) so
+/// Passed to [`AgentHook::on_run_finish`] so
 /// hooks can distinguish success, error, and cancellation.
 #[derive(Debug, Clone)]
 pub enum RunOutcome {
@@ -182,7 +182,7 @@ pub enum RunOutcome {
     },
     /// Agent terminated with an error (provider, tool, max-steps, etc.).
     Error {
-        /// Human-readable error message from [`AgentError::to_string`].
+        /// Human-readable error message formatted from [`AgentError`].
         error: String,
     },
     /// The user cancelled the run (e.g. Ctrl+C in the TUI).
@@ -294,7 +294,7 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// | Field | Default |
     /// |-------|---------|
-    /// | `memory` | Auto-created empty [`Memory`] |
+    /// | `memory` | Auto-created empty [`Memory`](crate::memory::Memory) |
     /// | `tools` | Empty registry |
     /// | `hooks` | Empty |
     /// | `system_prompt` | `None` |
@@ -331,6 +331,17 @@ impl<C: LLMClient> Agent<C> {
         self.run_inner(user_input, None).await
     }
 
+    /// Run the same ReAct loop as [`run`](Self::run), forwarding events to `tx`.
+    ///
+    /// Streaming tokens are previews.  A later chunk can still invalidate
+    /// the response, so use [`AgentEvent::RunCompleted`] for the final answer.
+    /// On success or failure, [`AgentEvent::Done`] follows all finish hooks.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the receiver stops delivery but leaves the run in progress.
+    /// If the caller drops the run future (e.g. in `tokio::select!`), the
+    /// engine cannot finish its hooks or send the remaining terminal events.
     pub async fn run_with_events(
         &self,
         user_input: &str,
@@ -432,6 +443,12 @@ impl<C: LLMClient> Agent<C> {
         Ok(self.lock_memory_read()?.to_context_vec())
     }
 
+    /// Report the outcome, await finish hooks in registration order, then
+    /// emit [`AgentEvent::Done`].  A consumer waiting for `Done` can therefore
+    /// rely on persistence hooks having returned.
+    ///
+    /// The caller must release all memory guards first.  Finish hooks may
+    /// read the conversation, including the final assistant message.
     async fn finish_run(
         &self,
         result: Result<String, AgentError>,
@@ -476,7 +493,7 @@ impl<C: LLMClient> Agent<C> {
     ///    the calling thread for user intervention, so they must not run in parallel).
     ///    Blocked calls get rejection events + results pushed to memory immediately.
     /// 2. **Execution** — non-blocked tools run in parallel via `tokio::spawn`.
-    ///    Each task drives its own [`ProgressStream`] and emits [`AgentEvent::ToolProgress`]
+    ///    Each task drives its own [`ProgressStream`](crate::tools::ProgressStream) and emits [`AgentEvent::ToolProgress`]
     ///    events in real time.  When there is only a single tool, the spawn overhead is
     ///    avoided and it runs inline.
     /// 3. Commit executed calls in submission order after the batch finishes.
@@ -585,7 +602,11 @@ impl<C: LLMClient> Agent<C> {
 }
 
 impl<C: LLMClient> Agent<C> {
-    // Hints must follow all tool results from the previous step.
+    /// Append queued user hints in arrival order at the next step boundary.
+    ///
+    /// A provider expects every assistant tool call to be paired with its
+    /// result before the next user message.  Draining here keeps the batch
+    /// intact and makes the hints visible to the next step's context hooks.
     fn drain_pending_hints(&self) -> Result<(), AgentError> {
         let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
         if !pending.is_empty() {
@@ -599,6 +620,37 @@ impl<C: LLMClient> Agent<C> {
         Ok(())
     }
 
+    /// Drive the ReAct loop shared by streaming and non-streaming runs.
+    ///
+    /// # High-level flow
+    ///
+    /// ```text
+    /// begin_run
+    ///     │
+    ///     ▼
+    /// ┌─► drain_pending_hints
+    /// │   prepare_llm_call       ← run hooks, then snapshot memory
+    /// │       │
+    /// │       ├─ streaming ─────► stream_completion   ──┐
+    /// │       └─ non-streaming ─► generate_completion ─┤
+    /// │                                                │
+    /// │   handle_completion ◄── message, reason, usage ┘
+    /// │       │
+    /// ├───────┤ ToolCalls → execute the validated batch
+    /// └───────┤ Length    → keep partial text for continuation
+    ///         └ Stop      → return the final answer
+    ///                           │
+    ///                           ▼
+    ///                       finish_run (also called on error)
+    /// ```
+    ///
+    /// # Step budget
+    ///
+    /// Each logical LLM call consumes one step.  Provider retries, individual
+    /// tools and a subagent's own steps do not advance the parent's counter.
+    /// The last allowed step may still return a final answer.  If it calls
+    /// tools, their results are committed before the loop reports
+    /// [`AgentError::MaxStepsReached`].  A zero budget skips the first call.
     async fn run_loop(
         &self,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -622,6 +674,9 @@ impl<C: LLMClient> Agent<C> {
         Err(AgentError::MaxStepsReached(self.ctx.max_steps))
     }
 
+    /// Normalize the first response choice into the same representation
+    /// produced by [`StreamAccumulator`].  Both modes validate the finish
+    /// reason against the message in [`handle_completion`](Self::handle_completion).
     async fn generate_completion(
         &self,
         request: CompletionRequest,
@@ -650,6 +705,17 @@ impl<C: LLMClient> Agent<C> {
         Ok((msg, reason, response.usage))
     }
 
+    /// Open the SSE stream and assemble one complete assistant message.
+    ///
+    /// # Chunk handling
+    ///
+    /// [`emit_chunk_events`] forwards previews and feeds the accumulator.
+    /// Without an event sender, feed it directly so that each chunk is
+    /// ingested exactly once in either mode.
+    ///
+    /// A provider may send usage in a separate chunk after the finish reason.
+    /// Drain to EOF before validating the response.  Each read has its own
+    /// 120-second timeout, including the wait for trailing usage.
     async fn stream_completion(
         &self,
         request: CompletionRequest,
@@ -785,7 +851,7 @@ impl<C: LLMClient> Agent<C> {
 ///
 /// # `BTreeMap` ordering
 ///
-/// A [`BTreeMap<u32, _>`] is used instead of [`HashMap`] so that when we
+/// A [`BTreeMap<u32, _>`] is used instead of [`HashMap`](std::collections::HashMap) so that when we
 /// materialize the tool calls in [`StreamAccumulator::finish`], they are emitted
 /// in the same order the LLM declared them.  Tool execution order matters:
 /// the LLM may intend `tool[0]` to run before `tool[1]`.
@@ -899,7 +965,7 @@ impl StreamAccumulator {
 
     /// Drain newly-announced `(id, name)` pairs since the last call.
     ///
-    /// Called after [`ingest`] in the streaming loop.  A tool call is
+    /// Called after [`ingest`](Self::ingest) in the streaming loop.  A tool call is
     /// "announceable" when its name is non-empty and its index has not
     /// yet been announced.  Once announced, an index is tracked in the
     /// [`announced`](StreamAccumulator::announced) set to prevent duplicates.
@@ -1021,7 +1087,7 @@ fn emit_chunk_events(
 
 // ── Parallel tool execution helpers ──────────────────────────────────────────
 
-/// Drive a single tool's [`ProgressStream`] to completion, emitting
+/// Drive a single tool's [`ProgressStream`](crate::tools::ProgressStream) to completion, emitting
 /// [`AgentEvent::ToolProgress`] events in real-time.
 ///
 /// Called from spawned tasks (parallel path) or inline (fast path).
@@ -1052,8 +1118,12 @@ async fn execute_one_tool(
     Ok(final_output)
 }
 
-// Start every task before awaiting any of them. The parent retains the
-// original calls, so even a failed join has the right ID and position.
+/// Run all approved tools concurrently and collect one result per call.
+///
+/// Spawn the whole batch before awaiting handles in submission order.
+/// Progress events can interleave, while the parent can zip the results
+/// with the original calls to commit them in order.  Even a panic or
+/// cancelled task retains its original tool name and call ID this way.
 async fn execute_parallel(
     tools: &Arc<ToolRegistry>,
     ready: &[&ToolCall],
@@ -1084,7 +1154,15 @@ async fn execute_parallel(
 
 // ── Retry helpers ─────────────────────────────────────────────────────────────
 
-// Only opening the stream is retryable. Replaying a partial stream duplicates output.
+/// Retry a generation request or the initial opening of an SSE stream.
+///
+/// Attempt zero is the first request.  On failure, `on_llm_error` reports
+/// whether another attempt is planned.  Backoff starts at 500 ms and doubles
+/// on each retry.  Notify `on_llm_retry` only after the wait, so cancellation
+/// during backoff does not count a request that was never sent.
+///
+/// Once a stream opens, read errors propagate directly.  Reopening it could
+/// replay tokens and tool previews the consumer has already received.
 async fn with_retry<T, F: Future<Output = Result<T, ProviderError>>>(
     max_retries: usize,
     hooks: &[Box<dyn AgentHook>],

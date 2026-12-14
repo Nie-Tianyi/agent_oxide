@@ -69,6 +69,9 @@ impl Memory {
         MemoryBuilder::new()
     }
 
+    /// Sum recorded usage for the conversation.  The most recent response
+    /// is already in `usage_history` when the engine records it.  Fall back
+    /// to `last_usage` only for memory populated without a history.
     pub(crate) fn cumulative_usage(&self) -> Usage {
         if self.usage_history.is_empty() {
             return self.last_usage.clone().unwrap_or_default();

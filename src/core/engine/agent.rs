@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 
 use crate::memory::SharedMemory;
 use crate::provider::{
-    CompletionRequest, CompletionResponse, FinishReason, LLMClient, Message, ProviderError,
-    ReasoningEffort, Role, StreamChunk, ToolCall, ToolCallFunction, ToolCallKind, Usage,
+    CompletionRequest, FinishReason, LLMClient, Message, ProviderError, ReasoningEffort, Role,
+    StreamChunk, ToolCall, ToolCallFunction, ToolCallKind, Usage,
 };
 use crate::tools::{Progress, ToolError, ToolRegistry};
 
@@ -347,13 +347,9 @@ impl<C: LLMClient> Agent<C> {
     ) -> Result<String, AgentError> {
         let result = match self.begin_run(user_input, &tx).await {
             Err(err) => Err(err),
-            Ok(()) if self.ctx.streaming => self.run_streaming_loop(tx.clone()).await,
-            Ok(()) => self.run_non_streaming_loop(tx.clone()).await,
+            Ok(()) => self.run_loop(&tx).await,
         };
-        match result {
-            Ok(answer) => self.finish_run(answer, &tx).await,
-            Err(err) => self.fail_run(err, &tx).await,
-        }
+        self.finish_run(result, &tx).await
     }
 
     pub fn streaming(&self) -> bool {
@@ -375,9 +371,6 @@ impl<C: LLMClient> Agent<C> {
 
 // ── Shared Loop Helpers ────────────────────────────────────────────────────────
 //
-// Extracted from run_streaming_loop and run_non_streaming_loop to eliminate
-// ~500 lines of duplication. These methods are called by both loops.
-
 /// Map a poisoned memory lock to a run-level error instead of panicking
 /// the whole run.
 fn memory_poisoned<T>(_: std::sync::PoisonError<T>) -> AgentError {
@@ -439,59 +432,41 @@ impl<C: LLMClient> Agent<C> {
         Ok(self.lock_memory_read()?.to_context_vec())
     }
 
-    /// Emit failure events, notify hooks, and return the error.
-    async fn fail_run(
-        &self,
-        err: AgentError,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
-    ) -> Result<String, AgentError> {
-        tracing::error!(error = %err, "agent run failed");
-        if let Some(tx) = tx {
-            let _ = tx.send(AgentEvent::RunFailed {
-                error: err.to_string(),
-            });
-        }
-        for hook in &self.ctx.hooks {
-            hook.on_run_finish(
-                "default",
-                &RunOutcome::Error {
-                    error: err.to_string(),
-                },
-                &self.ctx.memory,
-            )
-            .await;
-        }
-        if let Some(tx) = tx {
-            let _ = tx.send(AgentEvent::Done);
-        }
-        Err(err)
-    }
-
-    /// Emit success events, notify hooks, and return the answer.
     async fn finish_run(
         &self,
-        answer: String,
+        result: Result<String, AgentError>,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        if let Some(tx) = tx {
-            let _ = tx.send(AgentEvent::RunCompleted {
-                answer: answer.clone(),
-            });
-        }
-        for hook in &self.ctx.hooks {
-            hook.on_run_finish(
-                "default",
-                &RunOutcome::Success {
+        let outcome = match &result {
+            Ok(answer) => {
+                if let Some(tx) = tx {
+                    let _ = tx.send(AgentEvent::RunCompleted {
+                        answer: answer.clone(),
+                    });
+                }
+                RunOutcome::Success {
                     answer: answer.clone(),
-                },
-                &self.ctx.memory,
-            )
-            .await;
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "agent run failed");
+                let error = err.to_string();
+                if let Some(tx) = tx {
+                    let _ = tx.send(AgentEvent::RunFailed {
+                        error: error.clone(),
+                    });
+                }
+                RunOutcome::Error { error }
+            }
+        };
+        for hook in &self.ctx.hooks {
+            hook.on_run_finish("default", &outcome, &self.ctx.memory)
+                .await;
         }
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::Done);
         }
-        Ok(answer)
+        result
     }
 
     /// Execute all tool calls from an assistant message.
@@ -652,259 +627,118 @@ impl<C: LLMClient> Agent<C> {
     }
 }
 
-// ── Streaming Loop ────────────────────────────────────────────────────────────
-
 impl<C: LLMClient> Agent<C> {
-    /// Execute the **ReAct** (Reasoning + Acting) loop with SSE streaming.
-    ///
-    /// This is the core of the agent framework.  It implements a two-level
-    /// loop that drives the LLM conversation until a terminal state is reached.
-    ///
-    /// # High-level flow
-    ///
-    /// ```text
-    /// begin_run()                         // notify hooks, push user msg to memory
-    ///   │
-    ///   ▼
-    /// ┌─────────────────────────────────┐
-    /// │  Outer loop (step 1..max_steps)  │  ←─ ReAct loop
-    /// │  ┌─────────────────────────────┐ │
-    /// │  │ 1. prepare_llm_call()       │ │  ←─ run hooks, build context from memory
-    /// │  │ 2. stream_with_retry()      │ │  ←─ open SSE connection to provider
-    /// │  │                             │ │
-    /// │  │  Inner loop (chunk by chunk)│ │  ←─ read SSE stream with 120s timeout
-    /// │  │  ├─ emit_chunk_events()     │ │  ←─ forward Token/ReasoningToken to TUI
-    /// │  │  └─ acc.ingest()            │ │  ←─ accumulate into final message
-    /// │  │                             │ │
-    /// │  │ 3. finish()                 │ │  ←─ validate and materialize the response
-    /// │  │ 4. on_llm_end() hooks       │ │
-    /// │  └──────────┬──────────────────┘ │
-    /// │             │                     │
-    /// │     ┌───────┼───────┐             │
-    /// │     ▼       ▼       ▼             │
-    /// │  tool     length  final           │
-    /// │  calls    (trunc) answer          │
-    /// └─────┬───────┬───────┬─────────────┘
-    ///       │       │       │
-    ///       ▼       ▼       ▼
-    ///   execute    push    finish_run()
-    ///   tools      to      (success)
-    ///   ──► loop   memory
-    ///              ──► loop
-    /// ```
-    ///
-    /// # The ReAct loop (outer loop)
-    ///
-    /// Each iteration of the outer loop is one "step."  The agent sends the
-    /// full conversation context to the LLM, collects the response, and
-    /// either (a) executes tool calls, (b) handles a truncated response, or
-    /// (c) returns the final answer.
-    ///
-    /// The counter starts at 1 and is compared against [`EngineContext::max_steps`]
-    /// (default 50).  If the counter is exceeded **before** the next LLM call,
-    /// the run fails with [`AgentError::MaxStepsReached`].  Tools that produce
-    /// their own content (e.g. a subagent that runs its own multi-step loop)
-    /// do **not** count against this limit — only LLM calls count.
-    ///
-    /// # The chunk loop (inner loop)
-    ///
-    /// The SSE stream is read one chunk at a time.  Each chunk goes through
-    /// two paths in parallel:
-    ///
-    /// | Component | Role |
-    /// |-----------|------|
-    /// | [`emit_chunk_events`] | Push `Token` / `ReasoningToken` events to the |
-    /// |                       | TUI so the user sees text as it arrives.      |
-    /// | [`StreamAccumulator`] | Buffer content, reasoning, and tool-call |
-    /// |                       | fragments into a complete [`Message`].  |
-    ///
-    /// Both paths are driven from the same chunk — the accumulator always
-    /// ingests; the TUI event sender is optional (no-op when `tx` is `None`,
-    /// e.g. library mode).
-    ///
-    /// A per-chunk timeout of **120 seconds** guards against stalled SSE
-    /// connections.  If no chunk arrives within that window, the run fails
-    /// with [`AgentError::StreamTimeout`].
-    ///
-    /// # Terminal branches (after the inner loop completes)
-    ///
-    /// Validate the terminal choice before updating memory or invoking hooks.
-    /// A missing or inconsistent finish reason fails the run, even after tokens
-    /// have been displayed. Only the following validated outcomes proceed:
-    ///
-    /// - Stop returns a non-blank answer.
-    /// - Length keeps partial text for continuation, but rejects tool calls.
-    /// - ToolCalls executes a validated batch and continues the loop.
-    ///
-    /// # Cancellation
-    ///
-    /// This method does **not** directly handle cancellation — the caller
-    /// (typically a TUI) should wrap the future in a [`tokio::select!`] with
-    /// a cancellation channel, then send `AgentEvent::Cancelled` and `AgentEvent::Done`
-    /// externally.  See the downstream binary for the TUI-side cancellation pattern.
-    async fn run_streaming_loop(
+    // Hints must follow all tool results from the previous step.
+    fn drain_pending_hints(&self) -> Result<(), AgentError> {
+        let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
+        if !pending.is_empty() {
+            let mut mem = self.lock_memory()?;
+            tracing::debug!(hint_count = pending.len(), "draining pending user hints");
+            for msg in pending.drain(..) {
+                mem.push(msg);
+            }
+        }
+
+        Ok(())
+    }
+    async fn run_loop(
         &self,
-        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        let mut steps = 0;
-        loop {
-            if steps >= self.ctx.max_steps {
-                tracing::error!(
-                    step = steps,
-                    max_steps = self.ctx.max_steps,
-                    "max steps reached"
-                );
-                return Err(AgentError::MaxStepsReached(self.ctx.max_steps));
-            }
-            steps += 1;
-
-            // ── Drain any user hints queued during tool execution. ──
-            // Must happen here — after the previous step's tool results
-            // are committed to memory, but before building the context
-            // vector for the next LLM call.  Inserting a user message
-            // between an assistant tool_calls message and its tool
-            // results violates the provider API contract.
-            {
-                let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
-                if !pending.is_empty() {
-                    let mut mem = self.lock_memory()?;
-                    tracing::debug!(hint_count = pending.len(), "draining pending user hints");
-                    for msg in pending.drain(..) {
-                        mem.push(msg);
-                    }
-                }
-            }
-
-            // ── Build context: run on_step_start + on_llm_start hooks, then
-            //    snapshot the full conversation history from memory.  The
-            //    context includes the system prompt, all prior user/assistant
-            //    messages, and any tool-call results from previous steps.
-            let messages = self.prepare_llm_call(steps).await?;
-            let tools = self.ctx.tools.to_tool_defs();
+        for step in 1..=self.ctx.max_steps {
+            self.drain_pending_hints()?;
+            let messages = self.prepare_llm_call(step).await?;
             let request = CompletionRequest::new(&self.ctx.model, messages)
-                .with_stream(true)
-                .with_tools(tools)
+                .with_stream(self.ctx.streaming)
+                .with_tools(self.ctx.tools.to_tool_defs())
                 .with_reasoning_effort(ReasoningEffort::Max);
-
-            // ── Open SSE stream with retry + exponential backoff ──
-            let mut stream = stream_with_retry(
-                &self.ctx.llm,
-                request.clone(),
-                self.ctx.max_retries,
-                &self.ctx.hooks,
-            )
-            .await?;
-
-            // ── Per-chunk timeout — prevents hanging forever on a stalled
-            //    SSE connection.  120s is long enough for the provider to
-            //    generate a very large token, but short enough that the user
-            //    isn't waiting indefinitely.
-            const STREAM_CHUNK_TIMEOUT_SECS: u64 = 120;
-
-            // ── Inner loop: drain the SSE stream chunk by chunk ──
-            let mut acc = StreamAccumulator::new();
-            loop {
-                let chunk_result = match tokio::time::timeout(
-                    Duration::from_secs(STREAM_CHUNK_TIMEOUT_SECS),
-                    stream.next(),
-                )
-                .await
-                {
-                    Ok(Some(result)) => result,
-                    Ok(None) => break, // validate completion after draining usage
-                    Err(_elapsed) => {
-                        tracing::error!(
-                            timeout_secs = STREAM_CHUNK_TIMEOUT_SECS,
-                            "SSE stream timed out — no chunk received from provider",
-                        );
-                        return Err(AgentError::StreamTimeout);
-                    }
-                };
-                let chunk = match chunk_result {
-                    Ok(c) => c,
-                    Err(e) => return Err(AgentError::Provider(e)),
-                };
-                if let Some(ref tx) = tx {
-                    emit_chunk_events(tx, &chunk, &mut acc);
-                } else {
-                    acc.ingest(&chunk);
-                }
-            }
-
-            let usage = acc.usage.take();
-            let (msg, reason) = acc.finish()?;
-            if let Some(answer) = self.handle_completion(msg, reason, usage, &tx).await? {
+            let (msg, reason, usage) = if self.ctx.streaming {
+                self.stream_completion(request, tx).await?
+            } else {
+                self.generate_completion(request).await?
+            };
+            if let Some(answer) = self.handle_completion(msg, reason, usage, tx).await? {
                 return Ok(answer);
             }
         }
+        Err(AgentError::MaxStepsReached(self.ctx.max_steps))
     }
 
-    async fn run_non_streaming_loop(
+    async fn generate_completion(
         &self,
-        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
-    ) -> Result<String, AgentError> {
-        let mut steps = 0;
+        request: CompletionRequest,
+    ) -> Result<(Message, FinishReason, Option<Usage>), AgentError> {
+        let response = with_retry(self.ctx.max_retries, &self.ctx.hooks, || {
+            self.ctx.llm.generate(request.clone())
+        })
+        .await?;
+        let choice = response
+            .choices
+            .into_iter()
+            .next()
+            .ok_or(AgentError::NoChoices)?;
+        let reason = choice
+            .finish_reason
+            .ok_or(AgentError::MissingFinishReason)?;
+        let msg = Message {
+            role: Role::Assistant,
+            content: choice.message.content.unwrap_or_default(),
+            reasoning_content: choice.message.reasoning_content,
+            tool_calls: choice.message.tool_calls.filter(|calls| !calls.is_empty()),
+            tool_call_id: None,
+            name: None,
+        };
+
+        Ok((msg, reason, response.usage))
+    }
+    async fn stream_completion(
+        &self,
+        request: CompletionRequest,
+        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<(Message, FinishReason, Option<Usage>), AgentError> {
+        let mut stream = with_retry(self.ctx.max_retries, &self.ctx.hooks, || {
+            self.ctx.llm.stream(request.clone())
+        })
+        .await?;
+        // ── Per-chunk timeout — prevents hanging forever on a stalled
+        //    SSE connection.  120s is long enough for the provider to
+        //    generate a very large token, but short enough that the user
+        //    isn't waiting indefinitely.
+        const STREAM_CHUNK_TIMEOUT_SECS: u64 = 120;
+
+        // ── Inner loop: drain the SSE stream chunk by chunk ──
+        let mut acc = StreamAccumulator::new();
         loop {
-            if steps >= self.ctx.max_steps {
-                tracing::error!(
-                    step = steps,
-                    max_steps = self.ctx.max_steps,
-                    "max steps reached"
-                );
-                return Err(AgentError::MaxStepsReached(self.ctx.max_steps));
-            }
-            steps += 1;
-
-            // ── Drain any user hints queued during tool execution. ──
-            {
-                let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
-                if !pending.is_empty() {
-                    let mut mem = self.lock_memory()?;
-                    tracing::debug!(hint_count = pending.len(), "draining pending user hints");
-                    for msg in pending.drain(..) {
-                        mem.push(msg);
-                    }
-                }
-            }
-
-            let messages = self.prepare_llm_call(steps).await?;
-            let tools = self.ctx.tools.to_tool_defs();
-            let request = CompletionRequest::new(&self.ctx.model, messages)
-                .with_stream(false)
-                .with_tools(tools)
-                .with_reasoning_effort(ReasoningEffort::Max);
-
-            let response = generate_with_retry(
-                &self.ctx.llm,
-                request,
-                self.ctx.max_retries,
-                &self.ctx.hooks,
+            let chunk_result = match tokio::time::timeout(
+                Duration::from_secs(STREAM_CHUNK_TIMEOUT_SECS),
+                stream.next(),
             )
-            .await?;
-
-            let choice = response
-                .choices
-                .into_iter()
-                .next()
-                .ok_or(AgentError::NoChoices)?;
-            let reason = choice
-                .finish_reason
-                .ok_or(AgentError::MissingFinishReason)?;
-            let msg = Message {
-                role: Role::Assistant,
-                content: choice.message.content.unwrap_or_default(),
-                reasoning_content: choice.message.reasoning_content,
-                tool_calls: choice.message.tool_calls.filter(|calls| !calls.is_empty()),
-                tool_call_id: None,
-                name: None,
-            };
-            if let Some(answer) = self
-                .handle_completion(msg, reason, response.usage, &tx)
-                .await?
+            .await
             {
-                return Ok(answer);
+                Ok(Some(result)) => result,
+                Ok(None) => break, // validate completion after draining usage
+                Err(_elapsed) => {
+                    tracing::error!(
+                        timeout_secs = STREAM_CHUNK_TIMEOUT_SECS,
+                        "SSE stream timed out — no chunk received from provider",
+                    );
+                    return Err(AgentError::StreamTimeout);
+                }
+            };
+            let chunk = match chunk_result {
+                Ok(c) => c,
+                Err(e) => return Err(AgentError::Provider(e)),
+            };
+            if let Some(tx) = tx {
+                emit_chunk_events(tx, &chunk, &mut acc);
+            } else {
+                acc.ingest(&chunk);
             }
         }
+
+        let usage = acc.usage.take();
+        let (msg, reason) = acc.finish()?;
+        Ok((msg, reason, usage))
     }
 
     /// Commit a validated step. Only a final answer ends the run.
@@ -1061,7 +895,7 @@ impl StreamAccumulator {
     ///   all intermediate chunks).  Only the last non-null value is retained.
     ///
     /// This method is deliberately infallible — SSE parse errors are handled
-    /// upstream in [`stream_with_retry`], and this is pure string accumulation.
+    /// upstream in `stream_completion`, and this is pure string accumulation.
     fn ingest(&mut self, chunk: &StreamChunk) {
         self.saw_choice |= !chunk.choices.is_empty();
         for choice in &chunk.choices {
@@ -1365,96 +1199,31 @@ async fn execute_parallel(
 
 // ── Retry helpers ─────────────────────────────────────────────────────────────
 
-/// Base delay in milliseconds for exponential backoff on retryable failures.
-const RETRY_BASE_MS: u64 = 500;
-/// Exponential factor applied to the retry count.
-const RETRY_EXP_FACTOR: u32 = 2;
-
-async fn generate_with_retry(
-    client: &impl LLMClient,
-    request: CompletionRequest,
+// Only opening the stream is retryable. Replaying a partial stream duplicates output.
+async fn with_retry<T, F: Future<Output = Result<T, ProviderError>>>(
     max_retries: usize,
     hooks: &[Box<dyn AgentHook>],
-) -> Result<CompletionResponse, AgentError> {
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
-        if attempt > 0 {
-            let backoff = Duration::from_millis(
-                RETRY_BASE_MS * (RETRY_EXP_FACTOR as u64).pow(attempt as u32 - 1),
-            );
-            tracing::debug!(
-                attempt = attempt,
-                max_retries = max_retries,
-                backoff_ms = backoff.as_millis() as u64,
-                "retrying LLM call after backoff",
-            );
-            tokio::time::sleep(backoff).await;
+    mut call: impl FnMut() -> F,
+) -> Result<T, AgentError> {
+    let mut attempt = 0;
+    let mut delay = Duration::from_millis(500);
+    loop {
+        let error = match call().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let retry = attempt < max_retries && is_retryable(&error);
+        for hook in hooks {
+            hook.on_llm_error("default", &error, attempt, retry);
         }
-        match client.generate(request.clone()).await {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
-                let will_retry = is_retryable(&e) && attempt < max_retries;
-                for hook in hooks {
-                    hook.on_llm_error("default", &e, attempt, will_retry);
-                }
-                if !is_retryable(&e) {
-                    tracing::error!(error = %e, "LLM call failed with non-retryable error");
-                    return Err(AgentError::Provider(e));
-                }
-                last_err = Some(e);
-            }
+        if !retry {
+            return Err(error.into());
         }
+        attempt += 1;
+        tracing::debug!(attempt, max_retries, ?delay, "retrying LLM request");
+        tokio::time::sleep(delay).await;
+        delay = delay.saturating_mul(2);
     }
-    tracing::error!(
-        error = %last_err.as_ref().unwrap(),
-        max_retries = max_retries,
-        "LLM call failed after exhausting retries",
-    );
-    Err(AgentError::Provider(last_err.unwrap()))
-}
-
-async fn stream_with_retry(
-    client: &impl LLMClient,
-    request: CompletionRequest,
-    max_retries: usize,
-    hooks: &[Box<dyn AgentHook>],
-) -> Result<futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>, AgentError>
-{
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
-        if attempt > 0 {
-            let backoff = Duration::from_millis(
-                RETRY_BASE_MS * (RETRY_EXP_FACTOR as u64).pow(attempt as u32 - 1),
-            );
-            tracing::debug!(
-                attempt = attempt,
-                max_retries = max_retries,
-                backoff_ms = backoff.as_millis() as u64,
-                "retrying LLM stream after backoff",
-            );
-            tokio::time::sleep(backoff).await;
-        }
-        match client.stream(request.clone()).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => {
-                let will_retry = is_retryable(&e) && attempt < max_retries;
-                for hook in hooks {
-                    hook.on_llm_error("default", &e, attempt, will_retry);
-                }
-                if !is_retryable(&e) {
-                    tracing::error!(error = %e, "LLM stream failed with non-retryable error");
-                    return Err(AgentError::Provider(e));
-                }
-                last_err = Some(e);
-            }
-        }
-    }
-    tracing::error!(
-        error = %last_err.as_ref().unwrap(),
-        max_retries = max_retries,
-        "LLM stream failed after exhausting retries",
-    );
-    Err(AgentError::Provider(last_err.unwrap()))
 }
 
 fn is_retryable(err: &ProviderError) -> bool {
@@ -1549,7 +1318,7 @@ mod tests {
 
     // ── Hook terminal-callback pairing (integration) ──────────────
 
-    use crate::provider::{Choice, ChoiceMessage};
+    use crate::provider::{Choice, ChoiceMessage, CompletionResponse};
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2021,6 +1790,10 @@ mod tests {
                     ProviderError::Parse(_) | ProviderError::Http(_)
                 ))
             ));
+            assert_eq!(
+                agent.memory().read().unwrap().messages,
+                [Message::new(Role::User, "hi")]
+            );
         }
     }
 
@@ -2062,52 +1835,25 @@ mod tests {
     /// write guard before `finish_run` notifies hooks — 0.6.1 held it
     /// across the call, self-deadlocking any hook that reads memory
     /// (observability, persistence) and killing auto-save.
-    #[test]
-    fn test_finish_run_releases_memory_lock_non_streaming() {
-        let client = ScriptedClient {
-            responses: Mutex::new(VecDeque::from([plain_response("done")])),
-        };
-        let write_locked = Arc::new(AtomicBool::new(false));
-        let agent = Agent::builder(client, "test-model")
-            .streaming(false)
+    #[tokio::test]
+    async fn finish_run_releases_memory_lock() {
+        for streaming in [false, true] {
+            let locked = Arc::new(AtomicBool::new(false));
+            let agent = Agent::builder(
+                ScriptedStreamClient::new([vec![Ok(delta(
+                    serde_json::json!({"content":"done"}),
+                    Some("stop"),
+                ))]]),
+                "m",
+            )
+            .streaming(streaming)
             .hook(WriteLockFreeHook {
-                write_locked: Arc::clone(&write_locked),
+                write_locked: locked.clone(),
             })
             .build();
-
-        let answer = futures_executor::block_on(agent.run("hi")).unwrap();
-        assert_eq!(answer, "done", "run must complete");
-        assert!(
-            !write_locked.load(Ordering::SeqCst),
-            "engine must release the memory write lock before on_run_finish hooks run"
-        );
-    }
-
-    /// Streaming-loop variant of the regression above.
-    ///
-    /// Needs a real tokio reactor — the inner loop's per-chunk
-    /// `tokio::time::timeout` panics under a bare `block_on`.
-    #[test]
-    fn test_finish_run_releases_memory_lock_streaming() {
-        let client = ScriptedStreamClient::new([final_answer_chunks("done")]);
-        let write_locked = Arc::new(AtomicBool::new(false));
-        let agent = Agent::builder(client, "test-model")
-            .streaming(true)
-            .hook(WriteLockFreeHook {
-                write_locked: Arc::clone(&write_locked),
-            })
-            .build();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let answer = rt.block_on(agent.run("hi")).unwrap();
-        assert_eq!(answer, "done", "run must complete");
-        assert!(
-            !write_locked.load(Ordering::SeqCst),
-            "engine must release the memory write lock before on_run_finish hooks run"
-        );
+            assert_eq!(agent.run("hi").await.unwrap(), "done");
+            assert!(!locked.load(Ordering::SeqCst), "streaming={streaming}");
+        }
     }
 
     struct OrderedHook {
@@ -2254,5 +2000,134 @@ mod tests {
             ),
             custom
         );
+    }
+
+    #[tokio::test]
+    async fn hints_follow_all_tool_results_and_step_limit_is_inclusive() {
+        struct Hints(crate::memory::PendingHints);
+        impl AgentHook for Hints {
+            fn after_tool_call(&self, _: &str, _: &ToolCall, _: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(["first", "second"].map(|s| Message::new(Role::User, s)));
+            }
+        }
+        let mut reference = None;
+        for streaming in [true, false] {
+            for limit in 0..=2 {
+                let client = ScriptedStreamClient::new([
+                    vec![Ok(tool_chunk(Some("tool_calls")))],
+                    vec![Ok(delta(
+                        serde_json::json!({"content":"done"}),
+                        Some("stop"),
+                    ))],
+                ]);
+                let executed = Arc::new(AtomicBool::new(false));
+                let mut agent = Agent::builder(client, "m")
+                    .streaming(streaming)
+                    .max_steps(limit)
+                    .tool(RecordingTool(executed.clone()))
+                    .build();
+                agent
+                    .ctx
+                    .hooks
+                    .push(Box::new(Hints(agent.ctx.pending_hints.clone())));
+                let result = agent.run("hi").await;
+                let mem = agent.memory().read().unwrap();
+                assert_eq!(executed.load(Ordering::SeqCst), limit > 0);
+                assert_eq!(agent.ctx.llm.steps.lock().unwrap().len(), 2 - limit);
+                if limit < 2 {
+                    assert!(matches!(result,Err(AgentError::MaxStepsReached(n)) if n==limit));
+                    assert_eq!(mem.len(), if limit == 0 { 1 } else { 3 });
+                    continue;
+                }
+                assert_eq!(result.unwrap(), "done");
+                assert_eq!(
+                    mem.messages
+                        .iter()
+                        .map(|m| m.content.as_str())
+                        .collect::<Vec<_>>(),
+                    ["hi", "", "ok", "first", "second", "done"]
+                );
+                assert_eq!(mem.messages[2].role, Role::Tool);
+                assert!(agent.ctx.pending_hints.lock().unwrap().is_empty());
+                if let Some(previous) = reference.as_ref() {
+                    assert_eq!(previous, &mem.messages);
+                }
+                reference = Some(mem.messages.clone());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_contract() {
+        struct Errors(Arc<Mutex<Vec<(usize, bool)>>>);
+        impl AgentHook for Errors {
+            fn on_llm_error(&self, _: &str, _: &ProviderError, n: usize, retry: bool) {
+                self.0.lock().unwrap().push((n, retry));
+            }
+        }
+        for (limit, status, failures, expected) in [
+            (0, 500, 1, vec![(0, false)]),
+            (2, 500, 1, vec![(0, true)]),
+            (2, 503, 3, vec![(0, true), (1, true), (2, false)]),
+            (3, 400, 1, vec![(0, false)]),
+        ] {
+            let errors = Arc::new(Mutex::new(vec![]));
+            let hooks: Vec<Box<dyn AgentHook>> = vec![Box::new(Errors(errors.clone()))];
+            let mut calls = 0;
+            let start = tokio::time::Instant::now();
+            let result = with_retry(limit, &hooks, || {
+                calls += 1;
+                std::future::ready(if calls <= failures {
+                    Err(ProviderError::Api {
+                        status,
+                        body: String::new(),
+                    })
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
+            let success = expected.last().unwrap().1;
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(calls, expected.len() + usize::from(success));
+            assert_eq!(*errors.lock().unwrap(), expected);
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis([0, 500, 1500][calls - 1])
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_stream_times_out_without_committing() {
+        struct Stalled;
+        impl LLMClient for Stalled {
+            async fn generate(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                unreachable!()
+            }
+            async fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<
+                futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+                ProviderError,
+            > {
+                Ok(Box::pin(futures_util::stream::pending()))
+            }
+        }
+        let agent = Agent::builder(Stalled, "m").build();
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            agent.run("hi").await,
+            Err(AgentError::StreamTimeout)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
+        assert_eq!(agent.memory().read().unwrap().len(), 1);
     }
 }

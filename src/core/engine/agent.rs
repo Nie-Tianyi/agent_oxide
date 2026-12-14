@@ -479,10 +479,7 @@ impl<C: LLMClient> Agent<C> {
     ///    Each task drives its own [`ProgressStream`] and emits [`AgentEvent::ToolProgress`]
     ///    events in real time.  When there is only a single tool, the spawn overhead is
     ///    avoided and it runs inline.
-    /// 3. **Post-flight** — after all tasks complete, results are merged with
-    ///    blocked entries, sorted by original index, and `after_tool_call`/`on_tool_failed`
-    ///    hooks are called in the parent.  Memory writes and terminal events
-    ///    (`ToolSuccessful`/`ToolFailure`) are emitted in LLM tool-call order.
+    /// 3. Commit executed calls in submission order after the batch finishes.
     async fn execute_tool_calls(
         &self,
         assistant_msg: &Message,
@@ -515,10 +512,9 @@ impl<C: LLMClient> Agent<C> {
         // ═══════════════════════════════════════════════════════════════
         // Phase 1 — Pre-flight: run before_tool_call hooks sequentially.
         // ═══════════════════════════════════════════════════════════════
-        let mut ready: Vec<(usize, ToolCall)> = Vec::with_capacity(tool_calls.len());
+        let mut ready = Vec::with_capacity(tool_calls.len());
 
-        for (i, tc) in tool_calls.iter().enumerate() {
-            let mut blocked = false;
+        'calls: for tc in tool_calls {
             for (j, hook) in self.ctx.hooks.iter().enumerate() {
                 if let Err(e) = hook.before_tool_call("default", tc) {
                     // Blocked — write rejection to memory + emit event immediately.
@@ -548,79 +544,40 @@ impl<C: LLMClient> Agent<C> {
                     for hook in &self.ctx.hooks[..j] {
                         hook.on_tool_rejected("default", tc, &reason);
                     }
-                    blocked = true;
-                    break;
+                    continue 'calls;
                 }
             }
-            if !blocked {
-                ready.push((i, tc.clone()));
-            }
+            ready.push(tc);
         }
 
         // ═══════════════════════════════════════════════════════════════
         // Phase 2 — Execute ready tools (inline for 1, parallel for N).
         // ═══════════════════════════════════════════════════════════════
         tracing::debug!(tool_count = ready.len(), "executing tool calls");
-        let outcomes: Vec<ToolOutcome> = if ready.len() == 1 {
-            // Fast path: single tool — no spawn overhead.
-            let (index, tc) = ready.into_iter().next().unwrap();
-            let result = execute_one_tool(&self.ctx.tools, &tc, tx).await;
-            vec![ToolOutcome { index, tc, result }]
-        } else if ready.is_empty() {
-            Vec::new()
-        } else {
-            // Parallel path: spawn one tokio task per tool.
-            execute_parallel(&self.ctx.tools, ready, tx).await
+        let results = match ready.as_slice() {
+            [] => return Ok(()),
+            [tc] => vec![execute_one_tool(&self.ctx.tools, tc, tx).await],
+            _ => execute_parallel(&self.ctx.tools, &ready, tx).await,
         };
-
-        // ═══════════════════════════════════════════════════════════════
-        // Phase 3 — Post-flight: hooks, memory, terminal events (in order).
-        // ═══════════════════════════════════════════════════════════════
-        for outcome in &outcomes {
-            match &outcome.result {
-                ToolExecResult::Success { output } => {
-                    for hook in &self.ctx.hooks {
-                        hook.after_tool_call("default", &outcome.tc, output);
-                    }
-                    self.lock_memory()?
-                        .push(Message::tool_result(&outcome.tc.id, output));
-                    if let Some(tx) = tx {
-                        let _ = tx.send(AgentEvent::ToolSuccessful {
-                            id: outcome.tc.id.clone(),
-                            name: outcome.tc.function.name.clone(),
-                            output: output.clone(),
-                        });
-                    }
+        for (tc, result) in ready.into_iter().zip(results) {
+            for hook in &self.ctx.hooks {
+                match &result {
+                    Ok(output) => hook.after_tool_call("default", tc, output),
+                    Err(error) => hook.on_tool_failed("default", tc, error),
                 }
-                ToolExecResult::Failure { error } => {
-                    for hook in &self.ctx.hooks {
-                        hook.on_tool_failed("default", &outcome.tc, error);
-                    }
-                    self.lock_memory()?
-                        .push(Message::tool_result(&outcome.tc.id, error));
-                    if let Some(tx) = tx {
-                        let _ = tx.send(AgentEvent::ToolFailure {
-                            id: outcome.tc.id.clone(),
-                            name: outcome.tc.function.name.clone(),
-                            error: error.clone(),
-                        });
-                    }
-                }
-                ToolExecResult::NotFound { name } => {
-                    let err_msg = format!("Tool not found: {name}");
-                    for hook in &self.ctx.hooks {
-                        hook.on_tool_failed("default", &outcome.tc, &err_msg);
-                    }
-                    self.lock_memory()?
-                        .push(Message::tool_result(&outcome.tc.id, &err_msg));
-                    if let Some(tx) = tx {
-                        let _ = tx.send(AgentEvent::ToolFailure {
-                            id: outcome.tc.id.clone(),
-                            name: outcome.tc.function.name.clone(),
-                            error: err_msg,
-                        });
-                    }
-                }
+            }
+            let content = match &result {
+                Ok(text) | Err(text) => text,
+            };
+            self.lock_memory()?
+                .push(Message::tool_result(&tc.id, content));
+            if let Some(tx) = tx {
+                let id = tc.id.clone();
+                let name = tc.function.name.clone();
+                let _ = tx.send(match result {
+                    Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
+                    Err(error) => AgentEvent::ToolFailure { id, name, error },
+                });
             }
         }
         Ok(())
@@ -1065,28 +1022,6 @@ fn emit_chunk_events(
 
 // ── Parallel tool execution helpers ──────────────────────────────────────────
 
-/// Outcome of a single tool execution, produced by a spawned task or inline
-/// execution in Phase 2.
-struct ToolOutcome {
-    /// Original position in the LLM's tool-call list (used for ordering).
-    index: usize,
-    /// The tool call that was executed.
-    tc: ToolCall,
-    /// Execution result.
-    result: ToolExecResult,
-}
-
-/// Final result of driving a tool's [`ProgressStream`] to completion.
-enum ToolExecResult {
-    /// Tool completed successfully — carries the final output from
-    /// [`Progress::Done`].
-    Success { output: String },
-    /// The tool returned an error from [`ToolRegistry::execute_stream`].
-    Failure { error: String },
-    /// The tool name was not found in the registry.
-    NotFound { name: String },
-}
-
 /// Drive a single tool's [`ProgressStream`] to completion, emitting
 /// [`AgentEvent::ToolProgress`] events in real-time.
 ///
@@ -1095,106 +1030,57 @@ async fn execute_one_tool(
     tools: &ToolRegistry,
     tc: &ToolCall,
     tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
-) -> ToolExecResult {
-    let tool_result = tools.execute_stream(&tc.function.name, &tc.function.arguments);
-
-    match tool_result {
-        Some(Ok(mut stream)) => {
-            let mut final_output = String::new();
-            while let Some(progress) = stream.next().await {
-                match progress {
-                    Progress::InProgress(msg) => {
-                        if let Some(tx) = tx {
-                            let _ = tx.send(AgentEvent::ToolProgress {
-                                id: tc.id.clone(),
-                                name: tc.function.name.clone(),
-                                message: msg,
-                            });
-                        }
-                    }
-                    Progress::Done(output) => final_output = output,
+) -> Result<String, String> {
+    let mut stream = tools
+        .execute_stream(&tc.function.name, &tc.function.arguments)
+        .ok_or_else(|| format!("Tool not found: {}", tc.function.name))?
+        .map_err(|err| err.to_string())?;
+    let mut final_output = String::new();
+    while let Some(progress) = stream.next().await {
+        match progress {
+            Progress::InProgress(msg) => {
+                if let Some(tx) = tx {
+                    let _ = tx.send(AgentEvent::ToolProgress {
+                        id: tc.id.clone(),
+                        name: tc.function.name.clone(),
+                        message: msg,
+                    });
                 }
             }
-            ToolExecResult::Success {
-                output: final_output,
-            }
+            Progress::Done(output) => final_output = output,
         }
-        Some(Err(e)) => ToolExecResult::Failure {
-            error: e.to_string(),
-        },
-        None => ToolExecResult::NotFound {
-            name: tc.function.name.clone(),
-        },
     }
+    Ok(final_output)
 }
 
-/// Spawn one tokio task per tool and collect results.
-///
-/// Each task owns a cloned [`ToolCall`], an `Arc<ToolRegistry>`, and a
-/// clone of the event sender.  Results are collected and sorted by the
-/// original index so the parent can process them in LLM tool-call order.
+// Start every task before awaiting any of them. The parent retains the
+// original calls, so even a failed join has the right ID and position.
 async fn execute_parallel(
     tools: &Arc<ToolRegistry>,
-    ready: Vec<(usize, ToolCall)>,
+    ready: &[&ToolCall],
     tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
-) -> Vec<ToolOutcome> {
-    let tools = Arc::clone(tools);
-    let mut handles: Vec<tokio::task::JoinHandle<ToolOutcome>> = Vec::with_capacity(ready.len());
-
-    for (index, tc) in ready {
-        let tools = Arc::clone(&tools);
+) -> Vec<Result<String, String>> {
+    let mut handles = Vec::with_capacity(ready.len());
+    for &tc in ready {
+        let tools = tools.clone();
         let tx = tx.clone();
+        let tc = tc.clone();
         handles.push(tokio::spawn(async move {
-            let result = execute_one_tool(&tools, &tc, &tx).await;
-            ToolOutcome { index, tc, result }
+            execute_one_tool(&tools, &tc, &tx).await
         }));
     }
-
-    // Collect results, tolerating panics in spawned tasks.
-    let mut outcomes = Vec::with_capacity(handles.len());
+    let mut results = Vec::with_capacity(handles.len());
     for handle in handles {
-        match handle.await {
-            Ok(outcome) => outcomes.push(outcome),
-            Err(join_err) => {
-                // A spawned task panicked — fabricate a synthetic failure.
-                // The ToolOutcome struct needs a tc; use a minimal one with
-                // the panic message.  Since we can't recover the original
-                // ToolCall from a JoinError, log the panic and skip.
-                // (tokio::spawn panics are extremely rare in tool execution.)
-                let panic_msg = if let Ok(reason) = join_err.try_into_panic() {
-                    let reason = reason
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| reason.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".into());
-                    format!("Tool task panicked: {reason}")
-                } else {
-                    "Tool task was cancelled".into()
-                };
-                tracing::error!(error = %panic_msg, "tool task panicked during parallel execution");
-                // We lost the original index and tc — this is an edge case.
-                // Push a synthetic outcome with an impossible index so it
-                // appears at the end of the sorted list.
-                outcomes.push(ToolOutcome {
-                    index: usize::MAX,
-                    tc: ToolCall {
-                        index: 0,
-                        id: String::new(),
-                        kind: ToolCallKind::Function,
-                        function: ToolCallFunction {
-                            name: "unknown".into(),
-                            arguments: String::new(),
-                        },
-                    },
-                    result: ToolExecResult::Failure { error: panic_msg },
-                });
-            }
-        }
+        results.push(handle.await.unwrap_or_else(|err| {
+            let message = match err.try_into_panic() {
+                Ok(payload) => format!("Tool task panicked: {}", super::panic_message(&*payload)),
+                Err(_) => "Tool task was cancelled".into(),
+            };
+            tracing::error!(error = %message, "parallel tool task failed");
+            Err(message)
+        }));
     }
-
-    // Restore LLM's original tool-call order.
-    outcomes.sort_by_key(|o| o.index);
-    outcomes
+    results
 }
 
 // ── Retry helpers ─────────────────────────────────────────────────────────────
@@ -2129,5 +2015,102 @@ mod tests {
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(120));
         assert_eq!(agent.memory().read().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mixed_parallel_results_keep_original_ids_and_order() {
+        use crate::tools::{ProgressStream, Tool};
+        struct Batch(Arc<tokio::sync::Notify>);
+        impl Tool for Batch {
+            fn name(&self) -> &str {
+                "batch"
+            }
+            fn description(&self) -> &str {
+                "batch"
+            }
+            fn parameter_schema(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn execute_stream(&self, args: &str) -> Result<ProgressStream, ToolError> {
+                match args {
+                    "slow" => {
+                        let gate = self.0.clone();
+                        Ok(ProgressStream::new(Box::pin(futures_util::stream::once(
+                            async move {
+                                gate.notified().await;
+                                Progress::Done("first".into())
+                            },
+                        ))))
+                    }
+                    "fast" => {
+                        self.0.notify_one();
+                        Ok(ProgressStream::done("second".into()))
+                    }
+                    "panic" => panic!("batch panic"),
+                    "fail" => Err(ToolError::Execution("expected".into())),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        struct Reject;
+        impl AgentHook for Reject {
+            fn before_tool_call(&self, s: &str, tc: &ToolCall) -> Result<(), AgentError> {
+                if tc.id == "reject" {
+                    RejectAllHook.before_tool_call(s, tc)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let agent = Agent::builder(ScriptedStreamClient::new([]), "m")
+            .hook(Reject)
+            .tool(Batch(Default::default()))
+            .build();
+        let calls = ["slow", "panic", "fast", "reject", "fail", "missing"]
+            .into_iter()
+            .map(|id| ToolCall {
+                index: 0,
+                id: id.into(),
+                kind: ToolCallKind::Function,
+                function: ToolCallFunction {
+                    name: if id == "missing" { "absent" } else { "batch" }.into(),
+                    arguments: id.into(),
+                },
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            agent.execute_tool_calls(&Message::assistant_with_tools("", calls), &Some(tx)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut terminal = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::ToolRejected { id, .. } => terminal.push((id, "reject")),
+                AgentEvent::ToolSuccessful { id, .. } => terminal.push((id, "ok")),
+                AgentEvent::ToolFailure { id, .. } => terminal.push((id, "error")),
+                _ => {}
+            }
+        }
+        let expected = [
+            ("reject", "reject"),
+            ("slow", "ok"),
+            ("panic", "error"),
+            ("fast", "ok"),
+            ("fail", "error"),
+            ("missing", "error"),
+        ];
+        assert_eq!(terminal, expected.map(|(id, state)| (id.to_owned(), state)));
+        let mem = agent.memory().read().unwrap();
+        let results = &mem.messages[1..];
+        assert_eq!(results.len(), expected.len());
+        for (m, (id, _)) in results.iter().zip(expected) {
+            assert_eq!(m.tool_call_id.as_deref(), Some(id));
+        }
+        assert!(results[2].content.contains("batch panic"));
+        assert_eq!(results[5].content, "Tool not found: absent");
     }
 }

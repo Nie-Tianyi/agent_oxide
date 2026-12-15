@@ -1085,8 +1085,7 @@ mod tests {
             .count()
     }
 
-    #[tokio::test]
-    async fn stale_summary_does_not_replace_edited_history() {
+    async fn assert_stale_summary_discarded(edit: impl FnOnce(&mut Vec<Message>)) {
         let hook = MacroCompactHook::new(
             "test".into(),
             10,
@@ -1100,16 +1099,41 @@ mod tests {
         assert!(futures_util::poll!(&mut pending).is_pending());
         let expected = {
             let mut m = mem.try_write().unwrap();
-            m.messages
+            edit(&mut m.messages);
+            m.messages.clone()
+        };
+        pending.await;
+        assert_eq!(mem.read().unwrap().messages, expected);
+    }
+
+    #[tokio::test]
+    async fn stale_summary_does_not_replace_edited_history() {
+        assert_stale_summary_discarded(|messages| {
+            messages
                 .iter_mut()
                 .find(|m| m.role != Role::System)
                 .unwrap()
                 .content
                 .push_str(" edited");
-            m.messages.clone()
-        };
-        pending.await;
-        assert_eq!(mem.read().unwrap().messages, expected);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stale_summary_does_not_drain_more_history_after_append() {
+        // Appending shifts one previously retained message into the drain range.
+        assert_stale_summary_discarded(|messages| messages.push(user_msg("new turn"))).await;
+    }
+
+    #[tokio::test]
+    async fn stale_summary_does_not_overwrite_concurrent_summary() {
+        assert_stale_summary_discarded(|messages| {
+            messages.insert(
+                1,
+                sys_msg(&format!("{COMPACT_SUMMARY_MARKER}\n\nnew summary")),
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

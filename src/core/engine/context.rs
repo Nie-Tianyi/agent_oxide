@@ -1,3 +1,4 @@
+use crate::persistence::Session;
 use std::sync::Arc;
 
 use crate::memory::{PendingHints, SharedMemory};
@@ -21,6 +22,8 @@ use crate::events::{EventDelivery, EventObserver, EventRecorder, SessionId};
 pub struct EngineContext<C: LLMClient> {
     /// Stable identity shared by all invocations of this context.
     pub(crate) session_id: SessionId,
+    /// Owns the serial writer until explicit shutdown.
+    pub(crate) session: Option<Session>,
     /// Validated observers and optional recorder.
     pub(crate) delivery: EventDelivery,
     /// LLM provider implementation.
@@ -45,6 +48,18 @@ pub struct EngineContext<C: LLMClient> {
 }
 
 impl<C: LLMClient> EngineContext<C> {
+    /// Build from a restored session instead of accepting unrelated initial memory.
+    pub fn from_session(
+        llm: C,
+        session: Session,
+        tools: Arc<ToolRegistry>,
+        model: impl Into<String>,
+    ) -> EngineContextBuilder<C> {
+        let mut builder = Self::builder(llm, SharedMemory::default(), tools, model);
+        builder.inner.session = Some(session);
+        builder
+    }
+
     /// Create a new [`EngineContextBuilder`] with the four **required**
     /// dependencies.
     ///
@@ -75,6 +90,7 @@ impl<C: LLMClient> EngineContext<C> {
         EngineContextBuilder {
             inner: EngineContext {
                 session_id: SessionId::fresh(),
+                session: None,
                 delivery: EventDelivery::default(),
                 llm,
                 memory,
@@ -164,7 +180,16 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     ///
     /// # Errors
     /// Reject multiple recorders and previously poisoned shared memory.
-    pub fn build(self) -> Result<EngineContext<C>, AgentError> {
+    pub fn build(mut self) -> Result<EngineContext<C>, AgentError> {
+        if let Some(session) = self.inner.session.as_mut() {
+            if !self.inner.delivery.recorders.is_empty() {
+                return Err(AgentError::DuplicateRecorder);
+            }
+            self.inner.session_id = session.id();
+            self.inner.memory =
+                Arc::new(std::sync::RwLock::new(std::mem::take(&mut session.memory)));
+            self.inner.delivery.recorders.push(session.recorder());
+        }
         if self.inner.delivery.recorders.len() > 1 {
             return Err(AgentError::DuplicateRecorder);
         }

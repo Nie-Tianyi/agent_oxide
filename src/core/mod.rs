@@ -3,6 +3,7 @@
 pub mod deepseek;
 pub mod engine;
 pub mod events;
+pub mod in_ram;
 pub mod memory;
 pub mod observability;
 pub mod persistence;

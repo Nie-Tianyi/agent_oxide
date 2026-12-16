@@ -1,4 +1,4 @@
-//! The engine owns run identities and sends small lifecycle facts to an optional
+//! The engine owns run identities and sends execution facts to an optional
 //! recorder before notifying observers. No worker, filesystem or global subscriber
 //! is installed. A recorder failure stops the run. UI tokens stay on AgentEvent.
 //!
@@ -66,7 +66,7 @@ identity!(BatchId, "Idempotency key for one ordered commit.");
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct SequenceNumber(pub NonZeroU64);
 
-/// A body-free execution fact shared by the recorder and observers.
+/// An execution fact shared by the recorder and observers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineEvent {
     /// Context that owns this run.
@@ -77,18 +77,114 @@ pub struct EngineEvent {
     pub kind: EventKind,
 }
 
-/// Lifecycle facts supported before full message recording is available.
+identity!(
+    MessageId,
+    "Stable identity for an original assistant, input or tool message."
+);
+
+/// One immutable message body. Cloning a fact shares its payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedMessage {
+    /// Session-unique reference used for tool pairing.
+    pub id: MessageId,
+    /// Original provider-compatible message.
+    pub body: Arc<crate::Message>,
+}
+impl RecordedMessage {
+    /// Capture one new body before the engine publishes it.
+    pub fn new(message: crate::Message) -> Self {
+        Self {
+            id: MessageId::fresh(),
+            body: Arc::new(message),
+        }
+    }
+}
+
+/// Outcome of a requested tool independent of message publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolStatus {
+    /// Declined before execution.
+    Rejected,
+    /// Tool returned an output.
+    Succeeded,
+    /// Lookup, execution or task failed.
+    Failed,
+}
+
+/// Facts emitted by the engine. Token previews never become records.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EventKind {
     /// The engine accepted a new invocation.
     RunStarted,
     /// A one-based logical model step is about to start.
     StepStarted(NonZeroUsize),
+    /// Confirm a user turn or queued hint before publishing its body.
+    Input {
+        /// True for a queued hint.
+        hint: bool,
+        /// New active message.
+        message: RecordedMessage,
+    },
+    /// Logical request after hooks and before provider dispatch.
+    LlmRequested {
+        /// One-based logical step.
+        step: usize,
+        /// Provider model label.
+        model: String,
+        /// Number of committed messages in this append-only context.
+        context_len: usize,
+        /// Whether the provider uses a stream.
+        streaming: bool,
+    },
+    /// Failed provider call or invalid response. No preview becomes a message.
+    LlmFailed {
+        /// Logical step of the failure.
+        step: usize,
+    },
+    /// Accepted response. Tool requests remain pending until their group commits.
+    LlmCompleted {
+        /// Logical step of the response.
+        step: usize,
+        /// Actual provider finish metadata.
+        reason: crate::FinishReason,
+        /// Missing usage remains unknown.
+        usage: Option<crate::Usage>,
+        /// Assistant message including any ordered tool requests.
+        message: RecordedMessage,
+    },
+    /// Approval succeeded. Execution may occur after this commit.
+    ToolIntent {
+        /// Assistant request identity.
+        request: MessageId,
+        /// Provider call identifier within that request.
+        call_id: String,
+    },
+    /// One final result, stored once independently of context order.
+    ToolResult {
+        /// Assistant request identity.
+        request: MessageId,
+        /// Distinguishes rejection from attempted execution.
+        status: ToolStatus,
+        /// Tool message with its original call identifier.
+        message: RecordedMessage,
+    },
+    /// Publish the assistant and all results in the request's call order.
+    ToolGroupCommitted(MessageId),
     /// Finish hooks returned. The execution outcome excludes commit errors.
     RunFinished {
         /// True when the model loop returned a final answer.
         succeeded: bool,
     },
+}
+
+impl EngineEvent {
+    /// Recovery can regenerate the group marker without writing a second copy.
+    pub(crate) fn batch_id(&self) -> BatchId {
+        match &self.kind {
+            EventKind::ToolGroupCommitted(request) => BatchId(request.0),
+            _ => BatchId::fresh(),
+        }
+    }
 }
 
 /// One owned, nonempty commit. The engine currently submits one fact per batch.
@@ -107,7 +203,7 @@ impl EventBatch {
 }
 
 /// Acknowledgement of a contiguous inclusive range in the session log.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct CommitReceipt {
     /// Must match the submitted batch.
     pub batch_id: BatchId,
@@ -168,6 +264,18 @@ impl EventDelivery {
         run_id: RunId,
         kind: EventKind,
     ) -> Result<(), RecordError> {
+        let event = self.confirm(session_id, run_id, kind).await?;
+        self.observe(&event);
+        Ok(())
+    }
+
+    /// Confirm a transition whose memory update must precede observer notification.
+    pub(crate) async fn confirm(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        kind: EventKind,
+    ) -> Result<EngineEvent, RecordError> {
         // Construct payloads only for active consumers.
         let event = EngineEvent {
             session_id: session_id.clone(),
@@ -176,7 +284,7 @@ impl EventDelivery {
         };
         if let Some(recorder) = self.recorders.first() {
             // Each transition currently corresponds to exactly one log entry.
-            let id = BatchId::fresh();
+            let id = event.batch_id();
             let receipt = recorder
                 .commit(EventBatch {
                     id,
@@ -191,14 +299,18 @@ impl EventDelivery {
                 });
             }
         }
+        Ok(event)
+    }
+
+    /// Notify observers only after releasing the memory write guard.
+    pub(crate) fn observe(&self, event: &EngineEvent) {
         for observer in &self.observers {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.on_event(&event)))
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.on_event(event)))
                 .is_err()
             {
-                tracing::error!(%run_id,"event observer panicked");
+                tracing::error!(run_id=%event.run_id,"event observer panicked");
             }
         }
-        Ok(())
     }
 }
 

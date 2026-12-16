@@ -9,11 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in `Session`, `SessionStore`, `SessionWriter` and `InRamStore` with
+  exclusive writes, retry-safe batches, fixed-window reads and recovery.
+  Inspect runs with `load_trajectory` or restore engine-managed messages and
+  token usage with `restore_memory`.
+- Attach a session via `AgentBuilder::session` or `EngineContext::from_session`.
+  Use `Agent::rename_session`, `flush` and `close` for writer lifecycle management.
 - Core lifecycle events, UUID session and run identities, ordered observers
   and an optional recorder with asynchronous commit acknowledgements.
 
 ### Changed
 
+- Tool outcomes are delivered in completion order. Memory publishes the
+  assistant request and all results together in provider request order.
+  Duplicate tool IDs within a single request are rejected before dispatch.
+- **Breaking** `EventKind` now includes input, model and tool facts and no
+  longer implements Copy. Observers may receive original message bodies.
 - **Breaking** Both engine builders return `Result`. Use `.build()?` and
   construct contexts through the builder. `AgentEvent::RunStarted` adds
   `run_id`. Hooks now receive the context's session UUID.

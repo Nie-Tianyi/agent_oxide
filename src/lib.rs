@@ -44,7 +44,8 @@
 //! | [`deepseek`] | DeepSeek API client |
 //! | [`memory`] | Conversation memory buffer |
 //! | [`tools`] | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
-//! | [`events`] | Lifecycle facts, observers and recorders |
+//! | [`events`] | Execution facts, observers and recorders |
+//! | [`in_ram`] | Process-local session storage |
 //! | [`engine`] | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 //! | [`util`] | Shared utilities (`iso8601_now`) |
 //! | [`agent_kit`] | NVIDIA OO Agents-style ergonomics |
@@ -62,6 +63,8 @@
 pub mod core;
 /// Typed engine lifecycle events and delivery contracts.
 pub use core::events;
+/// Explicitly selected process-local session storage.
+pub use core::in_ram;
 /// Full-chain tracing — `TraceEvent`, `TraceStore`, `RunMetrics`.
 pub use core::observability;
 /// Conversation persistence — save/load threads.
@@ -136,6 +139,7 @@ pub mod prelude {
     pub use crate::{
         Agent, AgentBuilder, AgentHook, DeepSeekClient, LLMClient, Memory, Message, Role,
         SharedMemory, Tool, ToolRegistry, agent_impl, agent_kit, compact, deepseek, engine, events,
-        memory, observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
+        in_ram, memory, observability, persistence, provider, sandbox, skills, subagent, tool,
+        tools, util,
     };
 }

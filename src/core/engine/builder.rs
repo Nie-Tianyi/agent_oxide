@@ -65,6 +65,10 @@ use super::hooks::AgentHook;
 pub struct AgentBuilder<C: LLMClient> {
     /// Registrations passed through to the advanced builder for validation.
     delivery: EventDelivery,
+    /// Session supplies both initial memory and exclusive recorder.
+    session: Option<crate::persistence::Session>,
+    /// Duplicate registrations must fail even if the original is dropped.
+    duplicate_session: bool,
     llm: C,
     model: String,
     memory: Option<SharedMemory>,
@@ -81,6 +85,8 @@ impl<C: LLMClient> AgentBuilder<C> {
     pub(crate) fn new(llm: C, model: String) -> Self {
         Self {
             delivery: EventDelivery::default(),
+            session: None,
+            duplicate_session: false,
             llm,
             model,
             memory: None,
@@ -206,6 +212,13 @@ impl<C: LLMClient> AgentBuilder<C> {
         self
     }
 
+    /// Attach a new or restored session. Seed prompts via Session::create_with_messages.
+    /// Explicit memory, prompt, recorder or a second session will fail validation.
+    pub fn session(mut self, session: crate::persistence::Session) -> Self {
+        self.duplicate_session = self.session.replace(session).is_some();
+        self
+    }
+
     /// Add a short synchronous observer in registration order.
     pub fn observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
         self.delivery.observers.push(observer);
@@ -223,6 +236,13 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// # Errors
     /// Configuration and lock errors are reported before seeding the prompt.
     pub fn build(self) -> Result<Agent<C>, crate::AgentError> {
+        if self.duplicate_session
+            || (self.session.is_some() && (self.memory.is_some() || self.system_prompt.is_some()))
+        {
+            return Err(crate::AgentError::Session(
+                crate::persistence::StoreError::Invalid("session already owns its initial context"),
+            ));
+        }
         // Resolve memory and tools without mutating caller-owned history.
         let memory = self
             .memory
@@ -232,13 +252,18 @@ impl<C: LLMClient> AgentBuilder<C> {
             registry.register(tool);
         }
         // Both builder paths validate before any prompt is inserted.
-        let context = EngineContext::builder(self.llm, memory, Arc::new(registry), self.model)
-            .hooks(self.hooks)
-            .max_steps(self.max_steps)
-            .max_retries(self.max_retries)
-            .streaming(self.streaming)
-            .delivery(self.delivery)
-            .build()?;
+        let context = match self.session {
+            Some(session) => {
+                EngineContext::from_session(self.llm, session, Arc::new(registry), self.model)
+            }
+            None => EngineContext::builder(self.llm, memory, Arc::new(registry), self.model),
+        }
+        .hooks(self.hooks)
+        .max_steps(self.max_steps)
+        .max_retries(self.max_retries)
+        .streaming(self.streaming)
+        .delivery(self.delivery)
+        .build()?;
         if let Some(prompt) = self.system_prompt {
             context
                 .memory

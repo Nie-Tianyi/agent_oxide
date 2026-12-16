@@ -3,6 +3,7 @@
 //! Drives autonomous tool-using conversations with an LLM provider.
 
 use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,9 @@ use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::events::{EventKind, RecordError, RunId, SessionId};
+use crate::events::{
+    EventKind, MessageId, RecordError, RecordedMessage, RunId, SessionId, ToolStatus,
+};
 use crate::memory::SharedMemory;
 use crate::provider::{
     CompletionRequest, FinishReason, LLMClient, Message, ProviderError, ReasoningEffort, Role,
@@ -31,6 +34,9 @@ use super::hooks::AgentHook;
 /// trace to the root cause via [`std::error::Error::source`].
 #[derive(Debug, Error)]
 pub enum AgentError {
+    /// Session acquisition, configuration or shutdown failed.
+    #[error(transparent)]
+    Session(#[from] crate::persistence::StoreError),
     /// A context must have at most one reliable recorder.
     #[error("multiple event recorders configured")]
     DuplicateRecorder,
@@ -103,10 +109,14 @@ fn resolve_completion(
         FinishReason::Length if calls.is_empty() => Ok(CompletionAction::ContinueGeneration),
         FinishReason::ToolCalls if !calls.is_empty() => {
             // Validate the whole batch before any call can have side effects.
+            let mut ids = HashSet::new();
             for (index, call) in calls.iter().enumerate() {
                 let invalid = |reason| AgentError::InvalidToolCall { index, reason };
                 if call.id.trim().is_empty() {
                     return Err(invalid("missing id"));
+                }
+                if !ids.insert(&call.id) {
+                    return Err(invalid("duplicate id"));
                 }
                 if call.function.name.trim().is_empty() {
                     return Err(invalid("missing function name"));
@@ -367,11 +377,61 @@ impl<C: LLMClient> Agent<C> {
     ) -> Result<String, AgentError> {
         // Keep identity local to the invocation even if futures interleave.
         let run_id = RunId::fresh();
+        if let Some(session) = &self.ctx.session
+            && let Err(error) = session.enter()
+        {
+            if let Some(sender) = &tx {
+                let _ = sender.send(AgentEvent::RunFailed {
+                    error: error.to_string(),
+                });
+                let _ = sender.send(AgentEvent::Done);
+            }
+            return Err(error.into());
+        }
         let result = match self.begin_run(run_id, user_input, &tx).await {
             Err(err) => Err(err),
             Ok(()) => self.run_loop(run_id, &tx).await,
         };
-        self.finish_run(run_id, result, &tx).await
+        let confirmed = self.finish_run(run_id, result, &tx).await;
+        if let Some(session) = &self.ctx.session
+            && !matches!(confirmed, Err(AgentError::Record(_)))
+        {
+            session.leave();
+        }
+        confirmed
+    }
+
+    /// Change the attached session title without affecting its identity.
+    ///
+    /// # Errors
+    /// A session must be attached and its writer must confirm the change.
+    pub async fn rename_session(&self, title: impl Into<String>) -> Result<(), AgentError> {
+        let session = self
+            .ctx
+            .session
+            .as_ref()
+            .ok_or(crate::persistence::StoreError::Invalid(
+                "no session attached",
+            ))?;
+        session.rename(title).await?;
+        Ok(())
+    }
+
+    /// Confirm earlier writes without duplicating active messages.
+    pub async fn flush(&self) -> Result<(), AgentError> {
+        if let Some(session) = &self.ctx.session {
+            session.flush().await?
+        }
+        Ok(())
+    }
+
+    /// Drain the session queue, release exclusive append rights and report close errors.
+    pub async fn close(mut self) -> Result<(), AgentError> {
+        if let Some(session) = self.ctx.session.take() {
+            self.ctx.delivery.recorders.clear();
+            session.close().await?;
+        }
+        Ok(())
     }
 
     /// Borrow the stable session identity used for all lifecycle callbacks.
@@ -446,8 +506,8 @@ impl<C: LLMClient> Agent<C> {
                 user_input: user_input.to_string(),
             });
         }
-        self.lock_memory()?
-            .push(Message::new(Role::User, user_input));
+        self.accept_input(run_id, Message::new(Role::User, user_input), false)
+            .await?;
         tracing::debug!(
             model = %self.ctx.model,
             %run_id, input_bytes=user_input.len(),
@@ -527,137 +587,247 @@ impl<C: LLMClient> Agent<C> {
         confirmed
     }
 
-    /// Execute all tool calls from an assistant message.
-    ///
-    /// Three-phase pipeline:
-    /// 1. **Pre-flight** — run `before_tool_call` hooks sequentially (hooks can block
-    ///    the calling thread for user intervention, so they must not run in parallel).
-    ///    Blocked calls get rejection events + results pushed to memory immediately.
-    /// 2. **Execution** — non-blocked tools run in parallel via `tokio::spawn`.
-    ///    Each task drives its own [`ProgressStream`](crate::tools::ProgressStream) and emits [`AgentEvent::ToolProgress`]
-    ///    events in real time.  When there is only a single tool, the spawn overhead is
-    ///    avoided and it runs inline.
-    /// 3. Commit executed calls in submission order after the batch finishes.
+    /// Record one input before making it visible to the next provider request.
+    async fn accept_input(
+        &self,
+        run_id: RunId,
+        message: Message,
+        hint: bool,
+    ) -> Result<(), AgentError> {
+        let confirmed = if self.ctx.delivery.enabled() {
+            Some(
+                self.ctx
+                    .delivery
+                    .confirm(
+                        self.session_id(),
+                        run_id,
+                        EventKind::Input {
+                            hint,
+                            message: RecordedMessage::new(message.clone()),
+                        },
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.lock_memory()?.push(message);
+        if let Some(event) = confirmed {
+            self.ctx.delivery.observe(&event)
+        }
+        Ok(())
+    }
+
+    /// Move hints out of the queue before awaiting a commit. Preserve arrival order.
+    async fn drain_pending_hints(&self, run_id: RunId) -> Result<(), AgentError> {
+        let pending = std::mem::take(&mut *self.ctx.pending_hints.lock().map_err(memory_poisoned)?);
+        for message in pending {
+            self.accept_input(run_id, message, true).await?;
+        }
+        Ok(())
+    }
+
+    /// Save each result as soon as it is available. The caller retains the
+    /// provider message until all requested IDs have a confirmed result.
+    async fn save_result(
+        &self,
+        run_id: RunId,
+        request: Option<MessageId>,
+        status: ToolStatus,
+        message: &Message,
+    ) -> Result<(), AgentError> {
+        if let Some(request) = request {
+            self.ctx
+                .delivery
+                .publish(
+                    self.session_id(),
+                    run_id,
+                    EventKind::ToolResult {
+                        request,
+                        status,
+                        message: RecordedMessage::new(message.clone()),
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Sequential approvals precede dispatch. No approved tool starts before
+    /// its intent is confirmed. Completed results can arrive in any order.
+    /// On a write failure, drain dispatched work and release all reservations.
     async fn execute_tool_calls(
         &self,
-        assistant_msg: &Message,
+        run_id: RunId,
+        request: Option<MessageId>,
+        assistant: &Message,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<(), AgentError> {
-        // ── Emit ToolCall events before execution ──
-        if let Some(tx) = tx
-            && let Some(ref tool_calls) = assistant_msg.tool_calls
-        {
-            for tc in tool_calls {
-                let _ = tx.send(AgentEvent::ToolCall {
-                    id: tc.id.clone(),
-                    name: tc.function.name.clone(),
-                    arguments: tc.function.arguments.clone(),
+        let calls = assistant.tool_calls.as_deref().unwrap_or_default();
+        let session = self.session_id().as_str();
+        let mut ready = Vec::new();
+        let mut ordered = vec![None; calls.len()];
+        if let Some(sender) = tx {
+            for call in calls {
+                let _ = sender.send(AgentEvent::ToolCall {
+                    id: call.id.clone(),
+                    name: call.function.name.clone(),
+                    arguments: call.function.arguments.clone(),
                     origin: CallOrigin::Llm,
                 });
             }
         }
-
-        // ── Push assistant message to memory ──
-        {
-            self.lock_memory()?.push(assistant_msg.clone());
-        }
-
-        let tool_calls = match assistant_msg.tool_calls.as_ref() {
-            Some(tcs) => tcs,
-            None => return Ok(()),
-        };
-
-        // ═══════════════════════════════════════════════════════════════
-        // Phase 1 — Pre-flight: run before_tool_call hooks sequentially.
-        // ═══════════════════════════════════════════════════════════════
-        let mut ready = Vec::with_capacity(tool_calls.len());
-
-        'calls: for tc in tool_calls {
-            for (j, hook) in self.ctx.hooks.iter().enumerate() {
-                if let Err(e) = hook.before_tool_call(self.session_id().as_str(), tc) {
-                    // Blocked — write rejection to memory + emit event immediately.
-                    tracing::warn!(
-                        tool = %tc.function.name,
-                        reason = %e,
-                        "tool call blocked by hook",
-                    );
-                    let rejection_msg = format!("Tool rejected: {e}");
-                    self.lock_memory()?
-                        .push(Message::tool_result(&tc.id, &rejection_msg));
-                    if let Some(tx) = tx {
-                        let _ = tx.send(AgentEvent::ToolRejected {
-                            id: tc.id.clone(),
-                            name: tc.function.name.clone(),
-                            reason: e.to_string(),
-                        });
+        // Track approvals until dispatch so an intent failure releases even earlier slots.
+        let preflight: Result<(), AgentError> = async {
+            'approval: for (index, call) in calls.iter().enumerate() {
+                for (position, hook) in self.ctx.hooks.iter().enumerate() {
+                    if let Err(error) = hook.before_tool_call(session, call) {
+                        let reason = error.to_string();
+                        for previous in &self.ctx.hooks[..position] {
+                            previous.on_tool_rejected(session, call, &reason)
+                        }
+                        let message =
+                            Message::tool_result(&call.id, format!("Tool rejected: {reason}"));
+                        self.save_result(run_id, request, ToolStatus::Rejected, &message)
+                            .await?;
+                        ordered[index] = Some(message);
+                        if let Some(sender) = tx {
+                            let _ = sender.send(AgentEvent::ToolRejected {
+                                id: call.id.clone(),
+                                name: call.function.name.clone(),
+                                reason,
+                            });
+                        }
+                        continue 'approval;
                     }
-                    // ── Terminal-callback pairing guarantee ──────────
-                    // Every hook BEFORE the rejector approved this call
-                    // in before_tool_call and would otherwise never get
-                    // a terminal callback — its side effects (quota
-                    // slots, timing records) would leak.  The rejector
-                    // cleans up its own state; hooks after it never saw
-                    // the call and need no callback.
-                    let reason = e.to_string();
-                    for hook in &self.ctx.hooks[..j] {
-                        hook.on_tool_rejected(self.session_id().as_str(), tc, &reason);
-                    }
-                    continue 'calls;
+                }
+                ready.push(index);
+            }
+            if let Some(request) = request {
+                for &index in &ready {
+                    self.ctx
+                        .delivery
+                        .publish(
+                            self.session_id(),
+                            run_id,
+                            EventKind::ToolIntent {
+                                request,
+                                call_id: calls[index].id.clone(),
+                            },
+                        )
+                        .await?;
                 }
             }
-            ready.push(tc);
+            Ok(())
         }
-
-        // ═══════════════════════════════════════════════════════════════
-        // Phase 2 — Execute ready tools (inline for 1, parallel for N).
-        // ═══════════════════════════════════════════════════════════════
-        tracing::debug!(tool_count = ready.len(), "executing tool calls");
-        let results = match ready.as_slice() {
-            [] => return Ok(()),
-            [tc] => vec![execute_one_tool(&self.ctx.tools, tc, tx).await],
-            _ => execute_parallel(&self.ctx.tools, &ready, tx).await,
-        };
-        for (tc, result) in ready.into_iter().zip(results) {
+        .await;
+        if let Err(error) = preflight {
+            for index in ready {
+                for hook in &self.ctx.hooks {
+                    hook.on_tool_failed(
+                        session,
+                        &calls[index],
+                        "dispatch cancelled before execution",
+                    )
+                }
+            }
+            return Err(error);
+        }
+        // JoinSet yields in completion order. Catch tool panics inside each task
+        // so the original request position remains available for pairing.
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut positions = std::collections::HashMap::new();
+        let mut single = None;
+        if let [index] = ready.as_slice() {
+            single = Some((
+                *index,
+                execute_guarded(&self.ctx.tools, &calls[*index], tx).await,
+            ));
+        } else {
+            for index in ready {
+                let tools = self.ctx.tools.clone();
+                let call = calls[index].clone();
+                let sender = tx.clone();
+                let task =
+                    tasks.spawn(async move { execute_guarded(&tools, &call, &sender).await });
+                positions.insert(task.id(), index);
+            }
+        }
+        let mut failure = None;
+        loop {
+            let (index, result) = match single.take() {
+                Some(result) => result,
+                None => {
+                    let Some(joined) = tasks.join_next_with_id().await else {
+                        break;
+                    };
+                    let (task_id, output) = match joined {
+                        Ok(completed) => completed,
+                        Err(error) => (error.id(), Err("Tool task cancelled".into())),
+                    };
+                    let index = positions
+                        .remove(&task_id)
+                        .ok_or_else(|| AgentError::Memory("untracked tool task".into()))?;
+                    (index, output)
+                }
+            };
+            let call = &calls[index];
             for hook in &self.ctx.hooks {
                 match &result {
-                    Ok(output) => hook.after_tool_call(self.session_id().as_str(), tc, output),
-                    Err(error) => hook.on_tool_failed(self.session_id().as_str(), tc, error),
+                    Ok(output) => hook.after_tool_call(session, call, output),
+                    Err(error) => hook.on_tool_failed(session, call, error),
                 }
             }
-            let content = match &result {
-                Ok(text) | Err(text) => text,
+            if failure.is_some() {
+                continue;
+            }
+            let (status, content) = match &result {
+                Ok(output) => (ToolStatus::Succeeded, output),
+                Err(error) => (ToolStatus::Failed, error),
             };
-            self.lock_memory()?
-                .push(Message::tool_result(&tc.id, content));
-            if let Some(tx) = tx {
-                let id = tc.id.clone();
-                let name = tc.function.name.clone();
-                let _ = tx.send(match result {
+            let message = Message::tool_result(&call.id, content);
+            if let Err(error) = self.save_result(run_id, request, status, &message).await {
+                failure = Some(error);
+                continue;
+            }
+            ordered[index] = Some(message);
+            if let Some(sender) = tx {
+                let id = call.id.clone();
+                let name = call.function.name.clone();
+                let _ = sender.send(match result {
                     Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
                     Err(error) => AgentEvent::ToolFailure { id, name, error },
                 });
             }
         }
-        Ok(())
-    }
-}
-
-impl<C: LLMClient> Agent<C> {
-    /// Append queued user hints in arrival order at the next step boundary.
-    ///
-    /// A provider expects every assistant tool call to be paired with its
-    /// result before the next user message.  Draining here keeps the batch
-    /// intact and makes the hints visible to the next step's context hooks.
-    fn drain_pending_hints(&self) -> Result<(), AgentError> {
-        let mut pending = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
-        if !pending.is_empty() {
-            let mut mem = self.lock_memory()?;
-            tracing::debug!(hint_count = pending.len(), "draining pending user hints");
-            for msg in pending.drain(..) {
-                mem.push(msg);
-            }
+        if let Some(error) = failure {
+            return Err(error);
         }
-
+        // Only the marker publishes these already recorded bodies. One write
+        // lock prevents a reader from seeing an incomplete group.
+        let messages = ordered
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| AgentError::Memory("missing tool result".into()))?;
+        let confirmed = if let Some(request) = request {
+            Some(
+                self.ctx
+                    .delivery
+                    .confirm(
+                        self.session_id(),
+                        run_id,
+                        EventKind::ToolGroupCommitted(request),
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.lock_memory()?
+            .append_tool_group(assistant.clone(), messages);
+        if let Some(event) = confirmed {
+            self.ctx.delivery.observe(&event)
+        }
         Ok(())
     }
 
@@ -704,18 +874,79 @@ impl<C: LLMClient> Agent<C> {
                     .publish(self.session_id(), run_id, EventKind::StepStarted(step))
                     .await?;
             }
-            self.drain_pending_hints()?;
+            self.drain_pending_hints(run_id).await?;
             let messages = self.prepare_llm_call(step.get()).await?;
+            if self.ctx.delivery.enabled() {
+                self.ctx
+                    .delivery
+                    .publish(
+                        self.session_id(),
+                        run_id,
+                        EventKind::LlmRequested {
+                            step: step.get(),
+                            model: self.ctx.model.clone(),
+                            context_len: messages.len(),
+                            streaming: self.ctx.streaming,
+                        },
+                    )
+                    .await?;
+            }
             let request = CompletionRequest::new(&self.ctx.model, messages)
                 .with_stream(self.ctx.streaming)
                 .with_tools(self.ctx.tools.to_tool_defs())
                 .with_reasoning_effort(ReasoningEffort::Max);
-            let (msg, reason, usage) = if self.ctx.streaming {
-                self.stream_completion(request, tx).await?
+            let completion = if self.ctx.streaming {
+                self.stream_completion(request, tx).await
             } else {
-                self.generate_completion(request).await?
+                self.generate_completion(request).await
             };
-            if let Some(answer) = self.handle_completion(msg, reason, usage, tx).await? {
+            // Failed previews never enter Memory. Only validated completions
+            // become replayable assistant bodies.
+            let validated = completion.and_then(|(message, reason, usage)| {
+                let action = resolve_completion(reason.clone(), &message)?;
+                Ok((message, reason, usage, action))
+            });
+            let (message, reason, usage, action) = match validated {
+                Ok(completion) => completion,
+                Err(error) => {
+                    if self.ctx.delivery.enabled() {
+                        self.ctx
+                            .delivery
+                            .publish(
+                                self.session_id(),
+                                run_id,
+                                EventKind::LlmFailed { step: step.get() },
+                            )
+                            .await?;
+                    }
+                    return Err(error);
+                }
+            };
+            let confirmed = if self.ctx.delivery.enabled() {
+                let recorded = RecordedMessage::new(message.clone());
+                let id = recorded.id;
+                let event = self
+                    .ctx
+                    .delivery
+                    .confirm(
+                        self.session_id(),
+                        run_id,
+                        EventKind::LlmCompleted {
+                            step: step.get(),
+                            reason,
+                            usage: usage.clone(),
+                            message: recorded,
+                        },
+                    )
+                    .await?;
+                Some((id, event))
+            } else {
+                None
+            };
+            if let Some(answer) = self
+                .handle_completion(run_id, confirmed, message, action, usage, tx)
+                .await?
+            {
                 return Ok(answer);
             }
         }
@@ -820,19 +1051,24 @@ impl<C: LLMClient> Agent<C> {
     /// Commit a validated step. Only a final answer ends the run.
     async fn handle_completion(
         &self,
+        run_id: RunId,
+        confirmed: Option<(MessageId, crate::events::EngineEvent)>,
         msg: Message,
-        reason: FinishReason,
+        action: CompletionAction,
         usage: Option<Usage>,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<Option<String>, AgentError> {
-        let action = resolve_completion(reason, &msg)?;
         {
-            let mut mem = self.lock_memory()?;
-            if let Some(ref u) = usage {
-                mem.usage_history.push(u.clone());
+            let mut memory = self.lock_memory()?;
+            memory.accept_usage(usage);
+            if !matches!(action, CompletionAction::ExecuteTools) {
+                memory.push(msg.clone())
             }
-            mem.last_usage = usage;
         }
+        let request_id = confirmed.map(|(id, event)| {
+            self.ctx.delivery.observe(&event);
+            id
+        });
         for hook in &self.ctx.hooks {
             hook.on_llm_end(self.session_id().as_str(), &msg);
         }
@@ -849,13 +1085,12 @@ impl<C: LLMClient> Agent<C> {
             let _ = tx.send(AgentEvent::Token(msg.content.clone()));
         }
         match action {
-            CompletionAction::ExecuteTools => self.execute_tool_calls(&msg, tx).await?,
-            CompletionAction::ContinueGeneration => self.lock_memory()?.push(msg),
-            CompletionAction::FinalAnswer => {
-                let answer = msg.content.clone();
-                self.lock_memory()?.push(msg);
-                return Ok(Some(answer));
+            CompletionAction::ExecuteTools => {
+                self.execute_tool_calls(run_id, request_id, &msg, tx)
+                    .await?
             }
+            CompletionAction::ContinueGeneration => {}
+            CompletionAction::FinalAnswer => return Ok(Some(msg.content)),
         }
         Ok(None)
     }
@@ -1172,38 +1407,22 @@ async fn execute_one_tool(
     Ok(final_output)
 }
 
-/// Run all approved tools concurrently and collect one result per call.
-///
-/// Spawn the whole batch before awaiting handles in submission order.
-/// Progress events can interleave, while the parent can zip the results
-/// with the original calls to commit them in order.  Even a panic or
-/// cancelled task retains its original tool name and call ID this way.
-async fn execute_parallel(
-    tools: &Arc<ToolRegistry>,
-    ready: &[&ToolCall],
-    tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
-) -> Vec<Result<String, String>> {
-    let mut handles = Vec::with_capacity(ready.len());
-    for &tc in ready {
-        let tools = tools.clone();
-        let tx = tx.clone();
-        let tc = tc.clone();
-        handles.push(tokio::spawn(async move {
-            execute_one_tool(&tools, &tc, &tx).await
-        }));
-    }
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        results.push(handle.await.unwrap_or_else(|err| {
-            let message = match err.try_into_panic() {
-                Ok(payload) => format!("Tool task panicked: {}", super::panic_message(&*payload)),
-                Err(_) => "Tool task was cancelled".into(),
-            };
-            tracing::error!(error = %message, "parallel tool task failed");
-            Err(message)
-        }));
-    }
-    results
+/// Keep the original call identity when either a synchronous tool or its stream panics.
+async fn execute_guarded(
+    tools: &ToolRegistry,
+    call: &ToolCall,
+    sender: &Option<mpsc::UnboundedSender<AgentEvent>>,
+) -> Result<String, String> {
+    use futures_util::FutureExt;
+    std::panic::AssertUnwindSafe(execute_one_tool(tools, call, sender))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| {
+            Err(format!(
+                "Tool task panicked: {}",
+                super::panic_message(&*payload)
+            ))
+        })
 }
 
 // ── Retry helpers ─────────────────────────────────────────────────────────────
@@ -1804,7 +2023,14 @@ mod tests {
                 Ok(delta(serde_json::json!({"content":"partial"}), None)),
                 Err(error),
             ];
+            // A failed stream retains the user turn but no assistant preview.
+            let store = Arc::new(crate::in_ram::InRamStore::new());
+            let session = crate::persistence::Session::create(store.clone())
+                .await
+                .unwrap();
+            let id = session.id();
             let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
+                .session(session)
                 .streaming(true)
                 .build()
                 .unwrap();
@@ -1818,6 +2044,23 @@ mod tests {
                 agent.memory().read().unwrap().messages,
                 [Message::new(Role::User, "hi")]
             );
+            agent.close().await.unwrap();
+            let history = crate::persistence::load_trajectory(store.as_ref(), id)
+                .await
+                .unwrap();
+            assert_eq!(
+                history.restore_memory().unwrap().messages,
+                [Message::new(Role::User, "hi")]
+            );
+            assert!(
+                history
+                    .events()
+                    .any(|(_, event)| matches!(event.kind, EventKind::LlmFailed { step: 1 }))
+            );
+            assert!(matches!(
+                history.events().last().unwrap().1.kind,
+                EventKind::RunFinished { succeeded: false }
+            ));
         }
     }
 
@@ -2127,7 +2370,13 @@ mod tests {
                     ))],
                 ]);
                 let executed = Arc::new(AtomicBool::new(false));
+                let store = Arc::new(crate::in_ram::InRamStore::new());
+                let session = crate::persistence::Session::create(store.clone())
+                    .await
+                    .unwrap();
+                let id = session.id();
                 let mut agent = Agent::builder(client, "m")
+                    .session(session)
                     .streaming(streaming)
                     .max_steps(limit)
                     .tool(RecordingTool(executed.clone()))
@@ -2138,9 +2387,17 @@ mod tests {
                     .hooks
                     .push(Box::new(Hints(agent.ctx.pending_hints.clone())));
                 let result = agent.run("hi").await;
-                let mem = agent.memory().read().unwrap();
+                let restored = crate::persistence::restore_memory(store.as_ref(), id)
+                    .await
+                    .unwrap();
+                let mem = agent.memory().read().unwrap().clone();
+                assert_eq!(restored.messages(), mem.messages());
                 assert_eq!(executed.load(Ordering::SeqCst), limit > 0);
                 assert_eq!(agent.ctx.llm.steps.lock().unwrap().len(), 2 - limit);
+                if limit == 2 {
+                    assert!(agent.ctx.pending_hints.lock().unwrap().is_empty());
+                }
+                agent.close().await.unwrap();
                 if limit < 2 {
                     assert!(matches!(result,Err(AgentError::MaxStepsReached(n)) if n==limit));
                     assert_eq!(mem.len(), if limit == 0 { 1 } else { 3 });
@@ -2155,7 +2412,7 @@ mod tests {
                     ["hi", "", "ok", "first", "second", "done"]
                 );
                 assert_eq!(mem.messages[2].role, Role::Tool);
-                assert!(agent.ctx.pending_hints.lock().unwrap().is_empty());
+
                 if let Some(previous) = reference.as_ref() {
                     assert_eq!(previous, &mem.messages);
                 }
@@ -2236,8 +2493,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_rejection_precedes_results_in_submission_order() {
+    async fn parallel_results_follow_completion_but_memory_keeps_request_order() {
         use crate::tools::{ProgressStream, Tool};
+        use crate::{
+            in_ram::InRamStore,
+            persistence::{
+                OpenWriterRequest, Session, SessionStore, SessionWriter, StoreError,
+                load_trajectory,
+            },
+        };
         struct Batch(Arc<tokio::sync::Notify>);
         impl Tool for Batch {
             fn name(&self) -> &str {
@@ -2250,7 +2514,8 @@ mod tests {
                 serde_json::json!({})
             }
             fn execute_stream(&self, args: &str) -> Result<ProgressStream, ToolError> {
-                match args {
+                let arguments: serde_json::Value = serde_json::from_str(args).unwrap();
+                match arguments["case"].as_str().unwrap() {
                     "slow" => {
                         let gate = self.0.clone();
                         Ok(ProgressStream::new(Box::pin(futures_util::stream::once(
@@ -2280,11 +2545,6 @@ mod tests {
                 }
             }
         }
-        let agent = Agent::builder(ScriptedStreamClient::new([]), "m")
-            .hook(Reject)
-            .tool(Batch(Default::default()))
-            .build()
-            .unwrap();
         let calls = ["slow", "panic", "fast", "reject", "fail", "missing"]
             .into_iter()
             .map(|id| ToolCall {
@@ -2293,18 +2553,31 @@ mod tests {
                 kind: ToolCallKind::Function,
                 function: ToolCallFunction {
                     name: if id == "missing" { "absent" } else { "batch" }.into(),
-                    arguments: id.into(),
+                    arguments: serde_json::json!({"case":id}).to_string(),
                 },
             })
             .collect();
+        let mut response = plain_response("");
+        response.choices[0].finish_reason = Some(FinishReason::ToolCalls);
+        response.choices[0].message.tool_calls = Some(calls);
+        let client = ScriptedClient {
+            responses: Mutex::new(VecDeque::from([response, plain_response("done")])),
+        };
+        let store = Arc::new(InRamStore::new());
+        let session = Session::create(store.clone()).await.unwrap();
+        let id = session.id();
+        let agent = Agent::builder(client, "model")
+            .streaming(false)
+            .session(session)
+            .hook(Reject)
+            .tool(Batch(Default::default()))
+            .build()
+            .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            agent.execute_tool_calls(&Message::assistant_with_tools("", calls), &Some(tx)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), agent.run_with_events("input", tx))
+            .await
+            .unwrap()
+            .unwrap();
         let mut terminal = Vec::new();
         while let Ok(event) = rx.try_recv() {
             match event {
@@ -2314,25 +2587,164 @@ mod tests {
                 _ => {}
             }
         }
-        // Legacy baseline: approval failures bypass the join loop. PR 2 will
-        // commit all messages in request order independently of UI timing.
-        let expected = [
-            ("reject", "reject"),
-            ("slow", "ok"),
-            ("panic", "error"),
-            ("fast", "ok"),
-            ("fail", "error"),
-            ("missing", "error"),
-        ];
-        assert_eq!(terminal, expected.map(|(id, state)| (id.to_owned(), state)));
-        let mem = agent.memory().read().unwrap();
-        let results = &mem.messages[1..];
-        assert_eq!(results.len(), expected.len());
-        for (m, (id, _)) in results.iter().zip(expected) {
-            assert_eq!(m.tool_call_id.as_deref(), Some(id));
-        }
-        assert!(results[2].content.contains("batch panic"));
+        // The fast tool unblocks the slow one. Results are displayed as
+        // available while provider messages always follow request order.
+        assert_eq!(terminal[0].0, "reject");
+        assert!(
+            terminal.iter().position(|item| item.0 == "fast")
+                < terminal.iter().position(|item| item.0 == "slow")
+        );
+        terminal.sort();
+        assert_eq!(
+            terminal,
+            [
+                ("fail", "error"),
+                ("fast", "ok"),
+                ("missing", "error"),
+                ("panic", "error"),
+                ("reject", "reject"),
+                ("slow", "ok")
+            ]
+            .map(|(id, status)| (id.to_owned(), status))
+        );
+        let memory = agent.memory().read().unwrap().clone();
+        let results = &memory.messages[2..8];
+        assert_eq!(
+            results
+                .iter()
+                .map(|message| message.tool_call_id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["slow", "panic", "fast", "reject", "fail", "missing"]
+        );
+        assert!(results[1].content.contains("batch panic"));
         assert_eq!(results[5].content, "Tool not found: absent");
+
+        agent.close().await.unwrap();
+        let history = load_trajectory(store.as_ref(), id.clone()).await.unwrap();
+        assert_eq!(history.restore_memory().unwrap().messages, memory.messages);
+        let result_ids = history
+            .events()
+            .filter_map(|(_, event)| match &event.kind {
+                EventKind::ToolResult { message, .. } => message.body.tool_call_id.as_deref(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(result_ids.len(), 6);
+        assert_eq!(result_ids[0], "reject");
+        assert!(
+            result_ids.iter().position(|id| *id == "fast")
+                < result_ids.iter().position(|id| *id == "slow")
+        );
+        assert_eq!(
+            history
+                .events()
+                .filter(|(_, event)| matches!(event.kind, EventKind::ToolIntent { .. }))
+                .count(),
+            5
+        );
+        // Rebuild the exact log prefixes immediately before the last result
+        // and immediately before the marker. Recovery may only repair the latter.
+        let marker=history.batches.iter().position(|batch|matches!(&batch.records()[0],
+            crate::persistence::SessionRecord::Execution(event) if matches!(event.kind,EventKind::ToolGroupCommitted(_)))).unwrap();
+        for cutoff in [marker - 1, marker] {
+            let interrupted = Arc::new(InRamStore::new());
+            let mut writer = interrupted
+                .open_writer(OpenWriterRequest::CreateNew(history.batches[0].clone()))
+                .await
+                .unwrap();
+            for batch in &history.batches[1..cutoff] {
+                writer.append_batch(batch).await.unwrap();
+            }
+            writer.close().await.unwrap();
+            for _ in 0..2 {
+                let reopened = Session::open(interrupted.clone(), id.clone()).await;
+                if cutoff < marker {
+                    assert!(
+                        matches!(reopened,Err(StoreError::Pending(calls)) if calls.len()==1 && calls[0].has_intent)
+                    );
+                } else {
+                    let session = reopened.unwrap();
+                    assert_eq!(session.memory().messages(), &memory.messages[..8]);
+                    session.close().await.unwrap();
+                    let repaired = load_trajectory(interrupted.as_ref(), id.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(repaired.batches, history.batches[..=marker]);
+                    assert_eq!(repaired.unfinished_runs().len(), 1);
+                }
+            }
+        }
+    }
+
+    /// Both provider modes restore system input, length continuations and usage.
+    #[tokio::test]
+    async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt() {
+        use crate::{
+            in_ram::InRamStore,
+            persistence::{Session, load_trajectory, restore_memory},
+        };
+        for streaming in [false, true] {
+            let store = Arc::new(InRamStore::new());
+            let session = Session::create_with_messages(
+                store.clone(),
+                vec![Message::new(Role::System, "seed")],
+            )
+            .await
+            .unwrap();
+            let id = session.id();
+            let mut partial = delta(serde_json::json!({"content":"partial"}), Some("length"));
+            partial.usage = usage_only().usage;
+            let client = ScriptedStreamClient::new([
+                vec![Ok(partial)],
+                vec![Ok(delta(
+                    serde_json::json!({"content":"end"}),
+                    Some("stop"),
+                ))],
+            ]);
+            let agent = Agent::builder(client, "model")
+                .session(session)
+                .streaming(streaming)
+                .build()
+                .unwrap();
+            assert_eq!(agent.run("hi").await.unwrap(), "end");
+            agent.flush().await.unwrap();
+            let original = agent.memory().read().unwrap().clone();
+            agent.close().await.unwrap();
+            let session = Session::open(store.clone(), id.clone()).await.unwrap();
+            assert_eq!(session.memory().messages(), original.messages());
+            assert_eq!(session.memory().usage_history, original.usage_history);
+            assert_eq!(session.memory().usage_history.len(), 1);
+            assert!(session.memory().last_usage.is_none());
+            let context = EngineContext::from_session(
+                ScriptedStreamClient::new([final_answer_chunks("again")]),
+                session,
+                Default::default(),
+                "model",
+            )
+            .build()
+            .unwrap();
+            let resumed = Agent::new(context);
+            assert_eq!(resumed.run("next").await.unwrap(), "again");
+            resumed.close().await.unwrap();
+            let history = load_trajectory(store.as_ref(), id.clone()).await.unwrap();
+            assert!(history.unfinished_runs().is_empty());
+            let starts = history
+                .events()
+                .filter(|(_, event)| event.kind == EventKind::RunStarted)
+                .map(|(_, event)| event.run_id)
+                .collect::<Vec<_>>();
+            assert_eq!(starts.len(), 2);
+            assert_eq!(history.run(starts[1]).count(), 6);
+            let restored = restore_memory(store.as_ref(), id).await.unwrap();
+            assert_eq!(
+                restored
+                    .messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>(),
+                ["seed", "hi", "partial", "end", "next", "again"]
+            );
+        }
     }
 
     /// Exercise delivery at the engine boundary with an in-process writer.
@@ -2442,24 +2854,29 @@ mod tests {
                     };
                     assert_eq!(session_id, agent.session_id().as_str());
                     let timeline = log.lock().unwrap();
-                    assert_eq!(timeline.len(), labels.len() * 6);
+                    assert_eq!(timeline.len(), labels.len() * 12);
                     if labels.is_empty() {
                         continue;
                     }
-                    // Each run consists of start, one step and a confirmed finish.
+                    // Each turn has six confirmed transitions.
                     let first_id = timeline[0].1.run_id;
                     assert_ne!(first_id, run_id);
                     for (index, group) in timeline.chunks_exact(labels.len()).enumerate() {
-                        let expected_kind = [
-                            EventKind::RunStarted,
-                            EventKind::StepStarted(std::num::NonZeroUsize::MIN),
-                            EventKind::RunFinished { succeeded: true },
-                        ][index % 3];
+                        let expected_kind = &group[0].1.kind;
+                        assert!(matches!(
+                            (index % 6, expected_kind),
+                            (0, EventKind::RunStarted)
+                                | (1, EventKind::Input { hint: false, .. })
+                                | (2, EventKind::StepStarted(_))
+                                | (3, EventKind::LlmRequested { .. })
+                                | (4, EventKind::LlmCompleted { .. })
+                                | (5, EventKind::RunFinished { succeeded: true })
+                        ));
                         for ((name, event), label) in group.iter().zip(&labels) {
                             assert_eq!(name, label);
                             assert_eq!(&event.session_id, agent.session_id());
-                            assert_eq!(event.run_id, if index < 3 { first_id } else { run_id });
-                            assert_eq!(event.kind, expected_kind);
+                            assert_eq!(event.run_id, if index < 6 { first_id } else { run_id });
+                            assert_eq!(&event.kind, expected_kind);
                         }
                     }
                 }
@@ -2469,7 +2886,7 @@ mod tests {
         /// Inject errors at start, step and terminal commit using the advanced builder.
         #[tokio::test]
         async fn failed_commit_stops_delivery_and_sends_one_failure_before_done() {
-            for fail_at in 1..=3 {
+            for fail_at in 1..=6 {
                 let log = Log::default();
                 let context = EngineContext::builder(
                     client(),
@@ -2495,10 +2912,10 @@ mod tests {
                 };
                 assert_eq!(error.source.to_string(), "injected failure");
                 assert_eq!(log.lock().unwrap().len(), fail_at * 2 - 1);
-                // Only a failed terminal commit may follow an actual model call.
+                // Only completion and terminal commits follow an actual model call.
                 assert_eq!(
                     agent.ctx.llm.steps.lock().unwrap().len(),
-                    if fail_at == 3 { 1 } else { 2 }
+                    if fail_at >= 5 { 1 } else { 2 }
                 );
                 let mut terminal = Vec::new();
                 while let Some(event) = receiver.recv().await {
@@ -2511,6 +2928,115 @@ mod tests {
                 }
                 assert_eq!(terminal, ["failed", "done"]);
             }
+        }
+
+        /// A failure before dispatch must release approvals without running
+        /// the tool. Later failures leave no half-paired messages in memory.
+        #[tokio::test]
+        async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() {
+            use std::sync::atomic::AtomicUsize;
+            /// Count paired terminal callbacks for one approved invocation.
+            struct Terminal(Arc<AtomicUsize>);
+            impl AgentHook for Terminal {
+                fn after_tool_call(&self, _session: &str, _call: &ToolCall, _output: &str) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                fn on_tool_failed(&self, _session: &str, _call: &ToolCall, _error: &str) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            // The first five facts end with the assistant tool request.
+            for fail_at in 6..=8 {
+                let executed = Arc::new(AtomicBool::new(false));
+                let terminals = Arc::new(AtomicUsize::new(0));
+                let client = ScriptedStreamClient::new([vec![Ok(tool_chunk(Some("tool_calls")))]]);
+                let agent = Agent::builder(client, "model")
+                    .tool(RecordingTool(executed.clone()))
+                    .hook(Terminal(terminals.clone()))
+                    .recorder(Arc::new(Writer {
+                        log: Log::default(),
+                        fail_at,
+                    }))
+                    .build()
+                    .unwrap();
+                assert!(matches!(
+                    agent.run("input").await,
+                    Err(AgentError::Record(_))
+                ));
+                assert_eq!(terminals.load(Ordering::SeqCst), 1);
+                assert_eq!(executed.load(Ordering::SeqCst), fail_at > 6);
+                assert_eq!(
+                    agent.memory().read().unwrap().messages(),
+                    [Message::new(Role::User, "input")]
+                );
+            }
+        }
+
+        /// A dropped run cannot allow a later request to bypass an unresolved write.
+        #[tokio::test]
+        async fn overlapping_and_abandoned_session_runs_require_reopen() {
+            use crate::{
+                in_ram::InRamStore,
+                persistence::{Session, StoreError},
+            };
+            let store = Arc::new(InRamStore::new());
+            let session = Session::create(store.clone()).await.unwrap();
+            let id = session.id();
+            let agent = Agent::builder(client(), "model")
+                .session(session)
+                .build()
+                .unwrap();
+            {
+                // The queued start cannot be confirmed in the first poll on a current-thread runtime.
+                let mut first = Box::pin(agent.run("first"));
+                assert!(futures_util::poll!(&mut first).is_pending());
+                assert!(matches!(
+                    agent.run("competing").await,
+                    Err(AgentError::Session(StoreError::Busy(_)))
+                ));
+            }
+            assert!(matches!(
+                agent.run("abandoned").await,
+                Err(AgentError::Session(StoreError::Busy(_)))
+            ));
+            agent.close().await.unwrap();
+            let history = crate::persistence::load_trajectory(store.as_ref(), id.clone())
+                .await
+                .unwrap();
+            assert_eq!(history.unfinished_runs().len(), 1);
+            let session = Session::open(store, id).await.unwrap();
+            assert!(session.memory().is_empty());
+            session.close().await.unwrap();
+        }
+
+        /// A session exclusively supplies the initial context and recorder.
+        #[tokio::test]
+        async fn session_rejects_conflicting_memory_prompt_or_recorder() {
+            use crate::{in_ram::InRamStore, persistence::Session};
+            let store = Arc::new(InRamStore::new());
+            let session = Session::create(store.clone()).await.unwrap();
+            assert!(matches!(
+                Agent::builder(client(), "model")
+                    .session(session)
+                    .memory(SharedMemory::default())
+                    .build(),
+                Err(AgentError::Session(_))
+            ));
+            let session = Session::create(store.clone()).await.unwrap();
+            assert!(matches!(
+                Agent::builder(client(), "model")
+                    .session(session)
+                    .system_prompt("duplicate")
+                    .build(),
+                Err(AgentError::Session(_))
+            ));
+            let session = Session::create(store).await.unwrap();
+            assert!(matches!(
+                EngineContext::from_session(client(), session, Default::default(), "model")
+                    .recorder(Arc::new(Writer::default()))
+                    .build(),
+                Err(AgentError::DuplicateRecorder)
+            ));
         }
 
         /// Validation must leave externally owned memory untouched on failure.

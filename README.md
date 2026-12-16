@@ -140,7 +140,8 @@ Every feature is a module of `agent_oxide`:
 | `deepseek` | DeepSeek API client |
 | `memory` | Conversation memory buffer |
 | `tools` | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
-| `events` | Run identities, lifecycle observers and commit receipts |
+| `events` | Run identities, execution facts, observers and commit receipts |
+| `in_ram` | Process-local session history and exclusive writers |
 | `engine` | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 | `util` | Shared utilities (`iso8601_now`) |
 | `agent_kit` | NOOA — NVIDIA OO Agents-style ergonomics (`#[derive(Agent)]`) |
@@ -166,9 +167,60 @@ hooks run before terminal confirmation. A failed commit returns
 Dropping a run future may skip cleanup. Resolve uncertain commits before
 reusing the context.
 
-These lifecycle events omit message bodies and tool results. Keep using the
-existing snapshot API for conversation files. See the
-[baseline report](docs/core-events-baseline.md) for coverage and timing.
+Observers can now access original messages and tool results. Avoid logging
+bodies or tool arguments. Streaming previews stay on the UI channel.
+See the [baseline report](docs/core-events-baseline.md) for measurements.
+
+### In-memory sessions
+
+Use this opt-in path for tests and evaluation with engine-managed messages.
+The store keeps data for its own lifetime in this process. Retain the same
+store across runs. No directory, file, title generation or network service
+is needed for storage.
+
+```rust,no_run
+use agent_oxide::{Agent, LLMClient, Message, Role, in_ram::InRamStore};
+use agent_oxide::persistence::{Session, load_trajectory};
+use std::sync::Arc;
+
+async fn evaluate(client: impl LLMClient) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InRamStore::new());
+    let initial = vec![Message::new(Role::System, "Answer briefly.")];
+    let session = Session::create_with_messages(store.clone(), initial).await?;
+    let id = session.id();
+    let agent = Agent::builder(client, "model").session(session).build()?;
+    let outcome = agent.run("Hello").await;
+    let shutdown = agent.close().await;
+    if let Err(error) = &shutdown {
+        eprintln!("Could not close session {id:?} — {error}");
+    }
+    let answer = outcome?;
+    shutdown?;
+    let history = load_trajectory(store.as_ref(), id.clone()).await?;
+    let memory = history.restore_memory()?;
+    assert_eq!(memory.messages().last().map(|m| &m.content), Some(&answer));
+    let next = Session::open(store, id).await?;
+    next.close().await?;
+    Ok(())
+}
+```
+
+Use `Session::create` for an empty context. For an advanced agent, pass
+the session to `EngineContext::from_session(client, session, tools, model)`.
+A session supplies both initial memory and its recorder. A second memory,
+system prompt or recorder is a build error. Each session accepts one
+active run. `agent.flush().await` waits for earlier commits without duplicating
+messages. `agent.close().await` drains the writer and releases its lease.
+
+`load_trajectory` reads up to a fixed sequence. Use `history.run(run_id)`
+to inspect one invocation. Tool results arrive in completion order. A group
+marker publishes the assistant and paired results in request order. Reopening
+repairs a missing marker if every result exists. `StoreError::Pending`
+identifies unresolved calls. Never retry tools automatically on recovery.
+
+Until context edits are tracked, avoid direct Memory writes, compaction and
+hooks that rewrite messages on this path. Existing snapshot APIs still serve
+file-backed conversations. Loomis uses in-memory sessions only in tests.
 
 ## Defining tools
 
@@ -244,7 +296,8 @@ agent_oxide/
 │   │   ├── util/           # Shared utilities (iso8601_now)
 │   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent, ResponseRouter
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
-│   │   ├── persistence/    # Conversation snapshots and PersistenceHook
+│   │   ├── persistence/    # Session, storage contracts, replay and legacy snapshots
+│   │   ├── in_ram/         # InRamStore, the process-local reference backend
 │   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
 │   └── extensions/         # optional capabilities layered on the engine
 │       ├── skills/         # SkillDef, SkillRegistry, SkillTool, SkillHook

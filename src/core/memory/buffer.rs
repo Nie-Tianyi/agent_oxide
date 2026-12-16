@@ -109,6 +109,19 @@ impl Memory {
         self.messages.push(message);
     }
 
+    /// Apply a confirmed response's accounting once during execution or replay.
+    /// An unknown usage clears the last sample without inventing a history entry.
+    pub(crate) fn accept_usage(&mut self, usage: Option<Usage>) {
+        self.usage_history.extend(usage.iter().cloned());
+        self.last_usage = usage;
+    }
+
+    /// Append a validated, fully paired provider group under one caller-held guard.
+    pub(crate) fn append_tool_group(&mut self, assistant: Message, results: Vec<Message>) {
+        self.push(assistant);
+        self.messages.extend(results);
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }

@@ -50,3 +50,22 @@ commit failures at start, step and finish, reject mismatched receipts and
 isolate observer panics. The four subscription combinations left an empty
 working directory unchanged. The recorder in these tests is a local stub.
 Durable message history and replay remain outside this stage.
+
+## PR 2 comparison
+
+The same local benchmark and toolchain measured the disabled path after
+adding in-process sessions. These measurements exclude writer costs.
+
+| Scenario | PR 2 estimate (µs) | Interval (µs) | Change from PR 1 |
+| --- | ---: | ---: | ---: |
+| Plain | 1.7947 | 1.7790–1.8145 | +4.71% |
+| Stream | 1.4806 | 1.4744–1.4873 | +4.04% |
+| Tool | 5.8776 | 5.8336–5.9366 | +2.55% |
+
+The new path confirms user turns, hints, logical model requests and outcomes,
+tool intents and results, ordered group publication and run termination.
+The mixed parallel fixture now checks completion order separately from
+provider order. Replaying truncated prefixes blocks a missing tool result
+and repairs a complete group once. The session and recovery tests also run
+in an empty working directory with no files created. The store is volatile.
+These results do not cover cross-process recovery or context rewriting.

@@ -93,7 +93,10 @@ LLM generations, typed returns = structured output — down to the core
   recorder. Finish hooks precede terminal confirmation and UI delivery.
 - Core persistence still provides the opt-in JSON and Markdown snapshot hook.
   Core observability provides the tracing adapter and shared run metrics.
-  Full message replay is scheduled for the next stage.
+  Explicit Session and InRamStore support replay of engine-managed messages.
+  Seed initial messages via Session::create_with_messages and await Agent::close.
+  Keep legacy snapshot hooks and context-mutating hooks off the session path
+  until controlled context edits are implemented.
 
 ### Extensions ([src/extensions/](src/extensions/))
 

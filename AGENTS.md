@@ -93,7 +93,7 @@ LLM generations, typed returns = structured output — down to the core
   recorder. Finish hooks precede terminal confirmation and UI delivery.
 - Core persistence still provides the opt-in JSON and Markdown snapshot hook.
   Core observability provides the tracing adapter and shared run metrics.
-  Explicit Session supports InRamStore and JsonlStore. A JSONL writer holds
+  Explicit Session supports InRAMStore and JsonlStore. A JSONL writer holds
   an exclusive OS lock. Share its store for reads during a run. Drain runs
   before switching sessions and await shutdown before exiting.
   Seed initial messages via Session::create_with_messages and await Agent::close.

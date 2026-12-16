@@ -59,7 +59,7 @@ src/core/
   memory/          消息身份、版本、上下文有序变更
   observability/   RunMetrics、统计规则、tracing 适配
   persistence/     Session、SessionStore、版本化记录、通用提交与回放契约
-  in_ram/          InRamStore，进程内会话记录与契约测试参考实现
+  in_ram/          InRAMStore，进程内会话记录与契约测试参考实现
   jsonl/           JsonlStore，单文件追加、锁、缓冲、残行恢复
   sqlite/          SqliteStore，feature = persistence-sqlite
   mysql/           MySqlStore，后续独立 feature
@@ -76,7 +76,7 @@ src/extensions/
 use agent_oxide::provider::LLMClient;
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::persistence::{Session, SessionStore};
-use agent_oxide::in_ram::InRamStore;
+use agent_oxide::in_ram::InRAMStore;
 use agent_oxide::jsonl::JsonlStore;
 // 在 agent_oxide 依赖上启用 persistence-sqlite 后可用
 use agent_oxide::sqlite::SqliteStore;
@@ -323,7 +323,7 @@ pub struct ReadWindow {
 
 ### 5.3 后端实施边界
 
-**InRamStore** 在存储实例存活期间保留完整会话记录，适合临时 Agent、评估和契约测试。memory::Memory 随压缩改变当前上下文，in_ram::InRamStore 仍能回放压缩前的消息。关闭 Session 后可通过同一存储实例重新打开。释放最后一个存储句柄或退出进程后记录消失。提交确认只保证进程内可见，需要跨进程恢复时应选择文件或数据库后端。
+**InRAMStore** 在存储实例存活期间保留完整会话记录，适合临时 Agent、评估和契约测试。memory::Memory 随压缩改变当前上下文，in_ram::InRAMStore 仍能回放压缩前的消息。关闭 Session 后可通过同一存储实例重新打开。释放最后一个存储句柄或退出进程后记录消失。提交确认只保证进程内可见，需要跨进程恢复时应选择文件或数据库后端。
 
 **JSONL** 每会话一个 `.agent/sessions/<session_id>.jsonl`。应用可指定根目录。单写入者、跨进程排他写入、复用文件句柄，默认停止 JSON 和 Markdown 双写。每行保存一个带版本的批次，包含会话 ID、批次 ID、前序号和有序记录。换行是完整帧的必要条件，读取时还需校验内容和序号。完整行只保证整批解析，无法证明调用方已收到同步确认。
 
@@ -383,7 +383,7 @@ let final_answer = combine_run_and_close(run_result, close_result)?;
 
 | 阶段 | Loomis 文件 | 同步改动 |
 | --- | --- | --- |
-| PR 1–2 | crates/loomis-core/src/{app,lib,hooks/mod}.rs | 更新导入、公开转发与 Builder 错误处理。用 InRamStore 在测试中注入 Session |
+| PR 1–2 | crates/loomis-core/src/{app,lib,hooks/mod}.rs | 更新导入、公开转发与 Builder 错误处理。用 InRAMStore 在测试中注入 Session |
 | PR 3 | crates/loomis-core/src/{config,app,runtime}.rs、bins/loomis/src/main.rs、tui/{input,event}.rs | 在联调环境接通 JsonlStore，按 Session ID 新建、列出、切换和恢复。验证异步保存、退出确认和协作取消 |
 | PR 4 | crates/loomis-core/src/runtime.rs、hooks 下的 plan_mode_hook、profile_hook、todo_hook、system_prompt_hook | 迁移动态提示词读写及测试。恢复后同一段动态提示词只能出现一次。正式切换并删除退出与清空时的全量快照，手动保存只确认写入，改名只更新元数据 |
 | PR 5 | crates/loomis-core/src/app.rs、bins/loomis/src/tui/{app,input,ui}.rs | 用 RunMetrics 替换 trace_store，更新子任务和前端事件消费。验证审批、取消、重试、状态栏和终态显示 |
@@ -406,8 +406,8 @@ let final_answer = combine_run_and_close(run_result, close_result)?;
 | --- | --- | --- |
 | 0 基线 | 开发指南、engine/agent.rs、memory/buffer.rs、extensions/compact、observability、persistence | 落实教学代码标准。记录流式与普通运行、Hook 顺序、Done、旧 JSON 样本和并行工具的现状，标出预期改变的顺序。记录无订阅者性能基线 |
 | 1 模块边界 | core/mod.rs、extensions/mod.rs、lib.rs、core/events、两个 Builder | 迁移 persistence 和 observability，直接切换导入路径。引入实际运行 ID 和观察、记录接口。无存储配置不创建目录或后台任务 |
-| 2 最小闭环 | core/persistence、core/in_ram、engine/agent.rs、memory | 用 InRamStore 接通 Session 与回放器，覆盖用户消息、LLM、工具、终态。验证同一实例重开、去重、冲突及错误传播，全程无文件 I/O |
-| 3 JSONL | core/jsonl、lib.rs | 复用 InRamStore 的通用契约测试。一个文件完成多轮追加、关闭、跨进程重开。对残行、损坏、并发打开、磁盘写入失败和确认丢失注入故障。Loomis 完成联调准备 |
+| 2 最小闭环 | core/persistence、core/in_ram、engine/agent.rs、memory | 用 InRAMStore 接通 Session 与回放器，覆盖用户消息、LLM、工具、终态。验证同一实例重开、去重、冲突及错误传播，全程无文件 I/O |
+| 3 JSONL | core/jsonl、lib.rs | 复用 InRAMStore 的通用契约测试。一个文件完成多轮追加、关闭、跨进程重开。对残行、损坏、并发打开、磁盘写入失败和确认丢失注入故障。Loomis 完成联调准备 |
 | 4 上下文与切换 | memory、compact/mod.rs、skills/skill_hook.rs、agent_kit/context.rs、generation.rs、Loomis | 同一 Run 内多次 Micro 与 Macro 压缩，原始消息可查，重开后的下一次请求上下文逐项一致。关闭压缩也通过。此时才将 Loomis 默认写入切换到 JSONL，同步移除旧快照路径 |
 | 5 观测与日志 | engine 调用边界、observability、subagent/tool.rs | 实测 attempt、Length、并行工具耗时和拒绝。在线与回放指标一致。逐处去除重复业务日志，保留内部诊断 |
 | 6 双仓验收 | Loomis、导入器、示例、README、CHANGELOG、Harness 指南 | 两个工作区分别通过格式、Clippy 和测试，完成 Loomis 端到端验收。确认无旧接口依赖、无双写，标明中断与脱敏限制 |

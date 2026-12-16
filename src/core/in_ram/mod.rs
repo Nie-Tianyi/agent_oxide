@@ -11,9 +11,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
-/// Isolated namespace. Clone to share committed history.
+/// In-memory session store. Clone to share history within this process.
+/// A new instance starts empty. No session data is written to disk.
 #[derive(Clone, Default)]
-pub struct InRamStore(Arc<Mutex<Catalog>>);
+pub struct InRAMStore(Arc<Mutex<Catalog>>);
 
 /// Creation order plus direct ID lookup.
 #[derive(Default)]
@@ -37,7 +38,7 @@ struct Log {
 }
 
 /// Exclusive writer. Dropping the ownership token also releases an abandoned lease.
-pub struct InRamWriter {
+pub struct InRAMWriter {
     /// Shared session log.
     log: Arc<Mutex<Log>>,
     /// Unique acquisition token.
@@ -51,7 +52,7 @@ fn lock<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
         .map_err(|_| StoreError::Invalid("poisoned in-memory log"))
 }
 
-impl InRamStore {
+impl InRAMStore {
     /// Start an empty namespace with no worker or disk resources.
     pub fn new() -> Self {
         Self::default()
@@ -65,8 +66,8 @@ impl InRamStore {
             .ok_or(StoreError::Missing(id))
     }
 }
-impl SessionStore for InRamStore {
-    type Writer = InRamWriter;
+impl SessionStore for InRAMStore {
+    type Writer = InRAMWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError> {
         // A token is published under the same lock as the ownership check.
         let owner = Arc::new(());
@@ -107,7 +108,7 @@ impl SessionStore for InRamStore {
                 log
             }
         };
-        Ok(InRamWriter { log, owner })
+        Ok(InRAMWriter { log, owner })
     }
     async fn metadata(&self, id: SessionId) -> Result<SessionMetadata, StoreError> {
         let log = self.find(id)?;
@@ -162,7 +163,7 @@ impl SessionStore for InRamStore {
         })
     }
 }
-impl SessionWriter for InRamWriter {
+impl SessionWriter for InRAMWriter {
     async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
         let mut state = lock(&self.log)?;
         if !state.owner.ptr_eq(&Arc::downgrade(&self.owner))
@@ -212,7 +213,7 @@ mod tests {
     /// Verify exclusive ownership, consistent reads and idempotent writes.
     #[tokio::test]
     async fn in_ram_writer_meets_shared_contract() {
-        crate::persistence::tests::writer_contract(&InRamStore::new()).await;
+        crate::persistence::tests::writer_contract(&InRAMStore::new()).await;
     }
 
     /// No invalid batch can reach a backend.
@@ -248,7 +249,7 @@ mod tests {
     /// Pagination must reach the same tail after crossing the replay page size.
     #[tokio::test]
     async fn replay_crosses_multiple_pages_without_gaps() {
-        let store = Arc::new(InRamStore::new());
+        let store = Arc::new(InRAMStore::new());
         let session = Session::create(store.clone()).await.unwrap();
         let id = session.id();
         for index in 0..260 {
@@ -268,7 +269,7 @@ mod tests {
     /// Invalid preloaded history must not make a session visible.
     #[tokio::test]
     async fn orphan_tool_result_fails_before_creation() {
-        let store = Arc::new(InRamStore::new());
+        let store = Arc::new(InRAMStore::new());
         let result = Session::create_with_messages(
             store.clone(),
             vec![crate::Message::tool_result("missing", "output")],
@@ -291,7 +292,7 @@ mod tests {
     /// A stalled session does not hold the namespace hostage or change another title.
     #[tokio::test]
     async fn independent_sessions_share_discovery_but_not_history() {
-        let store = Arc::new(InRamStore::new());
+        let store = Arc::new(InRAMStore::new());
         let first = Session::create(store.clone()).await.unwrap();
         let second = Session::create(store.clone()).await.unwrap();
         first.rename("one").await.unwrap();
@@ -316,7 +317,7 @@ mod tests {
         assert!(next.sessions[0].title.is_none());
         assert!(next.next.is_none());
         assert!(matches!(
-            Session::open(Arc::new(InRamStore::new()), first.id()).await,
+            Session::open(Arc::new(InRAMStore::new()), first.id()).await,
             Err(StoreError::Missing(_))
         ));
         first.close().await.unwrap();

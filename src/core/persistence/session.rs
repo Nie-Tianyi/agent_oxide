@@ -138,11 +138,11 @@ async fn drive<W: SessionWriter>(
 /// Exclusive session with a restored context and a single asynchronous writer.
 ///
 /// ```
-/// use agent_oxide::{in_ram::InRamStore, persistence::{Session,StoreError}};
+/// use agent_oxide::{in_ram::InRAMStore, persistence::{Session,StoreError}};
 /// use std::sync::Arc;
 /// # #[tokio::main(flavor="current_thread")]
 /// # async fn main() -> Result<(),StoreError> {
-/// let store=Arc::new(InRamStore::new());
+/// let store=Arc::new(InRAMStore::new());
 /// let session=Session::create(store.clone()).await?;
 /// let id=session.id();
 /// assert!(matches!(Session::open(store.clone(),id.clone()).await,Err(StoreError::Busy(_))));
@@ -305,12 +305,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::in_ram::{InRamStore, InRamWriter};
+    use crate::in_ram::{InRAMStore, InRAMWriter};
 
     /// Wrap a real log with a single acknowledgement failure.
     struct LostAck {
         /// Original exclusive writer.
-        inner: InRamWriter,
+        inner: InRAMWriter,
         /// Count attempts to confirm that exactly one retry occurs.
         attempts: usize,
     }
@@ -331,7 +331,7 @@ mod tests {
     /// A retry must reuse identity, expected predecessor and complete contents.
     #[tokio::test]
     async fn retry_after_lost_ack_returns_original_sequence_range() {
-        let store = InRamStore::new();
+        let store = InRAMStore::new();
         let id = SessionId::fresh();
         let first = RecordBatch::new(
             id.clone(),

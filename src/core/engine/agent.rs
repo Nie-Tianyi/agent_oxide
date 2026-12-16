@@ -2124,7 +2124,7 @@ mod tests {
                 Err(error),
             ];
             // A failed stream retains the user turn but no assistant preview.
-            let store = Arc::new(crate::in_ram::InRamStore::new());
+            let store = Arc::new(crate::in_ram::InRAMStore::new());
             let session = crate::persistence::Session::create(store.clone())
                 .await
                 .unwrap();
@@ -2470,7 +2470,7 @@ mod tests {
                     ))],
                 ]);
                 let executed = Arc::new(AtomicBool::new(false));
-                let store = Arc::new(crate::in_ram::InRamStore::new());
+                let store = Arc::new(crate::in_ram::InRAMStore::new());
                 let session = crate::persistence::Session::create(store.clone())
                     .await
                     .unwrap();
@@ -2597,7 +2597,7 @@ mod tests {
 
         use crate::persistence::{Session, load_trajectory};
         let entered = Arc::new(tokio::sync::Notify::new());
-        let store = Arc::new(crate::in_ram::InRamStore::new());
+        let store = Arc::new(crate::in_ram::InRAMStore::new());
         let session = Session::create(store.clone()).await.unwrap();
         let id = session.id();
         let (stop, signal) = tokio::sync::watch::channel(false);
@@ -2641,7 +2641,7 @@ mod tests {
     async fn parallel_results_follow_completion_but_memory_keeps_request_order() {
         use crate::tools::{ProgressStream, Tool};
         use crate::{
-            in_ram::InRamStore,
+            in_ram::InRAMStore,
             persistence::{
                 OpenWriterRequest, Session, SessionStore, SessionWriter, StoreError,
                 load_trajectory,
@@ -2708,7 +2708,7 @@ mod tests {
         let client = ScriptedClient {
             responses: Mutex::new(VecDeque::from([response, plain_response("done")])),
         };
-        let store = Arc::new(InRamStore::new());
+        let store = Arc::new(InRAMStore::new());
         let session = Session::create(store.clone()).await.unwrap();
         let id = session.id();
         let agent = Agent::builder(client, "model")
@@ -2792,7 +2792,7 @@ mod tests {
         let marker=history.batches.iter().position(|batch|matches!(&batch.records()[0],
             crate::persistence::SessionRecord::Execution(event) if matches!(event.kind,EventKind::ToolGroupCommitted(_)))).unwrap();
         for cutoff in [marker - 1, marker] {
-            let interrupted = Arc::new(InRamStore::new());
+            let interrupted = Arc::new(InRAMStore::new());
             let mut writer = interrupted
                 .open_writer(OpenWriterRequest::CreateNew(history.batches[0].clone()))
                 .await
@@ -2851,11 +2851,11 @@ mod tests {
     #[tokio::test]
     async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt() {
         use crate::{
-            in_ram::InRamStore,
+            in_ram::InRAMStore,
             persistence::{Session, load_trajectory, restore_memory},
         };
         for streaming in [false, true] {
-            exercise(Arc::new(InRamStore::new()), streaming).await;
+            exercise(Arc::new(InRAMStore::new()), streaming).await;
             let directory = tempfile::tempdir().unwrap();
             exercise(
                 Arc::new(crate::jsonl::JsonlStore::new(directory.path())),
@@ -3156,10 +3156,10 @@ mod tests {
         #[tokio::test]
         async fn overlapping_and_abandoned_session_runs_require_reopen() {
             use crate::{
-                in_ram::InRamStore,
+                in_ram::InRAMStore,
                 persistence::{Session, StoreError},
             };
-            let store = Arc::new(InRamStore::new());
+            let store = Arc::new(InRAMStore::new());
             let session = Session::create(store.clone()).await.unwrap();
             let id = session.id();
             let agent = Agent::builder(client(), "model")
@@ -3192,8 +3192,8 @@ mod tests {
         /// A session exclusively supplies the initial context and recorder.
         #[tokio::test]
         async fn session_rejects_conflicting_memory_prompt_or_recorder() {
-            use crate::{in_ram::InRamStore, persistence::Session};
-            let store = Arc::new(InRamStore::new());
+            use crate::{in_ram::InRAMStore, persistence::Session};
+            let store = Arc::new(InRAMStore::new());
             let session = Session::create(store.clone()).await.unwrap();
             assert!(matches!(
                 Agent::builder(client(), "model")

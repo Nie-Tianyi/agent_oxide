@@ -5,12 +5,12 @@
 //! The separate snapshot hook continues to serve legacy JSON and Markdown.
 //!
 //! ```no_run
-//! use agent_oxide::{Agent,LLMClient,Message,Role,in_ram::InRamStore};
+//! use agent_oxide::{Agent,LLMClient,Message,Role,in_ram::InRAMStore};
 //! use agent_oxide::persistence::{Session,load_trajectory};
 //! use std::sync::Arc;
 //!
 //! async fn run_once(client:impl LLMClient)->Result<(),Box<dyn std::error::Error>>{
-//!     let store=Arc::new(InRamStore::new());
+//!     let store=Arc::new(InRAMStore::new());
 //!     let session=Session::create_with_messages(store.clone(),
 //!         vec![Message::new(Role::System,"Answer briefly.")]).await?;
 //!     let id=session.id();

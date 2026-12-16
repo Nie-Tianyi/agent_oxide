@@ -179,12 +179,12 @@ store across runs. No directory, file, title generation or network service
 is needed for storage.
 
 ```rust,no_run
-use agent_oxide::{Agent, LLMClient, Message, Role, in_ram::InRamStore};
+use agent_oxide::{Agent, LLMClient, Message, Role, in_ram::InRAMStore};
 use agent_oxide::persistence::{Session, load_trajectory};
 use std::sync::Arc;
 
 async fn evaluate(client: impl LLMClient) -> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(InRamStore::new());
+    let store = Arc::new(InRAMStore::new());
     let initial = vec![Message::new(Role::System, "Answer briefly.")];
     let session = Session::create_with_messages(store.clone(), initial).await?;
     let id = session.id();
@@ -324,7 +324,7 @@ agent_oxide/
 │   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent, ResponseRouter
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
 │   │   ├── persistence/    # Session, storage contracts, replay and legacy snapshots
-│   │   ├── in_ram/         # InRamStore, the process-local reference backend
+│   │   ├── in_ram/         # InRAMStore, the process-local reference backend
 │   │   ├── jsonl/          # JsonlStore, locked append-only session files
 │   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
 │   └── extensions/         # optional capabilities layered on the engine

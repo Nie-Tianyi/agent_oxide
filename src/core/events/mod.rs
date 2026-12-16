@@ -26,6 +26,14 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SessionId(Arc<str>);
 
+impl std::str::FromStr for SessionId {
+    type Err = uuid::Error;
+    /// Parse a UUID and normalize it before it can become a filename.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(Uuid::parse_str(value)?.to_string().into()))
+    }
+}
+
 impl SessionId {
     /// Generate a new session without opening storage.
     pub fn fresh() -> Self {
@@ -41,7 +49,7 @@ impl SessionId {
 macro_rules! identity {
     ($name:ident,$description:literal) => {
         #[doc=$description]
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
         pub struct $name(Uuid);
         impl $name {
             /// Allocate a random version-four UUID without shared engine state.
@@ -83,7 +91,8 @@ identity!(
 );
 
 /// One immutable message body. Cloning a fact shares its payload.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecordedMessage {
     /// Session-unique reference used for tool pairing.
     pub id: MessageId,
@@ -101,7 +110,8 @@ impl RecordedMessage {
 }
 
 /// Outcome of a requested tool independent of message publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     /// Declined before execution.
     Rejected,
@@ -170,6 +180,8 @@ pub enum EventKind {
     },
     /// Publish the assistant and all results in the request's call order.
     ToolGroupCommitted(MessageId),
+    /// Cancellation reached a safe boundary and finish hooks returned.
+    RunCancelled,
     /// Finish hooks returned. The execution outcome excludes commit errors.
     RunFinished {
         /// True when the model loop returned a final answer.

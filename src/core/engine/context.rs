@@ -24,6 +24,8 @@ pub struct EngineContext<C: LLMClient> {
     pub(crate) session_id: SessionId,
     /// Owns the serial writer until explicit shutdown.
     pub(crate) session: Option<Session>,
+    /// Optional application-owned stop signal, reset between invocations.
+    pub(crate) cancellation: Option<tokio::sync::watch::Receiver<bool>>,
     /// Validated observers and optional recorder.
     pub(crate) delivery: EventDelivery,
     /// LLM provider implementation.
@@ -91,6 +93,7 @@ impl<C: LLMClient> EngineContext<C> {
             inner: EngineContext {
                 session_id: SessionId::fresh(),
                 session: None,
+                cancellation: None,
                 delivery: EventDelivery::default(),
                 llm,
                 memory,
@@ -155,6 +158,13 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     /// committed, before building context for the next LLM call.
     pub fn pending_hints(mut self, pending_hints: PendingHints) -> Self {
         self.inner.pending_hints = pending_hints;
+        self
+    }
+
+    /// Stop model waits on true and drain dispatched tools before finishing.
+    /// The caller resets the signal only after the previous run returns.
+    pub fn cancellation(mut self, receiver: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.inner.cancellation = Some(receiver);
         self
     }
 

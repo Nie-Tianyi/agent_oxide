@@ -53,7 +53,9 @@ impl Trajectory {
         for (_, event) in self.events() {
             match event.kind {
                 EventKind::RunStarted => unfinished.push(event.run_id),
-                EventKind::RunFinished { .. } => unfinished.retain(|id| *id != event.run_id),
+                EventKind::RunCancelled | EventKind::RunFinished { .. } => {
+                    unfinished.retain(|id| *id != event.run_id)
+                }
                 _ => {}
             }
         }
@@ -188,7 +190,9 @@ impl Trajectory {
                     EventKind::LlmRequested { context_len, .. }
                         if group.is_none() && *context_len == memory.len() => {}
                     EventKind::StepStarted(_) | EventKind::LlmFailed { .. } if group.is_none() => {}
-                    EventKind::RunFinished { .. } if group.is_none() => active = None,
+                    EventKind::RunCancelled | EventKind::RunFinished { .. } if group.is_none() => {
+                        active = None
+                    }
                     _ => return Err(corrupt()),
                 }
             }

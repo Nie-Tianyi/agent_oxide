@@ -34,6 +34,9 @@ use super::hooks::AgentHook;
 /// trace to the root cause via [`std::error::Error::source`].
 #[derive(Debug, Error)]
 pub enum AgentError {
+    /// An application requested a cooperative stop.
+    #[error("run cancelled")]
+    Cancelled,
     /// Session acquisition, configuration or shutdown failed.
     #[error(transparent)]
     Session(#[from] crate::persistence::StoreError),
@@ -401,6 +404,42 @@ impl<C: LLMClient> Agent<C> {
         confirmed
     }
 
+    /// Replace an idle agent's session after its caller drains external activity.
+    /// Shared UI handles continue to refer to the live context. Pending hints
+    /// belong to the old session and are discarded at the handoff.
+    ///
+    /// # Errors
+    /// Validation errors leave the old session intact. If closing the previous
+    /// writer fails, the replacement is already installed and the error is returned.
+    pub async fn switch_session(
+        &mut self,
+        mut next: crate::persistence::Session,
+    ) -> Result<(), AgentError> {
+        if self.ctx.session.is_none() {
+            return Err(crate::persistence::StoreError::Invalid("no session attached").into());
+        }
+        {
+            let mut hints = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
+            let mut memory = self.lock_memory()?;
+            *memory = std::mem::take(&mut next.memory);
+            hints.clear();
+        }
+        self.ctx.session_id = next.id();
+        self.ctx.delivery.recorders = vec![next.recorder()];
+        if let Some(previous) = self.ctx.session.replace(next) {
+            previous.close().await?
+        }
+        Ok(())
+    }
+
+    /// Test the application stop flag without holding its watch guard across I/O.
+    fn stopping(&self) -> bool {
+        self.ctx
+            .cancellation
+            .as_ref()
+            .is_some_and(|signal| *signal.borrow())
+    }
+
     /// Change the attached session title without affecting its identity.
     ///
     /// # Errors
@@ -543,6 +582,7 @@ impl<C: LLMClient> Agent<C> {
                 Ok(answer) => RunOutcome::Success {
                     answer: answer.clone(),
                 },
+                Err(AgentError::Cancelled) => RunOutcome::Cancelled,
                 Err(error) => RunOutcome::Error {
                     error: error.to_string(),
                 },
@@ -562,8 +602,12 @@ impl<C: LLMClient> Agent<C> {
                     .publish(
                         self.session_id(),
                         run_id,
-                        EventKind::RunFinished {
-                            succeeded: result.is_ok(),
+                        if matches!(result, Err(AgentError::Cancelled)) {
+                            EventKind::RunCancelled
+                        } else {
+                            EventKind::RunFinished {
+                                succeeded: result.is_ok(),
+                            }
                         },
                     )
                     .await
@@ -576,6 +620,7 @@ impl<C: LLMClient> Agent<C> {
                 Ok(answer) => AgentEvent::RunCompleted {
                     answer: answer.clone(),
                 },
+                Err(AgentError::Cancelled) => AgentEvent::Cancelled,
                 Err(error) => AgentEvent::RunFailed {
                     error: error.to_string(),
                 },
@@ -680,6 +725,20 @@ impl<C: LLMClient> Agent<C> {
         // Track approvals until dispatch so an intent failure releases even earlier slots.
         let preflight: Result<(), AgentError> = async {
             'approval: for (index, call) in calls.iter().enumerate() {
+                if self.stopping() {
+                    let message = Message::tool_result(&call.id, "Cancelled before approval");
+                    self.save_result(run_id, request, ToolStatus::Rejected, &message)
+                        .await?;
+                    ordered[index] = Some(message);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(AgentEvent::ToolRejected {
+                            id: call.id.clone(),
+                            name: call.function.name.clone(),
+                            reason: "cancelled".into(),
+                        });
+                    }
+                    continue;
+                }
                 for (position, hook) in self.ctx.hooks.iter().enumerate() {
                     if let Err(error) = hook.before_tool_call(session, call) {
                         let reason = error.to_string();
@@ -738,6 +797,29 @@ impl<C: LLMClient> Agent<C> {
         let mut tasks = tokio::task::JoinSet::new();
         let mut positions = std::collections::HashMap::new();
         let mut single = None;
+        // Approved calls may be cancelled while waiting for the intent receipt.
+        // Give every reserved hook a terminal callback and keep all pairs complete.
+        if self.stopping() {
+            for &index in &ready {
+                for hook in &self.ctx.hooks {
+                    hook.on_tool_failed(session, &calls[index], "cancelled before dispatch")
+                }
+            }
+            for index in ready.drain(..) {
+                let call = &calls[index];
+                let message = Message::tool_result(&call.id, "Cancelled before dispatch");
+                self.save_result(run_id, request, ToolStatus::Failed, &message)
+                    .await?;
+                ordered[index] = Some(message);
+                if let Some(sender) = tx {
+                    let _ = sender.send(AgentEvent::ToolFailure {
+                        id: call.id.clone(),
+                        name: call.function.name.clone(),
+                        error: "cancelled before dispatch".into(),
+                    });
+                }
+            }
+        }
         if let [index] = ready.as_slice() {
             single = Some((
                 *index,
@@ -868,6 +950,9 @@ impl<C: LLMClient> Agent<C> {
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
         for step in (1..=self.ctx.max_steps).filter_map(std::num::NonZeroUsize::new) {
+            if self.stopping() {
+                return Err(AgentError::Cancelled);
+            }
             if self.ctx.delivery.enabled() {
                 self.ctx
                     .delivery
@@ -895,10 +980,22 @@ impl<C: LLMClient> Agent<C> {
                 .with_stream(self.ctx.streaming)
                 .with_tools(self.ctx.tools.to_tool_defs())
                 .with_reasoning_effort(ReasoningEffort::Max);
-            let completion = if self.ctx.streaming {
-                self.stream_completion(request, tx).await
+            let generation = async {
+                if self.ctx.streaming {
+                    self.stream_completion(request, tx).await
+                } else {
+                    self.generate_completion(request).await
+                }
+            };
+            // Only model I/O is interruptible. Never drop an in-flight commit.
+            let completion = if let Some(mut stop) = self.ctx.cancellation.clone() {
+                tokio::select! {
+                    biased;
+                    Ok(_) = stop.wait_for(|requested| *requested) => return Err(AgentError::Cancelled),
+                    result = generation => result,
+                }
             } else {
-                self.generate_completion(request).await
+                generation.await
             };
             // Failed previews never enter Memory. Only validated completions
             // become replayable assistant bodies.
@@ -949,6 +1046,9 @@ impl<C: LLMClient> Agent<C> {
             {
                 return Ok(answer);
             }
+        }
+        if self.stopping() {
+            return Err(AgentError::Cancelled);
         }
         Err(AgentError::MaxStepsReached(self.ctx.max_steps))
     }
@@ -2463,8 +2563,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stalled_stream_times_out_without_committing() {
-        struct Stalled;
+    async fn stalled_stream_can_time_out_or_be_cancelled_without_committing_an_answer() {
+        struct Stalled(Arc<tokio::sync::Notify>);
         impl LLMClient for Stalled {
             async fn generate(
                 &self,
@@ -2479,10 +2579,14 @@ mod tests {
                 futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
                 ProviderError,
             > {
+                self.0.notify_one();
                 Ok(Box::pin(futures_util::stream::pending()))
             }
         }
-        let agent = Agent::builder(Stalled, "m").build().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let agent = Agent::builder(Stalled(entered.clone()), "m")
+            .build()
+            .unwrap();
         let start = tokio::time::Instant::now();
         assert!(matches!(
             agent.run("hi").await,
@@ -2490,6 +2594,47 @@ mod tests {
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(120));
         assert_eq!(agent.memory().read().unwrap().len(), 1);
+
+        use crate::persistence::{Session, load_trajectory};
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(crate::in_ram::InRamStore::new());
+        let session = Session::create(store.clone()).await.unwrap();
+        let id = session.id();
+        let (stop, signal) = tokio::sync::watch::channel(false);
+        let agent = Agent::new(
+            EngineContext::from_session(Stalled(entered.clone()), session, Default::default(), "m")
+                .cancellation(signal)
+                .build()
+                .unwrap(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (result, ()) = tokio::join!(agent.run_with_events("cancel", tx), async {
+            entered.notified().await;
+            stop.send(true).unwrap();
+        });
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        agent.close().await.unwrap();
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(matches!(events.last(), Some(AgentEvent::Done)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Done))
+                .count(),
+            1
+        );
+        let history = load_trajectory(store.as_ref(), id).await.unwrap();
+        assert!(history.unfinished_runs().is_empty());
+        assert_eq!(
+            history
+                .events()
+                .filter(|(_, event)| event.kind == EventKind::RunCancelled)
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -2678,13 +2823,48 @@ mod tests {
 
     /// Both provider modes restore system input, length continuations and usage.
     #[tokio::test]
+    async fn jsonl_replays_a_tool_group_after_cold_open() {
+        use crate::{jsonl::JsonlStore, persistence::Session};
+        let directory = tempfile::tempdir().unwrap();
+        let store = || Arc::new(JsonlStore::new(directory.path()));
+        let session = Session::create(store()).await.unwrap();
+        let id = session.id();
+        let executed = Arc::new(AtomicBool::new(false));
+        let client = ScriptedStreamClient::new([
+            vec![Ok(tool_chunk(Some("tool_calls")))],
+            final_answer_chunks("done"),
+        ]);
+        let agent = Agent::builder(client, "m")
+            .session(session)
+            .tool(RecordingTool(executed.clone()))
+            .build()
+            .unwrap();
+        assert_eq!(agent.run("hi").await.unwrap(), "done");
+        assert!(executed.load(Ordering::SeqCst));
+        let before = agent.memory().read().unwrap().clone();
+        agent.close().await.unwrap();
+        let session = Session::open(store(), id).await.unwrap();
+        assert_eq!(session.memory().messages(), before.messages());
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt() {
         use crate::{
             in_ram::InRamStore,
             persistence::{Session, load_trajectory, restore_memory},
         };
         for streaming in [false, true] {
-            let store = Arc::new(InRamStore::new());
+            exercise(Arc::new(InRamStore::new()), streaming).await;
+            let directory = tempfile::tempdir().unwrap();
+            exercise(
+                Arc::new(crate::jsonl::JsonlStore::new(directory.path())),
+                streaming,
+            )
+            .await;
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+        async fn exercise<S: crate::persistence::SessionStore>(store: Arc<S>, streaming: bool) {
             let session = Session::create_with_messages(
                 store.clone(),
                 vec![Message::new(Role::System, "seed")],

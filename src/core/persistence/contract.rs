@@ -39,6 +39,31 @@ pub enum StoreError {
     /// Invalid input, writer identity, range or cursor.
     #[error("invalid session operation: {0}")]
     Invalid(&'static str),
+    /// A complete batch exceeded the configured frame budget.
+    #[error("batch exceeds {limit} bytes for {session:?}")]
+    TooLarge {
+        /// Target session.
+        session: SessionId,
+        /// Maximum encoded frame size including the line terminator.
+        limit: usize,
+    },
+    /// An incomplete final frame requires exclusive recovery.
+    #[error("incomplete tail in {0:?} at byte {1}")]
+    IncompleteTail(SessionId, u64),
+    /// The on-disk schema is newer or unsupported.
+    #[error("unsupported schema {2} in {0:?} at sequence {1}")]
+    UnsupportedVersion(SessionId, u64, u32),
+    /// Filesystem operation and path, without any serialized message bodies.
+    #[error("{operation} failed for {path:?}: {source}")]
+    Io {
+        /// Operation being attempted.
+        operation: &'static str,
+        /// Affected path.
+        path: std::path::PathBuf,
+        /// Operating system error.
+        #[source]
+        source: std::io::Error,
+    },
     /// A gap or impossible transition prevented replay.
     #[error("invalid history in {0:?} at sequence {1}")]
     Corrupt(SessionId, u64),

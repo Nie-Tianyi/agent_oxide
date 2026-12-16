@@ -30,6 +30,8 @@ use super::InterventionResponse;
 /// under its unique `request_id`.  When the TUI sends back a response,
 /// [`route()`](Self::route) looks up the sender and delivers the response.
 pub struct ResponseRouter {
+    /// Prevent a racing registration from blocking after cancellation.
+    suspended: std::sync::atomic::AtomicBool,
     senders: Mutex<HashMap<String, std::sync::mpsc::SyncSender<InterventionResponse>>>,
 }
 
@@ -37,6 +39,7 @@ impl ResponseRouter {
     /// Creates an empty router.
     pub fn new() -> Self {
         Self {
+            suspended: std::sync::atomic::AtomicBool::new(false),
             senders: Mutex::new(HashMap::new()),
         }
     }
@@ -56,8 +59,26 @@ impl ResponseRouter {
             tracing::error!("response router lock poisoned — intervention routing disabled");
             return;
         };
+        if self.suspended.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let prev = senders.insert(request_id, tx);
         assert!(prev.is_none(), "duplicate request_id in ResponseRouter");
+    }
+
+    /// Disconnect outstanding approvals and reject new registrations while draining.
+    pub fn suspend(&self) {
+        self.suspended
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut senders) = self.senders.lock() {
+            senders.clear()
+        }
+    }
+
+    /// Allow new requests after the previous run has fully stopped.
+    pub fn resume(&self) {
+        self.suspended
+            .store(false, std::sync::atomic::Ordering::Release)
     }
 
     /// Remove the sender for `request_id` without delivering a response.
@@ -122,6 +143,29 @@ pub fn next_request_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn suspension_disconnects_existing_and_racing_approvals() {
+        let router = super::ResponseRouter::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        router.register("pending".into(), tx);
+        router.suspend();
+        let (tx, late) = std::sync::mpsc::sync_channel(0);
+        router.register("late".into(), tx);
+        for receiver in [rx, late] {
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+        }
+        router.resume();
+        let (tx, next) = std::sync::mpsc::sync_channel(0);
+        router.register("next".into(), tx);
+        assert!(matches!(
+            next.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
     use super::*;
 
     fn make_response(chosen: Option<usize>) -> InterventionResponse {

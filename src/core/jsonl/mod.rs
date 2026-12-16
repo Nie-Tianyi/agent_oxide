@@ -1,0 +1,497 @@
+//! One append-only JSONL file per session. All blocking filesystem operations
+//! run on Tokio's blocking pool. An exclusive OS lock protects a live writer.
+//! Readers sharing this store see its confirmed prefix. Independent handles
+//! take a nonblocking shared lock or return Busy. Indexes never persist.
+
+mod codec;
+mod index;
+
+use crate::{events::*, persistence::*};
+use fs2::FileExt;
+use index::Index;
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::SystemTime,
+};
+
+/// Absolute encoded frame limit, including the newline. Oversized input is never truncated.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// Convert a filesystem failure without exposing the record payload.
+fn io_error<'a>(
+    operation: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(io::Error) -> StoreError + 'a {
+    move |source| StoreError::Io {
+        operation,
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Report contention without blocking a runtime thread or waiting indefinitely.
+fn acquire(file: &File, path: &Path, id: &SessionId, exclusive: bool) -> Result<(), StoreError> {
+    let result = if exclusive {
+        FileExt::try_lock_exclusive(file)
+    } else {
+        FileExt::try_lock_shared(file)
+    };
+    result.map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock
+            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+        {
+            StoreError::Busy(id.clone())
+        } else {
+            io_error("lock", path)(error)
+        }
+    })
+}
+
+/// Create private data files with no overwrite window.
+fn open_new(path: &Path) -> Result<File, StoreError> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(io_error("create", path))
+}
+
+/// Synchronize directory entries on Unix. Windows supports file sync through
+/// std but offers no portable directory flush guarantee.
+fn sync_parent(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        File::open(parent)
+            .and_then(|file| file.sync_all())
+            .map_err(io_error("sync directory", parent))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Sync newly created directory entries from the nearest existing ancestor down.
+fn ensure_directory(directory: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        let absolute =
+            std::path::absolute(directory).map_err(io_error("resolve directory", directory))?;
+        let missing: Vec<_> = absolute
+            .ancestors()
+            .take_while(|path| !path.is_dir())
+            .collect();
+        for path in missing.into_iter().rev() {
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(error) => return Err(io_error("create directory", path)(error)),
+            }
+            sync_parent(path)?;
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(directory).map_err(io_error("create directory", directory))?;
+    Ok(())
+}
+
+/// Open an existing regular session file without creating any paths.
+fn existing(path: &Path, id: &SessionId, writer: bool) -> Result<File, StoreError> {
+    let map = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            StoreError::Missing(id.clone())
+        } else {
+            io_error("open", path)(error)
+        }
+    };
+    if !fs::symlink_metadata(path).map_err(map)?.is_file() {
+        return Err(StoreError::Invalid("expected regular session file"));
+    }
+    // FlushFileBuffers requires write access on Windows, including recovery reads.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writer || cfg!(windows))
+        .open(path)
+        .map_err(map)?;
+    acquire(&file, path, id, writer)?;
+    Ok(file)
+}
+
+/// Publish a fully synchronized creation frame without replacing another creator.
+/// The temporary name is ignored by discovery, even after a process crash.
+fn create(path: &Path, first: &RecordBatch, limit: usize) -> Result<File, StoreError> {
+    if first.expected_last_sequence() != 0 {
+        return Err(StoreError::Invalid("missing JSONL creation record"));
+    }
+    let line = codec::encode(first, limit)?;
+    let parent = path
+        .parent()
+        .ok_or(StoreError::Invalid("missing session root"))?;
+    ensure_directory(parent)?;
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = open_new(&temporary)?;
+    let result = (|| {
+        acquire(&file, &temporary, first.session_id(), true)?;
+        file.write_all(&line)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+            .map_err(io_error("write creation frame", &temporary))?;
+        fs::hard_link(&temporary, path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                StoreError::Exists(first.session_id().clone())
+            } else {
+                io_error("publish session", path)(error)
+            }
+        })
+    })();
+    if let Err(error) = fs::remove_file(&temporary) {
+        tracing::warn!(?temporary,%error,"could not release staging name");
+    }
+    result?;
+    sync_parent(path).map_err(|error| StoreError::Uncertain(Box::new(error)))?;
+    Ok(file)
+}
+
+/// Keep synchronous guards and file operations entirely inside a blocking task.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| StoreError::Closed)?
+}
+
+/// A panic in a critical section invalidates its volatile view.
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
+    mutex.lock().map_err(|_| StoreError::Closed)
+}
+
+/// Per-session coordination shared by clones of this store.
+#[derive(Default)]
+struct Slot {
+    /// Weak access allows readers to borrow the writer's locked file.
+    writer: Weak<Mutex<File>>,
+    /// Offsets up to the last confirmed frame.
+    index: Index,
+    /// Idle readers reuse offsets for an unchanged file across pages.
+    stamp: Option<(u64, SystemTime)>,
+    /// Unacknowledged write, blocking any different request.
+    pending: Option<RecordBatch>,
+    /// Fault injection only at the actual disk boundary.
+    #[cfg(test)]
+    fault: Option<Fault>,
+}
+
+/// Directory-backed storage. Construction does no I/O.
+///
+/// ```
+/// use agent_oxide::{jsonl::JsonlStore,persistence::Session};
+/// use std::sync::Arc;
+/// # #[tokio::main(flavor="current_thread")]
+/// # async fn main()->Result<(),Box<dyn std::error::Error>>{
+/// let root=tempfile::tempdir()?;
+/// let store=Arc::new(JsonlStore::new(root.path()));
+/// let session=Session::create(store.clone()).await?;
+/// let id=session.id();
+/// session.close().await?;
+/// Session::open(store,id).await?.close().await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct JsonlStore {
+    /// Caller-selected session directory.
+    root: PathBuf,
+    /// Cloned handles share the same writer coordination map.
+    slots: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Slot>>>>>,
+    /// Admission limit for new frames.
+    limit: usize,
+}
+impl JsonlStore {
+    /// Use the directory directly, without adding another prefix.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            slots: Arc::default(),
+            limit: MAX_FRAME,
+        }
+    }
+    /// Select a smaller per-write limit without making previously valid history unreadable.
+    pub fn with_max_batch_bytes(mut self, limit: std::num::NonZeroUsize) -> Self {
+        self.limit = limit.get().min(MAX_FRAME);
+        self
+    }
+    /// Only validated UUIDs can select a file.
+    fn path(&self, id: &SessionId) -> PathBuf {
+        self.root.join(format!("{}.jsonl", id.as_str()))
+    }
+    /// Release the catalog lock before accessing any session.
+    fn slot(&self, id: &SessionId) -> Result<Arc<Mutex<Slot>>, StoreError> {
+        Ok(lock(&self.slots)?.entry(id.clone()).or_default().clone())
+    }
+    /// Use a live confirmed boundary or coordinate a cold read with other processes.
+    fn read<T>(
+        &self,
+        id: &SessionId,
+        inspect: impl FnOnce(&Index, &mut File, &Path) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let path = self.path(id);
+        let slot = self.slot(id)?;
+        let mut state = lock(&slot)?;
+        if let Some(writer) = state.writer.upgrade() {
+            let mut file = lock(&writer)?;
+            return inspect(&state.index, &mut file, &path);
+        }
+        let mut file = existing(&path, id, false)?;
+        let metadata = file.metadata().map_err(io_error("stat", &path))?;
+        let stamp = metadata
+            .modified()
+            .ok()
+            .map(|modified| (metadata.len(), modified));
+        if stamp.is_none() || state.stamp != stamp {
+            state.index = Index::scan(&mut file, &path, id, false)?;
+            state.stamp = stamp;
+        }
+        inspect(&state.index, &mut file, &path)
+    }
+    /// Snapshot metadata at the same confirmation boundary as page reads.
+    fn info(&self, id: &SessionId) -> Result<SessionMetadata, StoreError> {
+        self.read(id, |index, _, _| index.metadata(id))
+    }
+}
+impl Default for JsonlStore {
+    fn default() -> Self {
+        Self::new(".agent/sessions")
+    }
+}
+
+impl SessionStore for JsonlStore {
+    type Writer = JsonlWriter;
+    async fn open_writer(&self, request: OpenWriterRequest) -> Result<JsonlWriter, StoreError> {
+        let store = self.clone();
+        blocking(move || {
+            let id = match &request {
+                OpenWriterRequest::CreateNew(batch) => batch.session_id().clone(),
+                OpenWriterRequest::Resume(id) => id.clone(),
+            };
+            let path = store.path(&id);
+            let slot = store.slot(&id)?;
+            let mut state = lock(&slot)?;
+            if state.writer.upgrade().is_some() {
+                return Err(match request {
+                    OpenWriterRequest::CreateNew(_) => StoreError::Exists(id),
+                    OpenWriterRequest::Resume(_) => StoreError::Busy(id),
+                });
+            }
+            let mut file = match request {
+                OpenWriterRequest::CreateNew(first) => create(&path, &first, store.limit)?,
+                OpenWriterRequest::Resume(_) => existing(&path, &id, true)?,
+            };
+            state.stamp = None;
+            state.index = Index::scan(&mut file, &path, &id, true)?;
+            state.pending = None;
+            let file = Arc::new(Mutex::new(file));
+            state.writer = Arc::downgrade(&file);
+            drop(state);
+            Ok(JsonlWriter {
+                id,
+                path,
+                slot,
+                file,
+                limit: store.limit,
+            })
+        })
+        .await
+    }
+    async fn metadata(&self, id: SessionId) -> Result<SessionMetadata, StoreError> {
+        let store = self.clone();
+        blocking(move || store.info(&id)).await
+    }
+    async fn read_page(&self, window: ReadWindow) -> Result<RecordPage, StoreError> {
+        let store = self.clone();
+        blocking(move || {
+            store.read(&window.session_id, |index, file, path| {
+                index.page(file, path, &window)
+            })
+        })
+        .await
+    }
+    async fn list_sessions(&self, query: SessionQuery) -> Result<SessionPage, StoreError> {
+        let store = self.clone();
+        blocking(move || {
+            let mut files = Vec::new();
+            let entries = match fs::read_dir(&store.root) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(io_error("list", &store.root)(error)),
+            };
+            for entry in entries.into_iter().flatten() {
+                let entry = entry.map_err(io_error("list entry", &store.root))?;
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(id) = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.parse::<SessionId>().ok())
+                else {
+                    continue;
+                };
+                if store.path(&id) != path {
+                    continue;
+                }
+                let metadata = entry.metadata().map_err(io_error("stat", &path))?;
+                if metadata.is_file() {
+                    files.push((metadata.created().ok(), id))
+                }
+            }
+            files.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.as_str().cmp(right.1.as_str()))
+            });
+            let start = match query.after {
+                None => 0,
+                Some(id) => {
+                    files
+                        .iter()
+                        .position(|entry| entry.1 == id)
+                        .ok_or(StoreError::Invalid("unknown session cursor"))?
+                        + 1
+                }
+            };
+            let end = start.saturating_add(query.limit.get()).min(files.len());
+            let sessions = files[start..end]
+                .iter()
+                .map(|entry| store.info(&entry.1))
+                .collect::<Result<_, _>>()?;
+            let next = (end < files.len()).then(|| files[end - 1].1.clone());
+            Ok(SessionPage { sessions, next })
+        })
+        .await
+    }
+}
+
+/// Exclusive append handle. The last file handle releases the OS lock on drop.
+pub struct JsonlWriter {
+    /// Bound session.
+    id: SessionId,
+    /// Path for diagnostics.
+    path: PathBuf,
+    /// Shared confirmed prefix.
+    slot: Arc<Mutex<Slot>>,
+    /// Locked file reused for every operation.
+    file: Arc<Mutex<File>>,
+    /// Maximum encoded bytes.
+    limit: usize,
+}
+
+#[cfg(test)]
+enum Fault {
+    Partial,
+    LostAck,
+}
+
+impl SessionWriter for JsonlWriter {
+    async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
+        if batch.session_id() != &self.id {
+            return Err(StoreError::Invalid("wrong JSONL writer"));
+        }
+        let (slot, file, path, limit, batch) = (
+            self.slot.clone(),
+            self.file.clone(),
+            self.path.clone(),
+            self.limit,
+            batch.clone(),
+        );
+        blocking(move || {
+            let mut state = lock(&slot)?;
+            let mut file = lock(&file)?;
+            if let Some(receipt) = state.index.duplicate(&mut file, &path, &batch)? {
+                return Ok(receipt);
+            }
+            let actual = state.index.tail();
+            if batch.expected_last_sequence() != actual {
+                return Err(StoreError::Conflict {
+                    expected: batch.expected_last_sequence(),
+                    actual,
+                });
+            }
+            let line = codec::encode(&batch, limit)?;
+            let offset = state.index.end;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(io_error("seek append", &path))?;
+            if let Some(pending) = &state.pending {
+                if pending != &batch {
+                    return Err(StoreError::Uncertain("previous batch unresolved".into()));
+                }
+                // The original write may already be complete. Never append another copy.
+                let mut stored = Vec::new();
+                Read::by_ref(&mut *file)
+                    .take(line.len() as u64 + 1)
+                    .read_to_end(&mut stored)
+                    .map_err(io_error("verify pending frame", &path))?;
+                if stored != line {
+                    return Err(StoreError::Uncertain(
+                        "incomplete write requires exclusive reopen".into(),
+                    ));
+                }
+            } else {
+                if file.metadata().map_err(io_error("stat", &path))?.len() != offset {
+                    return Err(StoreError::Corrupt(
+                        batch.session_id().clone(),
+                        actual.saturating_add(1),
+                    ));
+                }
+                state.pending = Some(batch.clone());
+                #[cfg(test)]
+                if matches!(
+                    state.fault.take_if(|fault| matches!(fault, Fault::Partial)),
+                    Some(Fault::Partial)
+                ) {
+                    file.write_all(&line[..line.len() / 2])
+                        .map_err(io_error("partial frame", &path))?;
+                    return Err(StoreError::Uncertain(
+                        io::Error::other("injected short write").into(),
+                    ));
+                }
+                file.write_all(&line)
+                    .and_then(|()| file.flush())
+                    .map_err(|source| StoreError::Uncertain(Box::new(source)))?;
+            }
+            file.sync_all()
+                .map_err(|source| StoreError::Uncertain(Box::new(source)))?;
+            #[cfg(test)]
+            if matches!(state.fault.take(), Some(Fault::LostAck)) {
+                return Err(StoreError::Uncertain("lost acknowledgement".into()));
+            }
+            state.index.push(&batch, line.len());
+            state.pending = None;
+            Ok(batch.receipt())
+        })
+        .await
+    }
+    async fn close(self) -> Result<(), StoreError> {
+        blocking(move || {
+            let state = lock(&self.slot)?;
+            let file = lock(&self.file)?;
+            file.sync_all()
+                .map_err(io_error("close sync", &self.path))?;
+            if state.pending.is_some() {
+                return Err(StoreError::Uncertain("unresolved JSONL batch".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;

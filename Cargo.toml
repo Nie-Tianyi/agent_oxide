@@ -24,7 +24,7 @@ schemars = { workspace = true }
 # the optional `rc` feature) — `#[context(dynamic)]` fields are typically
 # shared via `Arc<RwLock<...>>`.
 serde = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 # Derived Display + Error impls with `#[source]` error chaining.
 thiserror = { workspace = true }
@@ -33,7 +33,9 @@ tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 # uuid 1.27 raised its MSRV to 1.89.
-uuid = { version = "~1.26", features = ["v4"] }
+uuid = { version = "~1.26", features = ["v4", "serde"] }
+fs2 = "0.4"
+crc32fast = "1"
 
 [dev-dependencies]
 criterion = "0.5"

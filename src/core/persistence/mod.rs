@@ -44,3 +44,6 @@ mod session;
 pub use contract::*;
 pub use replay::{PendingCall, Trajectory, load_trajectory, restore_memory};
 pub use session::Session;
+
+#[cfg(test)]
+pub(crate) mod tests;

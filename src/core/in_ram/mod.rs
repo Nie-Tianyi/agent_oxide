@@ -209,106 +209,10 @@ mod tests {
     use crate::events::*;
     use std::num::NonZeroUsize;
 
-    /// Create the same initial frame that Session::create uses.
-    fn creation(id: &SessionId) -> RecordBatch {
-        RecordBatch::new(
-            id.clone(),
-            BatchId::fresh(),
-            0,
-            vec![SessionRecord::SessionCreated(Arc::from([]))],
-        )
-        .unwrap()
-    }
-
-    /// This suite accepts any store so the JSONL backend can reuse the protocol checks.
-    async fn writer_contract<S: SessionStore>(store: &S) {
-        // The creating request atomically claims ownership and position one.
-        let id = SessionId::fresh();
-        let first = creation(&id);
-        let mut writer = store
-            .open_writer(OpenWriterRequest::CreateNew(first.clone()))
-            .await
-            .unwrap();
-        assert!(matches!(
-            store
-                .open_writer(OpenWriterRequest::CreateNew(first.clone()))
-                .await,
-            Err(StoreError::Exists(_))
-        ));
-        assert!(matches!(
-            store
-                .open_writer(OpenWriterRequest::Resume(id.clone()))
-                .await,
-            Err(StoreError::Busy(_))
-        ));
-        assert_eq!(writer.append_batch(&first).await.unwrap(), first.receipt());
-        assert!(
-            writer
-                .append_batch(&creation(&SessionId::fresh()))
-                .await
-                .is_err()
-        );
-        // A two-record batch cannot be split by a reader cursor.
-        let key = BatchId::fresh();
-        let rename = |title: &str| SessionRecord::Renamed(title.into());
-        let batch =
-            RecordBatch::new(id.clone(), key, 1, vec![rename("first"), rename("second")]).unwrap();
-        let receipt = writer.append_batch(&batch).await.unwrap();
-        assert_eq!((receipt.first.0.get(), receipt.last.0.get()), (2, 3));
-        let metadata = store.metadata(id.clone()).await.unwrap();
-        assert_eq!(metadata.title.as_deref(), Some("second"));
-        let mut window = ReadWindow {
-            session_id: id.clone(),
-            after_exclusive: 0,
-            through_inclusive: metadata.last_sequence,
-            max_batches: NonZeroUsize::MIN,
-        };
-        let page = store.read_page(window.clone()).await.unwrap();
-        assert_eq!(page.batches, [first]);
-        let later =
-            RecordBatch::new(id.clone(), BatchId::fresh(), 3, vec![rename("later")]).unwrap();
-        writer.append_batch(&later).await.unwrap();
-        window.after_exclusive = 2;
-        assert!(store.read_page(window.clone()).await.is_err());
-        window.after_exclusive = 1;
-        assert_eq!(
-            store.read_page(window.clone()).await.unwrap().batches,
-            std::slice::from_ref(&batch)
-        );
-        window.after_exclusive = 3;
-        assert!(store.read_page(window).await.unwrap().batches.is_empty());
-        // Retry after later writes and after reacquisition returns the original range.
-        writer.close().await.unwrap();
-        let mut resumed = store
-            .open_writer(OpenWriterRequest::Resume(id.clone()))
-            .await
-            .unwrap();
-        assert_eq!(resumed.append_batch(&batch).await.unwrap(), receipt);
-        let changed = RecordBatch::new(id.clone(), key, 1, vec![rename("changed")]).unwrap();
-        assert!(matches!(
-            resumed.append_batch(&changed).await,
-            Err(StoreError::BatchConflict(_))
-        ));
-        let stale =
-            RecordBatch::new(id.clone(), BatchId::fresh(), 1, vec![rename("stale")]).unwrap();
-        assert!(matches!(
-            resumed.append_batch(&stale).await,
-            Err(StoreError::Conflict {
-                expected: 1,
-                actual: 4
-            })
-        ));
-        assert_eq!(
-            store.metadata(id).await.unwrap().title.as_deref(),
-            Some("later")
-        );
-        resumed.close().await.unwrap();
-    }
-
     /// Verify exclusive ownership, consistent reads and idempotent writes.
     #[tokio::test]
     async fn in_ram_writer_meets_shared_contract() {
-        writer_contract(&InRamStore::new()).await;
+        crate::persistence::tests::writer_contract(&InRamStore::new()).await;
     }
 
     /// No invalid batch can reach a backend.

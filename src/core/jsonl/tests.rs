@@ -1,0 +1,294 @@
+//! Contract, recovery, disk faults and process isolation.
+use super::*;
+use std::num::NonZeroUsize;
+
+#[tokio::test]
+async fn jsonl_passes_shared_contract() {
+    let root = tempfile::tempdir().unwrap();
+    crate::persistence::tests::writer_contract(&JsonlStore::new(root.path())).await;
+}
+
+/// Create a new log and release its initial writer.
+async fn empty(store: &JsonlStore) -> SessionId {
+    let session = Session::create(Arc::new(store.clone())).await.unwrap();
+    let id = session.id();
+    session.close().await.unwrap();
+    id
+}
+
+/// Exercise the OS write error path with a read-only descriptor.
+#[tokio::test]
+async fn failed_write_never_advances_the_confirmed_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let store = JsonlStore::new(root.path());
+    let id = empty(&store).await;
+    let mut writer = store
+        .open_writer(OpenWriterRequest::Resume(id.clone()))
+        .await
+        .unwrap();
+    let rename = RecordBatch::new(
+        id.clone(),
+        BatchId::fresh(),
+        1,
+        vec![SessionRecord::Renamed("never published".into())],
+    )
+    .unwrap();
+    let read_only = File::open(&writer.path).unwrap();
+    let lease = std::mem::replace(&mut *lock(&writer.file).unwrap(), read_only);
+    assert!(matches!(
+        writer.append_batch(&rename).await,
+        Err(StoreError::Uncertain(_))
+    ));
+    *lock(&writer.file).unwrap() = lease;
+    assert_eq!(store.metadata(id.clone()).await.unwrap().title, None);
+    assert!(matches!(
+        writer.close().await,
+        Err(StoreError::Uncertain(_))
+    ));
+    let mut writer = store
+        .open_writer(OpenWriterRequest::Resume(id))
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.append_batch(&rename).await.unwrap(),
+        rename.receipt()
+    );
+    writer.close().await.unwrap();
+}
+
+/// The file must be append-only on retries. Never expose a frame before sync.
+#[tokio::test]
+async fn uncertain_writes_reconcile_or_preserve_incomplete_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let store = JsonlStore::new(root.path());
+    let id = empty(&store).await;
+    let mut writer = store
+        .open_writer(OpenWriterRequest::Resume(id.clone()))
+        .await
+        .unwrap();
+    let rename = |previous| {
+        RecordBatch::new(
+            id.clone(),
+            BatchId::fresh(),
+            previous,
+            vec![SessionRecord::Renamed("title".into())],
+        )
+        .unwrap()
+    };
+    let first = rename(1);
+    lock(&writer.slot).unwrap().fault = Some(Fault::LostAck);
+    assert!(matches!(
+        writer.append_batch(&first).await,
+        Err(StoreError::Uncertain(_))
+    ));
+    assert_eq!(
+        store
+            .metadata(id.clone())
+            .await
+            .unwrap()
+            .last_sequence
+            .0
+            .get(),
+        1
+    );
+    assert!(matches!(
+        writer.append_batch(&rename(1)).await,
+        Err(StoreError::Uncertain(_))
+    ));
+    assert_eq!(writer.append_batch(&first).await.unwrap(), first.receipt());
+    lock(&writer.slot).unwrap().fault = Some(Fault::Partial);
+    let next = rename(2);
+    assert!(matches!(
+        writer.append_batch(&next).await,
+        Err(StoreError::Uncertain(_))
+    ));
+    assert_eq!(
+        store
+            .metadata(id.clone())
+            .await
+            .unwrap()
+            .last_sequence
+            .0
+            .get(),
+        2
+    );
+    assert!(matches!(
+        writer.close().await,
+        Err(StoreError::Uncertain(_))
+    ));
+    assert!(matches!(
+        store.metadata(id.clone()).await,
+        Err(StoreError::IncompleteTail(_, _))
+    ));
+    let mut recovered = store
+        .open_writer(OpenWriterRequest::Resume(id.clone()))
+        .await
+        .unwrap();
+    recovered.append_batch(&next).await.unwrap();
+    recovered.close().await.unwrap();
+    let history = load_trajectory(&store, id.clone()).await.unwrap();
+    assert_eq!(history.batches.len(), 3);
+    let backup = fs::read_dir(root.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "partial")
+        })
+        .unwrap();
+    let line = codec::encode(&next, MAX_FRAME).unwrap();
+    assert_eq!(fs::read(backup).unwrap(), line[..line.len() / 2]);
+}
+
+/// A complete bad frame is neither ignored nor truncated, even at EOF.
+#[tokio::test]
+async fn checksum_version_sequence_and_malformed_lines_stop_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let store = JsonlStore::new(root.path());
+    let id = empty(&store).await;
+    let path = store.path(&id);
+    let original = fs::read(&path).unwrap();
+    let batch = RecordBatch::new(
+        id.clone(),
+        BatchId::fresh(),
+        1,
+        vec![SessionRecord::Renamed("abcd".into())],
+    )
+    .unwrap();
+    let valid = String::from_utf8(codec::encode(&batch, MAX_FRAME).unwrap()).unwrap();
+    let reframe = |text: String| {
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let payload = value["batch"].to_string();
+        format!(
+            "{{\"crc32\":{},\"batch\":{payload}}}\n",
+            crc32fast::hash(payload.as_bytes())
+        )
+    };
+    for suffix in [
+        "{}\n".into(),
+        valid.replace("abcd", "wxyz"),
+        reframe(valid.replace("\"schema_version\":1", "\"schema_version\":99")),
+        reframe(valid.replace(
+            "\"expected_last_sequence\":1",
+            "\"expected_last_sequence\":7",
+        )),
+    ] {
+        let damaged = [original.as_slice(), suffix.as_bytes()].concat();
+        fs::write(&path, &damaged).unwrap();
+        let result = Session::open(Arc::new(store.clone()), id.clone()).await;
+        assert!(matches!(
+            result,
+            Err(StoreError::Corrupt(_, 2) | StoreError::UnsupportedVersion(_, 2, 99))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+    }
+}
+
+/// Refuse oversized writes before touching the file. Reads have no creation side effect.
+#[tokio::test]
+async fn size_limit_and_missing_session_leave_disk_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sessions");
+    let store = JsonlStore::new(&path).with_max_batch_bytes(NonZeroUsize::new(512).unwrap());
+    assert!(matches!(
+        store.metadata(SessionId::fresh()).await,
+        Err(StoreError::Missing(_))
+    ));
+    assert!(!path.exists());
+    let id = empty(&store).await;
+    let before = fs::read(store.path(&id)).unwrap();
+    let mut writer = store
+        .open_writer(OpenWriterRequest::Resume(id.clone()))
+        .await
+        .unwrap();
+    let batch = RecordBatch::new(
+        id.clone(),
+        BatchId::fresh(),
+        1,
+        vec![SessionRecord::Renamed("x".repeat(1024))],
+    )
+    .unwrap();
+    assert!(matches!(
+        writer.append_batch(&batch).await,
+        Err(StoreError::TooLarge { .. })
+    ));
+    writer.close().await.unwrap();
+    assert_eq!(fs::read(store.path(&id)).unwrap(), before);
+}
+
+/// A genuine second test process must fail while the lease is held, then reopen
+/// the exact UUID, inspect the first turn and append a second one.
+#[tokio::test]
+async fn second_process_resumes_only_after_close() {
+    use crate::{Agent, DeepSeekClient, Message, Role};
+    if let Ok(directory) = std::env::var("OXIDE_JSONL_TEST_ROOT") {
+        let store = Arc::new(JsonlStore::new(directory));
+        let id = std::env::var("OXIDE_JSONL_TEST_ID")
+            .unwrap()
+            .parse::<SessionId>()
+            .unwrap();
+        if std::env::var("OXIDE_JSONL_TEST_PHASE").unwrap() == "busy" {
+            assert!(matches!(
+                Session::open(store.clone(), id.clone()).await,
+                Err(StoreError::Busy(_))
+            ));
+            assert!(matches!(store.metadata(id).await, Err(StoreError::Busy(_))));
+        } else {
+            let session = Session::open(store, id).await.unwrap();
+            assert_eq!(
+                session.memory().messages(),
+                [Message::new(Role::User, "first\n第一轮")]
+            );
+            let agent = Agent::builder(DeepSeekClient::new("unused"), "m")
+                .session(session)
+                .max_steps(0)
+                .build()
+                .unwrap();
+            assert!(matches!(
+                agent.run("second").await,
+                Err(crate::AgentError::MaxStepsReached(0))
+            ));
+            agent.close().await.unwrap();
+        }
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(JsonlStore::new(root.path()));
+    let session = Session::create(store.clone()).await.unwrap();
+    let id = session.id();
+    let agent = Agent::builder(DeepSeekClient::new("unused"), "m")
+        .session(session)
+        .max_steps(0)
+        .build()
+        .unwrap();
+    assert!(agent.run("first\n第一轮").await.is_err());
+    let child = |phase: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "core::jsonl::tests::second_process_resumes_only_after_close",
+            ])
+            .env("OXIDE_JSONL_TEST_ROOT", root.path())
+            .env("OXIDE_JSONL_TEST_ID", id.as_str())
+            .env("OXIDE_JSONL_TEST_PHASE", phase)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    };
+    child("busy");
+    agent.close().await.unwrap();
+    child("resume");
+    let memory = restore_memory(store.as_ref(), id).await.unwrap();
+    assert_eq!(
+        memory.messages(),
+        [
+            Message::new(Role::User, "first\n第一轮"),
+            Message::new(Role::User, "second")
+        ]
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}

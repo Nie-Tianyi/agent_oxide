@@ -219,8 +219,35 @@ repairs a missing marker if every result exists. `StoreError::Pending`
 identifies unresolved calls. Never retry tools automatically on recovery.
 
 Until context edits are tracked, avoid direct Memory writes, compaction and
-hooks that rewrite messages on this path. Existing snapshot APIs still serve
-file-backed conversations. Loomis uses in-memory sessions only in tests.
+hooks that rewrite messages on this path.
+
+### JSONL sessions
+
+For integration testing, replace the store in the example above with
+`Arc::new(agent_oxide::jsonl::JsonlStore::default())`. Each session has one
+`.agent/sessions/<uuid>.jsonl` file. Use `JsonlStore::new(directory)` for
+a custom directory. Save the UUID and use `Session::open` with a fresh store
+after restart. Keep the directory private. Prompts and tool output are plaintext.
+
+The filesystem must support hard links and file locks. A live writer owns an
+exclusive OS lock. Read through a clone of its store to see confirmed batches.
+An independent open can return `StoreError::Busy`. An append is acknowledged
+after file sync. Unix also syncs directory entries. Windows provides no
+portable directory flush guarantee. Each versioned batch has a CRC32 checksum
+and a 16 MiB limit including the newline. `with_max_batch_bytes` can lower it.
+
+If confirmation is lost, retry the identical batch with its original ID.
+A writer reopening a valid prefix saves any unterminated final fragment to a
+unique `.partial` file before truncation. A corrupt complete frame stops
+recovery. Preserve the file for diagnosis. No snapshot hook is needed.
+
+For cooperative cancellation, pass a boolean watch receiver to
+`EngineContextBuilder::cancellation`. Signal true, suspend outstanding approvals
+with `ResponseRouter::suspend`, then wait for tools and the run to finish.
+Reset the signal and resume the router before starting another run.
+Use `Agent::switch_session` only after draining old work. It replaces shared
+memory, clears pending hints and awaits the previous writer's close.
+A close error at that point leaves the new session installed.
 
 ## Defining tools
 
@@ -298,6 +325,7 @@ agent_oxide/
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
 │   │   ├── persistence/    # Session, storage contracts, replay and legacy snapshots
 │   │   ├── in_ram/         # InRamStore, the process-local reference backend
+│   │   ├── jsonl/          # JsonlStore, locked append-only session files
 │   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
 │   └── extensions/         # optional capabilities layered on the engine
 │       ├── skills/         # SkillDef, SkillRegistry, SkillTool, SkillHook

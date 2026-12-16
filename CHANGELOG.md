@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `JsonlStore` for opt-in session replay across processes with exclusive writer
+  locks, sync-before-acknowledgement, checksums and incomplete-tail recovery.
+- `Agent::switch_session`, cooperative cancellation via `EngineContextBuilder`,
+  and `ResponseRouter::suspend` and `resume`. Exhaustive matches should handle
+  `AgentError::Cancelled`, `EventKind::RunCancelled` and new storage errors.
 - Opt-in `Session`, `SessionStore`, `SessionWriter` and `InRamStore` with
   exclusive writes, retry-safe batches, fixed-window reads and recovery.
   Inspect runs with `load_trajectory` or restore engine-managed messages and

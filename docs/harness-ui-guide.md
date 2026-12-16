@@ -46,7 +46,7 @@ let agent = Agent::builder(client, "deepseek-chat")
         "deepseek-chat".into(),
     ))
     .max_steps(50)
-    .build();
+    .build()?;
 ```
 
 `AgentHook` has 11 callbacks, all default no-ops — sandbox, persistence,
@@ -122,7 +122,7 @@ if let Some(section) = registry.system_prompt_section() {
 let agent = Agent::builder(client, model)
     .tool(SkillTool::new(registry, active.clone()))
     .hook(SkillHook::new(active))
-    .build();
+    .build()?;
 ```
 
 `system_prompt_section()` renders the available-skill list (name +
@@ -151,7 +151,7 @@ let agent = register_subagents(
     parent_memory.clone(),
     model,            // fallback model for defs without `model:`
 )
-.build();
+.build()?;
 ```
 
 A single definition can be wired directly via `SubagentTool::new(client,
@@ -171,12 +171,12 @@ let shared: SharedMemory = Arc::new(RwLock::new(Memory::new()));
 let researcher = Agent::builder(client.clone(), model)
     .memory(shared.clone())
     .system_prompt("You are a researcher. Summarize findings briefly.")
-    .build();
+    .build()?;
 
 let writer = Agent::builder(client, model)
     .memory(shared.clone())
     .system_prompt("You are a writer. Turn the research into prose.")
-    .build();
+    .build()?;
 ```
 
 ### 4. A recommended full harness
@@ -213,7 +213,7 @@ let agent = register_subagents(
     memory.clone(),
     "deepseek-chat",
 )
-.build();
+.build()?;
 ```
 
 The same agent can then be exposed through any UI — which is Part II.
@@ -247,7 +247,7 @@ The events you will render:
 
 | Event | UI meaning |
 | ----- | ---------- |
-| `RunStarted { session_id, user_input }` | new turn begins |
+| `RunStarted { session_id, run_id, user_input }` | new turn begins |
 | `Token(String)` / `ReasoningToken(String)` | streaming text |
 | `ToolCallStart { id, name }` | tool name known |
 | `ToolCall` / `ToolSuccessful` / `ToolFailure` | tool lifecycle |
@@ -268,7 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let agent = Agent::builder(client, "deepseek-chat")
         .system_prompt("You are a helpful assistant.")
-        .build();
+        .build()?;
 
     let router = Arc::new(ResponseRouter::new());
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();

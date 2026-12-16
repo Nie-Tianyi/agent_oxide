@@ -156,6 +156,6 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
         if let Some(hints) = self.config.pending_hints {
             builder = builder.pending_hints(hints);
         }
-        Ok(Agent::new(builder.build()))
+        Ok(Agent::new(builder.build()?))
     }
 }

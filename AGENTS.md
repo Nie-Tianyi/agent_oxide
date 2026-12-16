@@ -13,8 +13,8 @@ This file provides guidance to Codex (claude.ai/code) when working with code in 
 ## Project overview
 
 Agent Oxide — a modular agent framework for Rust: a ReAct loop engine, LLM
-provider abstraction, tool system, and extensions (sandbox, persistence,
-skills, observability, subagents). It implements the bottom two layers of a
+provider abstraction, tool system, events, persistence, observability, and
+extensions (sandbox, skills, subagents). It implements the bottom two layers of a
 four-layer design (LLM client + agent core); UI and Harness layers are
 user-owned. Rust 2024 edition, Tokio async, MSRV 1.88.
 
@@ -86,6 +86,15 @@ LLM generations, typed returns = structured output — down to the core
   consuming crates need `agent_oxide` as a **direct** dependency. Document
   this when adding macros.
 
+### Core event delivery
+
+- Both builders return Result. A context owns one session ID and each run
+  gets a new run ID. Register synchronous observers and at most one async
+  recorder. Finish hooks precede terminal confirmation and UI delivery.
+- Core persistence still provides the opt-in JSON and Markdown snapshot hook.
+  Core observability provides the tracing adapter and shared run metrics.
+  Full message replay is scheduled for the next stage.
+
 ### Extensions ([src/extensions/](src/extensions/))
 
 - **sandbox** — 5-layer defense: `WorkspaceFs` (path sandbox) → `ShellFilter`
@@ -98,12 +107,6 @@ LLM generations, typed returns = structured output — down to the core
   tool outputs in place; MacroCompact summarises old messages via a cheap
   model over a token threshold (default 1M). Tuning constants live in
   `compact/mod.rs`.
-- **persistence** — auto-saves threads as JSON + Markdown under `.agent/`;
-  `PersistenceHook<C: LLMClient>` is provider-generic; LLM-generated thread
-  titles.
-- **observability** — `TraceStore` ring buffer + lock-free `RunMetrics`
-  atomics shared via `Arc` between agent task and UI; events also flow via
-  the `tracing` crate.
 - **skills** — `.md` files with YAML frontmatter discovered at startup;
   the framework ships `SkillTool` (LLM loads a skill) and
   `SkillHook` (injects active skills as System messages); harness wires

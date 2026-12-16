@@ -39,11 +39,12 @@ agent_oxide/
 │   │   ├── tools/          # Tool trait, ToolRegistry
 │   │   ├── memory/         # Memory (Vec<Message> buffer)
 │   │   ├── util/           # Shared workspace utilities (iso8601_now)
-│   │   └── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent
+│   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent
+│   │   ├── events/         # Session and run IDs, observers, recorder contracts
+│   │   ├── persistence/    # Conversation snapshots and PersistenceHook
+│   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
 │   └── extensions/         # optional capabilities layered on the engine
-│       ├── hooks/          # MicroCompactHook, MacroCompactHook
-│       ├── persistence/    # Save/load threads, thread naming, PersistenceHook
-│       ├── observability/  # TraceEvent, TraceStore, RunMetrics
+│       ├── compact/        # MicroCompactHook, MacroCompactHook
 │       ├── sandbox/        # WorkspaceFs, ShellFilter, SandboxHook, etc.
 │       ├── skills/         # SkillDef, SkillRegistry, ActiveSkills
 │       ├── subagent/       # SubagentTool — spawn child agents as tools
@@ -65,7 +66,7 @@ provider ───────────────────────�
     ├── tools ─────────────────── (uses ToolDef from provider)
     ├── memory ────────────────── (uses Message from provider)
     ↑
-    ├── engine ────────────────── (uses provider + tools + memory)
+    ├── engine ────────────────── (uses provider + tools + memory + events)
     │       ↑
     ├── hooks ─────────────────── (uses provider + memory + engine)
     │       ↑
@@ -92,8 +93,8 @@ provider ───────────────────────�
 | `sandbox` | `SandboxConfig` | Security policy (TOML) | `src/extensions/sandbox/config.rs` |
 | `agent-oxide-macros` | `#[tool]` | Proc macro codegen | `agent_oxide-macros/src/tool.rs` |
 | `memory` | `Memory`, `SharedMemory` | Conversation buffer | `src/core/memory/buffer.rs` |
-| `persistence` | `PersistenceConfig` | Thread storage layout | `src/extensions/persistence/store.rs` |
-| `persistence` | `PersistenceHook` | Auto-save after each run | `src/extensions/persistence/hook.rs` |
+| `persistence` | `PersistenceConfig` | Thread storage layout | `src/core/persistence/store.rs` |
+| `persistence` | `PersistenceHook` | Auto-save after each run | `src/core/persistence/hook.rs` |
 | `compact` | `MicroCompactHook` | Tool-output clearing | `src/extensions/compact/mod.rs` |
 | `compact` | `MacroCompactHook<C>` | LLM summarisation | `src/extensions/compact/mod.rs` |
 | `engine` | `Agent` | ReAct loop runner | `src/core/engine/agent.rs` |
@@ -735,7 +736,7 @@ Agent::builder(client, model)
     .hook(LoggingHook)       // Called 1st
     .hook(MetricHook)        // Called 2nd
     .hook(SandboxHook)       // Called 3rd (last line of defense)
-    .build();
+    .build()?;
 ```
 
 ### Complete Hook Example — Approval Hook
@@ -848,7 +849,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_steps(100)
         .max_retries(5)
         .streaming(true)
-        .build();
+        .build()?;
 
     // ── 5. Create Agent from context ───────────────────────────────────
     let agent = Agent::new(ctx);
@@ -876,7 +877,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //     .system_prompt("Be helpful.")
 //     .tool(MyTool)
 //     .hook(MyHook)
-//     .build()
+//     .build()?
 //
 // Is equivalent to:
 let memory = SharedMemory::default();
@@ -888,7 +889,7 @@ let registry = Arc::new(registry);
 
 let ctx = EngineContext::builder(client, memory.clone(), registry, "deepseek-chat")
     .hook(MyHook)
-    .build();
+    .build()?;
 
 let agent = Agent::new(ctx);
 ```
@@ -941,7 +942,7 @@ unparseable) — the messages remain in the conversation (tool call ID
 pairing is preserved), but the content is pruned.
 
 ```rust
-// src/extensions/hooks/compact.rs
+// src/extensions/compact/mod.rs
 pub struct MicroCompactHook {
     high_volume_tools: Vec<String>,
     keep_most_recent: usize,
@@ -1002,7 +1003,7 @@ On success, the hook checks the prefix and previous summary again under a write 
 // src/core/engine/agent.rs
 pub enum AgentEvent {
     /// Run is starting. user_input is the original user question.
-    RunStarted { user_input: String },
+    RunStarted { session_id: String, run_id: RunId, user_input: String },
 
     /// Streaming text token from the LLM. Arrives incrementally during
     /// SSE streaming — one event per token.
@@ -1522,7 +1523,7 @@ let agent = register_subagents(
     parent_memory,
     model,            // fallback model for defs without `model:`
 )
-.build();
+.build()?;
 ```
 
 A single definition can be wired directly with `SubagentTool::new` (the
@@ -1700,7 +1701,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .hook(macro_compact)
     .max_steps(100)
     .max_retries(5)
-    .build();
+    .build()?;
 
     // ── Agent ──────────────────────────────────────────────────────────
     let agent = Agent::new(ctx);
@@ -1810,7 +1811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | See how TUI renders events | [`harness-ui-guide.md`](harness-ui-guide.md) |
 | See how agent is assembled | `src/extensions/agent_kit/builder.rs` (AgentAssembler) |
 | Understand SSE streaming | `src/core/deepseek/client.rs` |
-| Understand compaction | `src/extensions/hooks/compact.rs` |
+| Understand compaction | `src/extensions/compact/mod.rs` |
 | Understand subagents | `src/extensions/subagent/tool.rs` |
 | Understand the Tool trait | `src/core/tools/tool.rs` |
 | Understand the hook lifecycle | `src/core/engine/hooks.rs` |

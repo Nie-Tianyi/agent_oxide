@@ -12,7 +12,7 @@
 //! let agent = Agent::builder(client, "deepseek-v4")
 //!     .system_prompt("You are a helpful assistant.")
 //!     .tool(calculator_tool)
-//!     .build();
+//!     .build()?;
 //!
 //! let answer = agent.run("What is 2+2?").await?;
 //! ```
@@ -30,9 +30,10 @@
 //!     .hook(macro_compact_hook)
 //!     .system_prompt("You are a coding assistant.")
 //!     .max_steps(100)
-//!     .build();
+//!     .build()?;
 //! ```
 
+use crate::events::{EventDelivery, EventObserver, EventRecorder};
 use std::sync::{Arc, RwLock};
 
 use crate::memory::{Memory, SharedMemory};
@@ -62,6 +63,8 @@ use super::hooks::AgentHook;
 /// | [`max_retries`](Self::max_retries) | `3` |
 /// | [`streaming`](Self::streaming) | `true` |
 pub struct AgentBuilder<C: LLMClient> {
+    /// Registrations passed through to the advanced builder for validation.
+    delivery: EventDelivery,
     llm: C,
     model: String,
     memory: Option<SharedMemory>,
@@ -77,6 +80,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Internal constructor — use [`Agent::builder`](crate::Agent::builder) instead.
     pub(crate) fn new(llm: C, model: String) -> Self {
         Self {
+            delivery: EventDelivery::default(),
             llm,
             model,
             memory: None,
@@ -99,7 +103,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// ```ignore
     /// let mem: SharedMemory = Arc::new(RwLock::new(Memory::new()));
-    /// let agent = Agent::builder(client, "m").memory(mem.clone()).build();
+    /// let agent = Agent::builder(client, "m").memory(mem.clone()).build()?;
     /// ```
     pub fn memory(mut self, memory: SharedMemory) -> Self {
         self.memory = Some(memory);
@@ -118,7 +122,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// let agent = Agent::builder(client, "m")
     ///     .tool(CalculatorTool)
     ///     .tool(ReadTool::new(workspace))
-    ///     .build();
+    ///     .build()?;
     /// ```
     pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
         self.tools.push(Arc::new(tool));
@@ -134,7 +138,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///     Arc::new(CalculatorTool),
     ///     Arc::new(ReadTool::new(ws)),
     /// ];
-    /// let agent = Agent::builder(client, "m").tools(tools).build();
+    /// let agent = Agent::builder(client, "m").tools(tools).build()?;
     /// ```
     pub fn tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
         self.tools.extend(tools);
@@ -165,7 +169,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// ```ignore
     /// let agent = Agent::builder(client, "m")
     ///     .system_prompt("You are a helpful coding assistant.")
-    ///     .build();
+    ///     .build()?;
     /// ```
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
@@ -193,74 +197,56 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Enable or disable SSE streaming (default: `true`).
     ///
     /// When enabled the agent uses `LLMClient::stream()` and emits
-    /// [`AgentEvent::Token`] and [`AgentEvent::ToolCall`] events
+    /// [`crate::AgentEvent::Token`] and [`crate::AgentEvent::ToolCall`] events
     /// in real time via [`Agent::run_with_events`].  When disabled it uses
-    /// `LLMClient::generate()` and emits a single [`AgentEvent::Token`]
+    /// `LLMClient::generate()` and emits a single [`crate::AgentEvent::Token`]
     /// with the full response.
     pub fn streaming(mut self, streaming: bool) -> Self {
         self.streaming = streaming;
         self
     }
 
+    /// Add a short synchronous observer in registration order.
+    pub fn observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
+        self.delivery.observers.push(observer);
+        self
+    }
+
+    /// Install one reliable recorder. Duplicate registrations fail at build time.
+    pub fn recorder(mut self, recorder: Arc<dyn EventRecorder>) -> Self {
+        self.delivery.recorders.push(recorder);
+        self
+    }
+
     /// Consume the builder and produce a fully-wired [`Agent`].
     ///
-    /// # What this does
-    ///
-    /// 1. **Memory**: If no [`SharedMemory`] was provided via
-    ///    [`memory`](Self::memory), a fresh `Memory::new()` is created
-    ///    and wrapped in `Arc<RwLock<_>>`.
-    /// 2. **System prompt**: If [`system_prompt`](Self::system_prompt) was
-    ///    set, it is pushed into memory as a `Role::System` message.
-    /// 3. **Tools**: All registered tools are collected into a
-    ///    [`ToolRegistry`] and wrapped in `Arc`.
-    /// 4. **Context**: An [`EngineContext`] is built via
-    ///    [`EngineContextBuilder`] with all configured settings.
-    /// 5. **Agent**: `Agent::new(ctx)` is returned.
-    pub fn build(self) -> Agent<C> {
-        // Step 1: resolve memory
+    /// # Errors
+    /// Configuration and lock errors are reported before seeding the prompt.
+    pub fn build(self) -> Result<Agent<C>, crate::AgentError> {
+        // Resolve memory and tools without mutating caller-owned history.
         let memory = self
             .memory
             .unwrap_or_else(|| Arc::new(RwLock::new(Memory::new())));
-
-        // Step 2: seed system prompt
-        if let Some(ref prompt) = self.system_prompt {
-            match memory.write() {
-                Ok(mut mem) => mem.push(Message::new(Role::System, prompt.clone())),
-                // A poisoned lock here means the caller passed in an
-                // already-poisoned memory — fail loudly in the log rather
-                // than panicking; every run() will surface the same
-                // condition as AgentError::Memory.
-                Err(_) => {
-                    tracing::error!("memory lock poisoned at build time — system prompt not seeded")
-                }
-            }
-        }
-
-        // Step 3: build tool registry
-        tracing::debug!(
-            model = %self.model,
-            tool_count = self.tools.len(),
-            max_steps = self.max_steps,
-            max_retries = self.max_retries,
-            streaming = self.streaming,
-            "agent built",
-        );
         let mut registry = ToolRegistry::new();
         for tool in self.tools {
             registry.register(tool);
         }
-        let tools = Arc::new(registry);
-
-        // Step 4: delegate to EngineContextBuilder
-        let ctx = EngineContext::builder(self.llm, memory, tools, self.model)
+        // Both builder paths validate before any prompt is inserted.
+        let context = EngineContext::builder(self.llm, memory, Arc::new(registry), self.model)
             .hooks(self.hooks)
             .max_steps(self.max_steps)
             .max_retries(self.max_retries)
             .streaming(self.streaming)
-            .build();
-
-        // Step 5: wrap in Agent
-        Agent::new(ctx)
+            .delivery(self.delivery)
+            .build()?;
+        if let Some(prompt) = self.system_prompt {
+            context
+                .memory
+                .write()
+                .map_err(|_| crate::AgentError::Memory("memory lock poisoned".into()))?
+                .push(Message::new(Role::System, prompt));
+        }
+        Ok(Agent::new(context))
     }
 }
 
@@ -332,7 +318,7 @@ mod tests {
 
     #[test]
     fn minimal_builder_produces_valid_agent() {
-        let agent = Agent::builder(MockClient, "test-model").build();
+        let agent = Agent::builder(MockClient, "test-model").build().unwrap();
         assert_eq!(agent.model(), "test-model");
         assert_eq!(agent.max_steps(), 50);
         assert!(agent.streaming());
@@ -350,7 +336,8 @@ mod tests {
     fn system_prompt_is_pushed_to_memory() {
         let agent = Agent::builder(MockClient, "m")
             .system_prompt("You are a test bot.")
-            .build();
+            .build()
+            .unwrap();
         let mem = agent.memory().read().expect("memory lock poisoned");
         assert_eq!(mem.len(), 1);
         assert_eq!(mem.messages()[0].role, Role::System);
@@ -371,7 +358,8 @@ mod tests {
             .tool(MockTool::new("mock_tool"))
             .hook(Record(1, log.clone()))
             .hook(Record(2, log.clone()))
-            .build();
+            .build()
+            .unwrap();
         assert!(matches!(
             agent.run("go").await,
             Err(crate::engine::AgentError::Provider(
@@ -386,7 +374,8 @@ mod tests {
         let agent = Agent::builder(MockClient, "m")
             .max_steps(10)
             .streaming(false)
-            .build();
+            .build()
+            .unwrap();
         assert_eq!(agent.max_steps(), 10);
         assert!(!agent.streaming());
     }
@@ -398,7 +387,10 @@ mod tests {
             .expect("memory lock poisoned")
             .push(Message::new(Role::User, "hello"));
 
-        let agent = Agent::builder(MockClient, "m").memory(mem.clone()).build();
+        let agent = Agent::builder(MockClient, "m")
+            .memory(mem.clone())
+            .build()
+            .unwrap();
 
         assert!(std::ptr::eq(Arc::as_ptr(agent.memory()), Arc::as_ptr(&mem)));
         assert_eq!(
@@ -417,7 +409,8 @@ mod tests {
         let agent = Agent::builder(MockClient, "m")
             .memory(mem.clone())
             .system_prompt("SYSTEM PROMPT")
-            .build();
+            .build()
+            .unwrap();
 
         let messages = agent.memory().read().expect("memory lock poisoned");
         assert_eq!(messages.len(), 2);

@@ -459,7 +459,8 @@ mod tests {
             memory,
             "parent-model",
         )
-        .build();
+        .build()
+        .unwrap();
         agent.run("list").await.unwrap_err();
         let mut names = calls.lock().unwrap();
         names.sort();

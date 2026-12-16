@@ -110,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Build the agent: client + model name.
     let agent = Agent::builder(client, "deepseek-chat")
         .system_prompt("You are a helpful assistant. Keep answers short.")
-        .build();
+        .build()?;
 
     // 3. Run it with a question.  This is async — .await it.
     let answer = agent.run("What is Rust's ownership model in one sentence?").await?;
@@ -147,7 +147,7 @@ Step 1: DeepSeekClient::from_env()
 
 Step 2: Agent::builder(client, "deepseek-chat")
         .system_prompt("...")
-        .build()
+        .build()?
         ┌──────────────────────────────────┐
         │  Creates an empty Memory buffer  │
         │  Pushes system prompt into it    │
@@ -275,7 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = Agent::builder(client, "deepseek-chat")
         .system_prompt("You are a math assistant. Use the calculator tool for any math problem.")
         .tool(CalculatorTool)   // <-- Register the tool!
-        .build();
+        .build()?;
 
     let answer = agent.run("What is 15 * 7 + 3?").await?;
     println!("Answer: {}", answer);
@@ -499,7 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .system_prompt("You are a coding assistant. Use the read tool to inspect files.")
         .tool(CalculatorTool)
         .tool(ReadTool::new(workspace))  // <-- Agent can now read files!
-        .build();
+        .build()?;
 
     let answer = agent
         .run("Read Cargo.toml and tell me what dependencies this project has.")
@@ -558,7 +558,7 @@ let agent = Agent::builder(client, "deepseek-chat")
     .system_prompt("...")
     .tool(CalculatorTool)
     .hook(LoggingHook)  // <-- Watch everything!
-    .build();
+    .build()?;
 ```
 
 ### Events: Streaming Real-Time Output
@@ -765,7 +765,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tool(CalculatorTool)
         .tool(ReadTool::new(workspace.clone()))
         .tool(TodoTool::new(todo_path))
-        .build();
+        .build()?;
 
     // Streaming events for real-time output
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();

@@ -10,7 +10,7 @@
 //! let agent = Agent::builder(client, model)
 //!     .tool(ShellTool::from_config(workspace_root, &sandbox_config))
 //!     .hook(SandboxHook::new(...))
-//!     .build();
+//!     .build()?;
 //! ```
 
 use std::path::PathBuf;

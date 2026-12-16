@@ -14,11 +14,11 @@ hooks, UI channel, persistence or tracing subscriber is installed. The tool
 case runs two plain generations with one synchronous mock tool between them.
 Intervals are Criterion estimates in microseconds per iteration.
 
-| Scenario | PR 0 estimate | PR 0 interval |
-| --- | ---: | ---: |
-| Plain | 1.7193 | 1.6982–1.7518 |
-| Stream | 1.3976 | 1.3882–1.4133 |
-| Tool | 5.5683 | 5.5411–5.6004 |
+| Scenario | PR 0 estimate | PR 0 interval | PR 1 estimate | PR 1 interval | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 1.7193 | 1.6982–1.7518 | 1.7139 | 1.7043–1.7251 | −0.31% |
+| Stream | 1.3976 | 1.3882–1.4133 | 1.4231 | 1.4165–1.4302 | +1.82% |
+| Tool | 5.5683 | 5.5411–5.6004 | 5.7316 | 5.6972–5.7725 | +2.93% |
 
 ## Behavior at PR 0
 
@@ -35,3 +35,18 @@ Intervals are Criterion estimates in microseconds per iteration.
 - A retry increments attempts after backoff. The hook counts usage once and
   infers stop from a text-only response even when the provider truncated it.
   PR 5 will use actual finish metadata and one-based attempts.
+
+## PR 1 comparison
+
+The final measurements use uuid 1.26.1 on the same machine and command.
+Percentages compare the two point estimates directly. These small local
+samples include scheduler noise and do not predict network latency. Each
+invocation now allocates a run UUID. Without consumers the engine skips
+event construction, batch IDs and dispatch. Without hooks it also skips the
+finish-hook copy of the answer.
+
+The gated test now requires the result to wait for finish hooks. Tests inject
+commit failures at start, step and finish, reject mismatched receipts and
+isolate observer panics. The four subscription combinations left an empty
+working directory unchanged. The recorder in these tests is a local stub.
+Durable message history and replay remain outside this stage.

@@ -191,7 +191,8 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
         let memory: SharedMemory = std::sync::Arc::new(std::sync::RwLock::new(Memory::new()));
         let ctx = EngineContext::builder(client.clone(), memory, Arc::clone(&registry), model)
             .max_steps(max_iterations)
-            .build();
+            .build()
+            .map_err(GenerationError::Run)?;
         let agent = Agent::new(ctx);
 
         // Seed the system prompt before the first user turn.

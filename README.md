@@ -6,8 +6,8 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 A modular agent framework for Rust — a ReAct loop engine, an LLM provider
-abstraction, a tool system, and a rich set of extensions (sandbox,
-persistence, skills, observability, subagents).
+abstraction, tools, lifecycle events, persistence and observability.
+Extensions include sandbox, skills, compaction and subagents.
 
 > **Architecture:** Agent Oxide realizes a four-layer design for the Agenty
 > project — top to bottom: **(UI)** TUI / GUI / CLI / WebUI; **(Harness)**
@@ -34,6 +34,9 @@ agent_oxide = "0.9.0"
 
 ## Quick start
 
+This example uses the development branch. With the published 0.9.0 release,
+use `.build()` without the question mark.
+
 ```rust,no_run
 use agent_oxide::prelude::*;
 
@@ -43,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let agent = Agent::builder(client, "deepseek-chat")
         .system_prompt("You are a helpful assistant.")
-        .build();
+        .build()?;
 
     let answer = agent.run("What is 2+2?").await?;
     println!("{answer}");
@@ -137,6 +140,7 @@ Every feature is a module of `agent_oxide`:
 | `deepseek` | DeepSeek API client |
 | `memory` | Conversation memory buffer |
 | `tools` | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
+| `events` | Run identities, lifecycle observers and commit receipts |
 | `engine` | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 | `util` | Shared utilities (`iso8601_now`) |
 | `agent_kit` | NOOA — NVIDIA OO Agents-style ergonomics (`#[derive(Agent)]`) |
@@ -146,6 +150,25 @@ Every feature is a module of `agent_oxide`:
 | `sandbox` | 5-layer security sandbox |
 | `skills` | Skill discovery, registry, `SkillTool` + `SkillHook` |
 | `subagent` | Spawn child agents as tools |
+
+## Lifecycle events on the development branch
+
+Both builders return `Result`. Use `.build()?` to propagate configuration
+errors. Register observers with `.observer(Arc::new(observer))` and at most
+one recorder with `.recorder(Arc::new(recorder))`. The default configuration
+opens no storage and starts no event worker.
+
+Each agent has a session UUID. Each invocation gets a fresh run UUID exposed
+by `AgentEvent::RunStarted`. The recorder confirms run start, each logical
+step start and run finish before synchronous observers receive them. Finish
+hooks run before terminal confirmation. A failed commit returns
+`AgentError::Record` and the UI receives `RunFailed` followed by `Done`.
+Dropping a run future may skip cleanup. Resolve uncertain commits before
+reusing the context.
+
+These lifecycle events omit message bodies and tool results. Keep using the
+existing snapshot API for conversation files. See the
+[baseline report](docs/core-events-baseline.md) for coverage and timing.
 
 ## Defining tools
 
@@ -219,13 +242,14 @@ agent_oxide/
 │   │   ├── tools/          # Tool trait, ToolRegistry, ProgressStream
 │   │   ├── memory/         # Memory buffer, PendingHints
 │   │   ├── util/           # Shared utilities (iso8601_now)
-│   │   └── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent, ResponseRouter
+│   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent, ResponseRouter
+│   │   ├── events/         # Session and run IDs, observers, recorder contracts
+│   │   ├── persistence/    # Conversation snapshots and PersistenceHook
+│   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
 │   └── extensions/         # optional capabilities layered on the engine
 │       ├── skills/         # SkillDef, SkillRegistry, SkillTool, SkillHook
 │       ├── compact/        # MicroCompactHook + MacroCompactHook
-│       ├── persistence/    # Conversation persistence — save/load threads, PersistenceHook
 │       ├── subagent/       # SubagentTool — spawn child agents as tools
-│       ├── observability/  # TraceEvent, TraceStore, RunMetrics — full-chain tracing
 │       ├── sandbox/        # Sandbox runtime — WorkspaceFs, ShellFilter, SandboxHook, ShellTool, ShellRunner
 │       └── agent_kit/      # NOOA — NVIDIA OO Agents-style ergonomics
 ├── examples/               # NOOA examples (feedback / inventory / note-taking) + full_stack_agent (core API)
@@ -253,7 +277,7 @@ provider (no internal deps)   util (no internal deps)   skills (no internal deps
     ├── tools ─────── (uses provider)
     ├── memory ────── (uses provider)
     ↑
-    └── engine ────── (uses provider + tools + memory)
+    └── engine ────── (uses provider + tools + memory + events)
             ↑
 hooks ─────────────── (uses provider + memory + engine + util)
 persistence ───────── (uses provider + engine + memory + deepseek + util)
@@ -325,7 +349,7 @@ Single `mpsc::unbounded_channel`. Variants:
 
 | Event | When |
 | ----- | ---- |
-| `RunStarted { session_id, user_input }` | New task begins |
+| `RunStarted { session_id, run_id, user_input }` | New task begins |
 | `Token(String)` / `ReasoningToken(String)` | LLM output streaming |
 | `ToolCallStart { id, name }` | Tool name known before args |
 | `ToolCall { id, name, arguments, origin }` | Before tool execution |

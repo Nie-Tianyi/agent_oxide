@@ -4,11 +4,12 @@ use crate::memory::{PendingHints, SharedMemory};
 use crate::provider::LLMClient;
 use crate::tools::ToolRegistry;
 
-use super::hooks::AgentHook;
+use super::{AgentError, hooks::AgentHook};
+use crate::events::{EventDelivery, EventObserver, EventRecorder, SessionId};
 
-/// Configuration and dependencies for an [`Agent`](crate::Agent).
+/// Configuration and dependencies for an [`Agent`](struct@crate::Agent).
 ///
-/// All fields are public for direct construction by advanced users.
+/// Use the builder to validate event delivery before constructing an agent.
 /// Most users should prefer the builder API via [`EngineContext::builder`]
 /// or the even simpler [`Agent::builder`](crate::Agent::builder).
 ///
@@ -18,6 +19,10 @@ use super::hooks::AgentHook;
 /// and [`MacroCompactHook`](crate::compact::MacroCompactHook) via
 /// [`hooks()`](Self::hooks).
 pub struct EngineContext<C: LLMClient> {
+    /// Stable identity shared by all invocations of this context.
+    pub(crate) session_id: SessionId,
+    /// Validated observers and optional recorder.
+    pub(crate) delivery: EventDelivery,
     /// LLM provider implementation.
     pub llm: C,
     /// Shared conversation memory.
@@ -58,7 +63,7 @@ impl<C: LLMClient> EngineContext<C> {
     /// let ctx = EngineContext::builder(client, memory, registry, "deepseek-v4")
     ///     .hook(my_hook)
     ///     .max_steps(100)
-    ///     .build();
+    ///     .build()?;
     /// let agent = Agent::new(ctx);
     /// ```
     pub fn builder(
@@ -69,6 +74,8 @@ impl<C: LLMClient> EngineContext<C> {
     ) -> EngineContextBuilder<C> {
         EngineContextBuilder {
             inner: EngineContext {
+                session_id: SessionId::fresh(),
+                delivery: EventDelivery::default(),
                 llm,
                 memory,
                 tools,
@@ -135,8 +142,35 @@ impl<C: LLMClient> EngineContextBuilder<C> {
         self
     }
 
-    /// Consume the builder and produce an [`EngineContext`].
-    pub fn build(self) -> EngineContext<C> {
-        self.inner
+    /// Add a short synchronous observer in registration order.
+    pub fn observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
+        self.inner.delivery.observers.push(observer);
+        self
+    }
+
+    /// Install one reliable recorder. Duplicate registrations fail at build time.
+    pub fn recorder(mut self, recorder: Arc<dyn EventRecorder>) -> Self {
+        self.inner.delivery.recorders.push(recorder);
+        self
+    }
+
+    /// Transfer registrations collected by the simple builder.
+    pub(super) fn delivery(mut self, delivery: EventDelivery) -> Self {
+        self.inner.delivery = delivery;
+        self
+    }
+
+    /// Validate configuration without starting workers or opening storage.
+    ///
+    /// # Errors
+    /// Reject multiple recorders and previously poisoned shared memory.
+    pub fn build(self) -> Result<EngineContext<C>, AgentError> {
+        if self.inner.delivery.recorders.len() > 1 {
+            return Err(AgentError::DuplicateRecorder);
+        }
+        if self.inner.memory.is_poisoned() {
+            return Err(AgentError::Memory("memory lock poisoned".into()));
+        }
+        Ok(self.inner)
     }
 }

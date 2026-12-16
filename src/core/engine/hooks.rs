@@ -40,7 +40,8 @@ pub trait AgentHook: Send + Sync {
     /// Called when a new user input begins a full task run.
     async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {}
 
-    /// Called after RunCompleted or RunFailed and before Done.
+    /// Called after the loop returns, before terminal recording and UI delivery.
+    /// A later recording failure can still change the result seen by the caller.
     /// Aborting the task can interrupt this callback or skip cleanup.
     ///
     /// The [`RunOutcome`] discriminates the three cases.  This is the single

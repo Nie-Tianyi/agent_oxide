@@ -215,7 +215,7 @@ const RESERVED_DOS_NAMES: &[&str] = &[
 /// - Everything else (letters, digits, CJK, spaces, most punctuation) passes through.
 ///
 /// Additionally:
-/// - The result is truncated to [`MAX_THREAD_NAME_CHARS`] at a `char` boundary.
+/// - The result is truncated to `MAX_THREAD_NAME_CHARS` at a `char` boundary.
 /// - Consecutive `_` and spaces are collapsed into a single `_`.
 /// - Leading / trailing `.`, ` `, and `_` are trimmed.
 /// - Windows reserved DOS names (`CON`, `PRN`, …) get a trailing `_` appended.

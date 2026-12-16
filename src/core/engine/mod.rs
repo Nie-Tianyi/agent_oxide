@@ -10,7 +10,7 @@
 //! let agent = Agent::builder(client, "deepseek-v4")
 //!     .system_prompt("You are a helpful assistant.")
 //!     .tool(calculator_tool)
-//!     .build();
+//!     .build()?;
 //!
 //! let answer = agent.run("What is 2+2?").await?;
 //! ```

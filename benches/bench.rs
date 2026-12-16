@@ -160,6 +160,7 @@ fn unsubscribed_runs(criterion: &mut Criterion) {
                         builder
                     }
                     .build()
+                    .unwrap()
                 },
                 |agent| runtime.block_on(agent.run("hello")).unwrap(),
                 criterion::BatchSize::PerIteration,

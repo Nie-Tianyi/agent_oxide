@@ -1,4 +1,4 @@
-//! Observability crate for the Agent Oxide framework.
+//! Opt-in tracing and run metrics for the engine.
 //!
 //! Provides:
 //!

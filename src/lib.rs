@@ -1,10 +1,10 @@
 //! # Agent Oxide
 //!
 //! A modular agent framework for Rust — ReAct loop engine, LLM provider
-//! abstraction, tool system, and a rich set of extensions (sandbox,
-//! persistence, skills, observability, subagents).
+//! abstraction, tool system, lifecycle events, persistence and observability.
+//! Extensions include sandbox, skills, compaction and subagents.
 //!
-//! Everything lives in one crate; the [`proc_macro`] companion
+//! Everything lives in one crate; the `proc_macro` companion
 //! `agent-oxide-macros` supplies `#[derive(Agent)]`, `#[agent_impl]`, and
 //! `#[tool]`:
 //!
@@ -24,7 +24,7 @@
 //!
 //! let agent = Agent::builder(client, "deepseek-chat")
 //!     .system_prompt("You are a helpful assistant.")
-//!     .build();
+//!     .build()?;
 //!
 //! let answer = agent.run("What is 2+2?").await?;
 //! println!("{answer}");
@@ -44,6 +44,7 @@
 //! | [`deepseek`] | DeepSeek API client |
 //! | [`memory`] | Conversation memory buffer |
 //! | [`tools`] | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
+//! | [`events`] | Lifecycle facts, observers and recorders |
 //! | [`engine`] | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 //! | [`util`] | Shared utilities (`iso8601_now`) |
 //! | [`agent_kit`] | NVIDIA OO Agents-style ergonomics |
@@ -59,6 +60,12 @@
 // ── Core modules (engine layer, src/core/) ─────────────────────────────────────
 
 pub mod core;
+/// Typed engine lifecycle events and delivery contracts.
+pub use core::events;
+/// Full-chain tracing — `TraceEvent`, `TraceStore`, `RunMetrics`.
+pub use core::observability;
+/// Conversation persistence — save/load threads.
+pub use core::persistence;
 
 /// LLM provider abstraction — `LLMClient` trait and shared types.
 pub use core::provider;
@@ -105,10 +112,6 @@ pub use extensions::agent_kit;
 
 /// Compaction hooks — micro (tool-output clearing) / macro (LLM summarisation).
 pub use extensions::compact;
-/// Full-chain tracing — `TraceEvent`, `TraceStore`, `RunMetrics`.
-pub use extensions::observability;
-/// Conversation persistence — save/load threads.
-pub use extensions::persistence;
 /// 5-layer security sandbox — `WorkspaceFs`, `ShellFilter`, `SandboxHook`, …
 pub use extensions::sandbox;
 /// Skill definitions, discovery, registry, `SkillTool` + `SkillHook`.
@@ -132,7 +135,7 @@ pub use serde_json;
 pub mod prelude {
     pub use crate::{
         Agent, AgentBuilder, AgentHook, DeepSeekClient, LLMClient, Memory, Message, Role,
-        SharedMemory, Tool, ToolRegistry, agent_impl, agent_kit, compact, deepseek, engine, memory,
-        observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
+        SharedMemory, Tool, ToolRegistry, agent_impl, agent_kit, compact, deepseek, engine, events,
+        memory, observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
     };
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 /// A single observable event in the agent lifecycle.
 ///
 /// Each variant carries the data available at that point in time.
-/// Timing data is captured by the caller (e.g. [`ObservabilityHook`])
+/// Timing data is captured by the caller (e.g. [`super::ObservabilityHook`])
 /// before the event is emitted.
 #[derive(Debug, Clone)]
 pub enum TraceEvent {
@@ -106,7 +106,7 @@ pub enum TraceEvent {
 
     /// A tool call was rejected by a hook (e.g., SandboxHook).
     ///
-    /// Emitted from [`crate::observability::ObservabilityHook::on_tool_rejected`]
+    /// Emitted from [`crate::AgentHook::on_tool_rejected`]
     /// when a hook *later in the chain* rejects the call — hooks that
     /// rejected the call themselves audit their own decision.
     ToolCallRejected {

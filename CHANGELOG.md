@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Core lifecycle events, UUID session and run identities, ordered observers
+  and an optional recorder with asynchronous commit acknowledgements.
+
+### Changed
+
+- **Breaking** Both engine builders return `Result`. Use `.build()?` and
+  construct contexts through the builder. `AgentEvent::RunStarted` adds
+  `run_id`. Hooks now receive the context's session UUID.
+- **Breaking** Persistence and observability moved from `extensions` to
+  `core`. Their crate-root imports remain available.
+- Finish hooks and terminal recording precede UI success or failure. A
+  failed commit stops the run. Normal completion emits `Done` last.
+
 ## [0.9.0] - 2026-12-15
 
 This is the first crates.io release after 0.7.0. See the

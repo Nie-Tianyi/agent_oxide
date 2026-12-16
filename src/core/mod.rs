@@ -2,7 +2,10 @@
 
 pub mod deepseek;
 pub mod engine;
+pub mod events;
 pub mod memory;
+pub mod observability;
+pub mod persistence;
 pub mod provider;
 pub mod tools;
 pub mod util;

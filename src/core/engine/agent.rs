@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::events::{EventKind, RecordError, RunId, SessionId};
 use crate::memory::SharedMemory;
 use crate::provider::{
     CompletionRequest, FinishReason, LLMClient, Message, ProviderError, ReasoningEffort, Role,
@@ -30,6 +31,12 @@ use super::hooks::AgentHook;
 /// trace to the root cause via [`std::error::Error::source`].
 #[derive(Debug, Error)]
 pub enum AgentError {
+    /// A context must have at most one reliable recorder.
+    #[error("multiple event recorders configured")]
+    DuplicateRecorder,
+    /// Execution stopped at an unconfirmed lifecycle transition.
+    #[error(transparent)]
+    Record(#[from] RecordError),
     /// The LLM provider call failed.
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),
@@ -201,7 +208,9 @@ pub enum RunOutcome {
 pub enum AgentEvent {
     /// An agent run has started — the TUI should enter "streaming" mode.
     RunStarted {
-        /// Opaque session identifier (currently `"default"`).
+        /// Identity of this invocation.
+        run_id: RunId,
+        /// Stable session identifier shared with hooks.
         session_id: String,
         /// The user input that triggered this run.
         user_input: String,
@@ -269,7 +278,7 @@ pub enum AgentEvent {
     /// Emitted before [`Done`](AgentEvent::Done).
     Cancelled,
     /// The agent has finished the current run — reset streaming state.
-    /// Always the final event, regardless of success, failure, or cancellation.
+    /// Final event on normal return. Dropping the run future can skip delivery.
     Done,
 }
 
@@ -301,7 +310,7 @@ impl<C: LLMClient> Agent<C> {
     /// | `max_steps` | `50` |
     /// | `max_retries` | `3` |
     /// | `streaming` | `true` |
-    /// | Compaction | Off — opt in via `.with_micro_compact()` / `.with_macro_compact()` |
+    /// | Compaction | Off — register compaction hooks explicitly |
     ///
     /// # Example
     ///
@@ -309,7 +318,7 @@ impl<C: LLMClient> Agent<C> {
     /// let agent = Agent::builder(client, "deepseek-v4")
     ///     .system_prompt("You are a helpful assistant.")
     ///     .tool(calculator_tool)
-    ///     .build();
+    ///     .build()?;
     ///
     /// let answer = agent.run("2+2=?").await?;
     /// ```
@@ -356,11 +365,18 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        let result = match self.begin_run(user_input, &tx).await {
+        // Keep identity local to the invocation even if futures interleave.
+        let run_id = RunId::fresh();
+        let result = match self.begin_run(run_id, user_input, &tx).await {
             Err(err) => Err(err),
-            Ok(()) => self.run_loop(&tx).await,
+            Ok(()) => self.run_loop(run_id, &tx).await,
         };
-        self.finish_run(result, &tx).await
+        self.finish_run(run_id, result, &tx).await
+    }
+
+    /// Borrow the stable session identity used for all lifecycle callbacks.
+    pub fn session_id(&self) -> &SessionId {
+        &self.ctx.session_id
     }
 
     pub fn streaming(&self) -> bool {
@@ -408,16 +424,25 @@ impl<C: LLMClient> Agent<C> {
     /// Begin a run: notify hooks, emit RunStarted, push user message.
     async fn begin_run(
         &self,
+        run_id: RunId,
         user_input: &str,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         for hook in &self.ctx.hooks {
-            hook.on_run_start("default", user_input, &self.ctx.memory)
+            hook.on_run_start(self.session_id().as_str(), user_input, &self.ctx.memory)
                 .await;
+        }
+        // Pair start and finish hooks even when initial confirmation fails.
+        if self.ctx.delivery.enabled() {
+            self.ctx
+                .delivery
+                .publish(self.session_id(), run_id, EventKind::RunStarted)
+                .await?;
         }
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::RunStarted {
-                session_id: "default".into(),
+                session_id: self.session_id().as_str().into(),
+                run_id,
                 user_input: user_input.to_string(),
             });
         }
@@ -425,7 +450,7 @@ impl<C: LLMClient> Agent<C> {
             .push(Message::new(Role::User, user_input));
         tracing::debug!(
             model = %self.ctx.model,
-            input = %user_input.chars().take(200).collect::<String>(),
+            %run_id, input_bytes=user_input.len(),
             "agent run started",
         );
         Ok(())
@@ -435,55 +460,71 @@ impl<C: LLMClient> Agent<C> {
     /// context vector for the LLM call.
     async fn prepare_llm_call(&self, steps: usize) -> Result<Vec<Message>, AgentError> {
         for hook in &self.ctx.hooks {
-            hook.on_step_start("default", steps, self.ctx.max_steps);
+            hook.on_step_start(self.session_id().as_str(), steps, self.ctx.max_steps);
         }
         for hook in &self.ctx.hooks {
-            hook.on_llm_start("default", &self.ctx.memory).await;
+            hook.on_llm_start(self.session_id().as_str(), &self.ctx.memory)
+                .await;
         }
         Ok(self.lock_memory_read()?.to_context_vec())
     }
 
-    /// Report the outcome, await finish hooks in registration order, then
-    /// emit [`AgentEvent::Done`].  A consumer waiting for `Done` can therefore
-    /// rely on persistence hooks having returned.
-    ///
-    /// The caller must release all memory guards first.  Finish hooks may
-    /// read the conversation, including the final assistant message.
+    /// Await finish hooks before confirming the terminal fact and reporting to UI.
+    /// A failed commit forbids further writes. Dropping this future may skip Done.
     async fn finish_run(
         &self,
+        run_id: RunId,
         result: Result<String, AgentError>,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        let outcome = match &result {
-            Ok(answer) => {
-                if let Some(tx) = tx {
-                    let _ = tx.send(AgentEvent::RunCompleted {
-                        answer: answer.clone(),
-                    });
-                }
-                RunOutcome::Success {
+        // Hooks observe the execution outcome before any terminal storage error.
+        if !self.ctx.hooks.is_empty() {
+            let outcome = match &result {
+                Ok(answer) => RunOutcome::Success {
                     answer: answer.clone(),
-                }
+                },
+                Err(error) => RunOutcome::Error {
+                    error: error.to_string(),
+                },
+            };
+            for hook in &self.ctx.hooks {
+                hook.on_run_finish(self.session_id().as_str(), &outcome, &self.ctx.memory)
+                    .await;
             }
-            Err(err) => {
-                tracing::error!(error = %err, "agent run failed");
-                let error = err.to_string();
-                if let Some(tx) = tx {
-                    let _ = tx.send(AgentEvent::RunFailed {
-                        error: error.clone(),
-                    });
-                }
-                RunOutcome::Error { error }
+        }
+        // Never submit a second batch after an uncertain or failed commit.
+        let confirmed =
+            if !self.ctx.delivery.enabled() || matches!(result, Err(AgentError::Record(_))) {
+                result
+            } else {
+                self.ctx
+                    .delivery
+                    .publish(
+                        self.session_id(),
+                        run_id,
+                        EventKind::RunFinished {
+                            succeeded: result.is_ok(),
+                        },
+                    )
+                    .await
+                    .map_err(AgentError::from)
+                    .and(result)
+            };
+        if let Some(sender) = tx {
+            // A disconnected UI cannot revoke a confirmed run.
+            let terminal = match &confirmed {
+                Ok(answer) => AgentEvent::RunCompleted {
+                    answer: answer.clone(),
+                },
+                Err(error) => AgentEvent::RunFailed {
+                    error: error.to_string(),
+                },
+            };
+            if sender.send(terminal).is_err() || sender.send(AgentEvent::Done).is_err() {
+                tracing::debug!(%run_id,"run event receiver disconnected");
             }
-        };
-        for hook in &self.ctx.hooks {
-            hook.on_run_finish("default", &outcome, &self.ctx.memory)
-                .await;
         }
-        if let Some(tx) = tx {
-            let _ = tx.send(AgentEvent::Done);
-        }
-        result
+        confirmed
     }
 
     /// Execute all tool calls from an assistant message.
@@ -533,7 +574,7 @@ impl<C: LLMClient> Agent<C> {
 
         'calls: for tc in tool_calls {
             for (j, hook) in self.ctx.hooks.iter().enumerate() {
-                if let Err(e) = hook.before_tool_call("default", tc) {
+                if let Err(e) = hook.before_tool_call(self.session_id().as_str(), tc) {
                     // Blocked — write rejection to memory + emit event immediately.
                     tracing::warn!(
                         tool = %tc.function.name,
@@ -559,7 +600,7 @@ impl<C: LLMClient> Agent<C> {
                     // the call and need no callback.
                     let reason = e.to_string();
                     for hook in &self.ctx.hooks[..j] {
-                        hook.on_tool_rejected("default", tc, &reason);
+                        hook.on_tool_rejected(self.session_id().as_str(), tc, &reason);
                     }
                     continue 'calls;
                 }
@@ -579,8 +620,8 @@ impl<C: LLMClient> Agent<C> {
         for (tc, result) in ready.into_iter().zip(results) {
             for hook in &self.ctx.hooks {
                 match &result {
-                    Ok(output) => hook.after_tool_call("default", tc, output),
-                    Err(error) => hook.on_tool_failed("default", tc, error),
+                    Ok(output) => hook.after_tool_call(self.session_id().as_str(), tc, output),
+                    Err(error) => hook.on_tool_failed(self.session_id().as_str(), tc, error),
                 }
             }
             let content = match &result {
@@ -653,11 +694,18 @@ impl<C: LLMClient> Agent<C> {
     /// [`AgentError::MaxStepsReached`].  A zero budget skips the first call.
     async fn run_loop(
         &self,
+        run_id: RunId,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        for step in 1..=self.ctx.max_steps {
+        for step in (1..=self.ctx.max_steps).filter_map(std::num::NonZeroUsize::new) {
+            if self.ctx.delivery.enabled() {
+                self.ctx
+                    .delivery
+                    .publish(self.session_id(), run_id, EventKind::StepStarted(step))
+                    .await?;
+            }
             self.drain_pending_hints()?;
-            let messages = self.prepare_llm_call(step).await?;
+            let messages = self.prepare_llm_call(step.get()).await?;
             let request = CompletionRequest::new(&self.ctx.model, messages)
                 .with_stream(self.ctx.streaming)
                 .with_tools(self.ctx.tools.to_tool_defs())
@@ -681,9 +729,12 @@ impl<C: LLMClient> Agent<C> {
         &self,
         request: CompletionRequest,
     ) -> Result<(Message, FinishReason, Option<Usage>), AgentError> {
-        let response = with_retry(self.ctx.max_retries, &self.ctx.hooks, || {
-            self.ctx.llm.generate(request.clone())
-        })
+        let response = with_retry(
+            self.session_id().as_str(),
+            self.ctx.max_retries,
+            &self.ctx.hooks,
+            || self.ctx.llm.generate(request.clone()),
+        )
         .await?;
         let choice = response
             .choices
@@ -721,9 +772,12 @@ impl<C: LLMClient> Agent<C> {
         request: CompletionRequest,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<(Message, FinishReason, Option<Usage>), AgentError> {
-        let mut stream = with_retry(self.ctx.max_retries, &self.ctx.hooks, || {
-            self.ctx.llm.stream(request.clone())
-        })
+        let mut stream = with_retry(
+            self.session_id().as_str(),
+            self.ctx.max_retries,
+            &self.ctx.hooks,
+            || self.ctx.llm.stream(request.clone()),
+        )
         .await?;
         // ── Per-chunk timeout — prevents hanging forever on a stalled
         //    SSE connection.  120s is long enough for the provider to
@@ -780,7 +834,7 @@ impl<C: LLMClient> Agent<C> {
             mem.last_usage = usage;
         }
         for hook in &self.ctx.hooks {
-            hook.on_llm_end("default", &msg);
+            hook.on_llm_end(self.session_id().as_str(), &msg);
         }
 
         // Streaming already emitted previews while accumulating deltas.
@@ -1164,6 +1218,7 @@ async fn execute_parallel(
 /// Once a stream opens, read errors propagate directly.  Reopening it could
 /// replay tokens and tool previews the consumer has already received.
 async fn with_retry<T, F: Future<Output = Result<T, ProviderError>>>(
+    session_id: &str,
     max_retries: usize,
     hooks: &[Box<dyn AgentHook>],
     mut call: impl FnMut() -> F,
@@ -1177,7 +1232,7 @@ async fn with_retry<T, F: Future<Output = Result<T, ProviderError>>>(
         };
         let retry = attempt < max_retries && is_retryable(&error);
         for hook in hooks {
-            hook.on_llm_error("default", &error, attempt, retry);
+            hook.on_llm_error(session_id, &error, attempt, retry);
         }
         if !retry {
             return Err(error.into());
@@ -1186,7 +1241,7 @@ async fn with_retry<T, F: Future<Output = Result<T, ProviderError>>>(
         tracing::debug!(attempt, max_retries, ?delay, "retrying LLM request");
         tokio::time::sleep(delay).await;
         for hook in hooks {
-            hook.on_llm_retry("default", attempt);
+            hook.on_llm_retry(session_id, attempt);
         }
         delay = delay.saturating_mul(2);
     }
@@ -1417,7 +1472,8 @@ mod tests {
                 rejections: Arc::clone(&rejections),
             })
             .hook(RejectAllHook)
-            .build();
+            .build()
+            .unwrap();
 
         let answer = futures_executor::block_on(agent.run("hi")).unwrap();
         assert_eq!(answer, "done", "run must complete after the rejection");
@@ -1709,7 +1765,8 @@ mod tests {
                     .hook(RejectCompletionHook)
                     .tool(RecordingTool(executed.clone()))
                     .streaming(streaming)
-                    .build();
+                    .build()
+                    .unwrap();
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let err = agent.run_with_events("hi", tx).await.unwrap_err();
                 assert!(!executed.load(Ordering::SeqCst));
@@ -1749,7 +1806,8 @@ mod tests {
             ];
             let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
                 .streaming(true)
-                .build();
+                .build()
+                .unwrap();
             assert!(matches!(
                 agent.run("hi").await,
                 Err(AgentError::Provider(
@@ -1787,7 +1845,8 @@ mod tests {
             let agent = Agent::builder(client, "test")
                 .streaming(streaming)
                 .tool(RecordingTool(executed.clone()))
-                .build();
+                .build()
+                .unwrap();
             assert_eq!(agent.run("hi").await.unwrap(), "done");
             assert!(executed.load(Ordering::SeqCst));
             let memory = agent.memory().read().unwrap();
@@ -1816,7 +1875,8 @@ mod tests {
             .hook(WriteLockFreeHook {
                 write_locked: locked.clone(),
             })
-            .build();
+            .build()
+            .unwrap();
             assert_eq!(agent.run("hi").await.unwrap(), "done");
             assert!(!locked.load(Ordering::SeqCst), "streaming={streaming}");
         }
@@ -1872,7 +1932,7 @@ mod tests {
 
     /// Pause the finish hook so the UI queue can be inspected deterministically.
     #[tokio::test]
-    async fn legacy_result_precedes_finish_hook_but_done_waits() {
+    async fn result_and_done_wait_for_finish_hooks() {
         /// Signal entry and wait for the test to release the hook.
         struct FinishGate {
             /// Notified when the hook starts.
@@ -1905,7 +1965,8 @@ mod tests {
                 entered: entered.clone(),
                 release: release.clone(),
             })
-            .build();
+            .build()
+            .unwrap();
             // The run owns the only sender, so closure proves Done was last.
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let task = tokio::spawn(async move { agent.run_with_events("input", sender).await });
@@ -1919,9 +1980,14 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(outcomes, [fail]);
+            assert!(outcomes.is_empty());
             release.notify_one();
             assert_eq!(task.await.unwrap().is_err(), fail);
+            assert!(matches!(
+                (fail, receiver.recv().await),
+                (true, Some(AgentEvent::RunFailed { .. }))
+                    | (false, Some(AgentEvent::RunCompleted { .. }))
+            ));
             assert!(matches!(receiver.recv().await, Some(AgentEvent::Done)));
             assert!(receiver.recv().await.is_none());
         }
@@ -1938,7 +2004,8 @@ mod tests {
             .max_steps(if fail { 0 } else { 1 })
             .hook(hook(true))
             .hook(hook(false))
-            .build();
+            .build()
+            .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move { agent.run_with_events("test", tx).await });
         let mut events = Vec::new();
@@ -2002,9 +2069,9 @@ mod tests {
         let kit = crate::agent_kit::BuildConfig::default();
         let defaults = (kit.max_steps, kit.max_retries, kit.streaming);
         assert_eq!(defaults, (50, 3, true));
-        assert_eq!(settings(&ctx().build()), defaults);
+        assert_eq!(settings(&ctx().build().unwrap()), defaults);
         assert_eq!(
-            settings(&Agent::builder(client(), "m").build().ctx),
+            settings(&Agent::builder(client(), "m").build().unwrap().ctx),
             defaults
         );
         let custom = (4, 0, false);
@@ -2014,7 +2081,14 @@ mod tests {
             .unwrap();
         assert_eq!(settings(&assembled.ctx), custom);
         assert_eq!(
-            settings(&ctx().max_steps(4).max_retries(0).streaming(false).build()),
+            settings(
+                &ctx()
+                    .max_steps(4)
+                    .max_retries(0)
+                    .streaming(false)
+                    .build()
+                    .unwrap()
+            ),
             custom
         );
         assert_eq!(
@@ -2024,6 +2098,7 @@ mod tests {
                     .max_retries(0)
                     .streaming(false)
                     .build()
+                    .unwrap()
                     .ctx
             ),
             custom
@@ -2056,7 +2131,8 @@ mod tests {
                     .streaming(streaming)
                     .max_steps(limit)
                     .tool(RecordingTool(executed.clone()))
-                    .build();
+                    .build()
+                    .unwrap();
                 agent
                     .ctx
                     .hooks
@@ -2106,7 +2182,7 @@ mod tests {
             let hooks: Vec<Box<dyn AgentHook>> = vec![Box::new(Errors(errors.clone()))];
             let mut calls = 0;
             let start = tokio::time::Instant::now();
-            let result = with_retry(limit, &hooks, || {
+            let result = with_retry("test", limit, &hooks, || {
                 calls += 1;
                 std::future::ready(if calls <= failures {
                     Err(ProviderError::Api {
@@ -2149,7 +2225,7 @@ mod tests {
                 Ok(Box::pin(futures_util::stream::pending()))
             }
         }
-        let agent = Agent::builder(Stalled, "m").build();
+        let agent = Agent::builder(Stalled, "m").build().unwrap();
         let start = tokio::time::Instant::now();
         assert!(matches!(
             agent.run("hi").await,
@@ -2207,7 +2283,8 @@ mod tests {
         let agent = Agent::builder(ScriptedStreamClient::new([]), "m")
             .hook(Reject)
             .tool(Batch(Default::default()))
-            .build();
+            .build()
+            .unwrap();
         let calls = ["slow", "panic", "fast", "reject", "fail", "missing"]
             .into_iter()
             .map(|id| ToolCall {
@@ -2256,5 +2333,213 @@ mod tests {
         }
         assert!(results[2].content.contains("batch panic"));
         assert_eq!(results[5].content, "Tool not found: absent");
+    }
+
+    /// Exercise delivery at the engine boundary with an in-process writer.
+    mod delivery {
+        use super::*;
+        use crate::events::{
+            CommitReceipt, EngineEvent, EventBatch, EventObserver, EventRecorder, SequenceNumber,
+        };
+        use std::num::NonZeroU64;
+
+        /// One log records both acceptance and observation in wall-clock order.
+        type Log = Arc<Mutex<Vec<(&'static str, EngineEvent)>>>;
+
+        /// Synchronous consumer labeled by registration position.
+        struct Observer {
+            /// Name placed beside each observed fact.
+            name: &'static str,
+            /// Shared timeline used to verify recorder precedence.
+            log: Log,
+        }
+        impl EventObserver for Observer {
+            fn on_event(&self, event: &EngineEvent) {
+                self.log.lock().unwrap().push((self.name, event.clone()));
+            }
+        }
+
+        /// A recorder that can reject a selected batch before confirmation.
+        #[derive(Default)]
+        struct Writer {
+            /// Ordered submissions including the failed attempt.
+            log: Log,
+            /// One-based rejection position, zero disables injection.
+            fail_at: usize,
+        }
+        impl EventRecorder for Writer {
+            fn commit(
+                &self,
+                batch: EventBatch,
+            ) -> futures_util::future::BoxFuture<'_, Result<CommitReceipt, RecordError>>
+            {
+                Box::pin(async move {
+                    // Yield before acknowledgement to exercise the asynchronous boundary.
+                    tokio::task::yield_now().await;
+                    assert_eq!(batch.events().len(), 1);
+                    let mut timeline = self.log.lock().unwrap();
+                    timeline.push(("commit", batch.events()[0].clone()));
+                    let position = timeline.iter().filter(|entry| entry.0 == "commit").count();
+                    if position == self.fail_at {
+                        return Err(RecordError {
+                            batch_id: batch.id,
+                            last_confirmed: NonZeroU64::new(position as u64 - 1)
+                                .map(SequenceNumber),
+                            source: std::io::Error::other("injected failure").into(),
+                        });
+                    }
+                    let sequence = SequenceNumber(NonZeroU64::new(position as u64).unwrap());
+                    Ok(CommitReceipt {
+                        batch_id: batch.id,
+                        first: sequence,
+                        last: sequence,
+                    })
+                })
+            }
+        }
+
+        /// A fresh script supports two runs on the same agent.
+        fn client() -> ScriptedStreamClient {
+            ScriptedStreamClient::new([final_answer_chunks("ok"), final_answer_chunks("ok")])
+        }
+
+        /// Compare both APIs and all observer/recorder combinations.
+        #[tokio::test]
+        async fn runs_share_session_and_confirm_before_ordered_observers() {
+            for observe in [false, true] {
+                for record in [false, true] {
+                    // The recorder and two observers write distinguishable timeline entries.
+                    let log = Log::default();
+                    let mut builder = Agent::builder(client(), "model");
+                    let mut labels = Vec::new();
+                    if record {
+                        builder = builder.recorder(Arc::new(Writer {
+                            log: log.clone(),
+                            fail_at: 0,
+                        }));
+                        labels.push("commit");
+                    }
+                    if observe {
+                        for name in ["first", "second"] {
+                            builder = builder.observer(Arc::new(Observer {
+                                name,
+                                log: log.clone(),
+                            }));
+                            labels.push(name);
+                        }
+                    }
+                    let agent = builder.build().unwrap();
+                    let other = Agent::builder(client(), "model").build().unwrap();
+                    assert_ne!(agent.session_id(), other.session_id());
+                    assert_eq!(agent.run("first").await.unwrap(), "ok");
+                    let (sender, mut receiver) = mpsc::unbounded_channel();
+                    assert_eq!(agent.run_with_events("second", sender).await.unwrap(), "ok");
+                    let Some(AgentEvent::RunStarted {
+                        run_id, session_id, ..
+                    }) = receiver.recv().await
+                    else {
+                        panic!("missing UI identity")
+                    };
+                    assert_eq!(session_id, agent.session_id().as_str());
+                    let timeline = log.lock().unwrap();
+                    assert_eq!(timeline.len(), labels.len() * 6);
+                    if labels.is_empty() {
+                        continue;
+                    }
+                    // Each run consists of start, one step and a confirmed finish.
+                    let first_id = timeline[0].1.run_id;
+                    assert_ne!(first_id, run_id);
+                    for (index, group) in timeline.chunks_exact(labels.len()).enumerate() {
+                        let expected_kind = [
+                            EventKind::RunStarted,
+                            EventKind::StepStarted(std::num::NonZeroUsize::MIN),
+                            EventKind::RunFinished { succeeded: true },
+                        ][index % 3];
+                        for ((name, event), label) in group.iter().zip(&labels) {
+                            assert_eq!(name, label);
+                            assert_eq!(&event.session_id, agent.session_id());
+                            assert_eq!(event.run_id, if index < 3 { first_id } else { run_id });
+                            assert_eq!(event.kind, expected_kind);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Inject errors at start, step and terminal commit using the advanced builder.
+        #[tokio::test]
+        async fn failed_commit_stops_delivery_and_sends_one_failure_before_done() {
+            for fail_at in 1..=3 {
+                let log = Log::default();
+                let context = EngineContext::builder(
+                    client(),
+                    Default::default(),
+                    Default::default(),
+                    "model",
+                )
+                .recorder(Arc::new(Writer {
+                    log: log.clone(),
+                    fail_at,
+                }))
+                .observer(Arc::new(Observer {
+                    name: "observe",
+                    log: log.clone(),
+                }))
+                .build()
+                .unwrap();
+                let agent = Agent::new(context);
+                let (sender, mut receiver) = mpsc::unbounded_channel();
+                let Err(AgentError::Record(error)) = agent.run_with_events("input", sender).await
+                else {
+                    panic!("missing recorder error")
+                };
+                assert_eq!(error.source.to_string(), "injected failure");
+                assert_eq!(log.lock().unwrap().len(), fail_at * 2 - 1);
+                // Only a failed terminal commit may follow an actual model call.
+                assert_eq!(
+                    agent.ctx.llm.steps.lock().unwrap().len(),
+                    if fail_at == 3 { 1 } else { 2 }
+                );
+                let mut terminal = Vec::new();
+                while let Some(event) = receiver.recv().await {
+                    match event {
+                        AgentEvent::RunCompleted { .. } => panic!("premature success"),
+                        AgentEvent::RunFailed { .. } => terminal.push("failed"),
+                        AgentEvent::Done => terminal.push("done"),
+                        _ => assert!(terminal.is_empty()),
+                    }
+                }
+                assert_eq!(terminal, ["failed", "done"]);
+            }
+        }
+
+        /// Validation must leave externally owned memory untouched on failure.
+        #[test]
+        fn duplicate_writers_and_poisoned_memory_fail_before_prompt_insertion() {
+            let memory = SharedMemory::default();
+            let writer = Arc::new(Writer::default());
+            let result = Agent::builder(client(), "model")
+                .memory(memory.clone())
+                .system_prompt("seed")
+                .recorder(writer.clone())
+                .recorder(writer)
+                .build();
+            assert!(matches!(result, Err(AgentError::DuplicateRecorder)));
+            assert!(memory.read().unwrap().is_empty());
+            // Panic under a write guard to simulate an earlier failed owner.
+            let poisoned = memory.clone();
+            assert!(
+                std::thread::spawn(move || {
+                    let _guard = poisoned.write().unwrap();
+                    panic!("inject poisoning")
+                })
+                .join()
+                .is_err()
+            );
+            assert!(matches!(
+                EngineContext::builder(client(), memory, Default::default(), "model").build(),
+                Err(AgentError::Memory(_))
+            ));
+        }
     }
 }

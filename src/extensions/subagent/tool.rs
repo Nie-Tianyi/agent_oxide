@@ -235,7 +235,19 @@ async fn run_subagent<C: LLMClient + 'static>(
         .streaming(config.streaming)
         .hook(obs_hook)
         .build();
-    let agent = Agent::new(ctx);
+    // A failed assembly produces a terminal tool result without spawning a task.
+    let agent = match ctx {
+        Ok(context) => Agent::new(context),
+        Err(error) => {
+            if progress_tx
+                .send(Progress::Done(format!("Sub-agent error: {error}")))
+                .is_err()
+            {
+                tracing::debug!("sub-agent progress receiver disconnected");
+            }
+            return;
+        }
+    };
 
     // 3. Channel for sub-agent events.
     let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();

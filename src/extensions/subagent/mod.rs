@@ -24,7 +24,7 @@
 //!     parent_memory,
 //!     model,             // fallback model for defs that don't set one
 //! );
-//! let agent = builder.build();
+//! let agent = builder.build()?;
 //! ```
 //!
 //! A single definition can also be wired directly:

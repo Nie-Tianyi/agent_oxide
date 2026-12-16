@@ -292,7 +292,7 @@ fn build_stack(
     client: DeepSeekClient,
     workspace: &Path,
     event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-) -> FullStack {
+) -> Result<FullStack, agent_oxide::AgentError> {
     // ── Shared state ─────────────────────────────────────────────────────
     let memory: SharedMemory = Arc::new(RwLock::new(Memory::new()));
     let sandbox_config = SandboxConfig::default();
@@ -397,8 +397,8 @@ fn build_stack(
     // tool sets are filtered against it, and it contains no subagent tools.
     builder = register_subagents(builder, client, &subagents, &tools, memory.clone(), MODEL);
 
-    FullStack {
-        agent: builder.build(),
+    Ok(FullStack {
+        agent: builder.build()?,
         router: response_router,
         trace_store,
         event_tx,
@@ -406,7 +406,7 @@ fn build_stack(
         skills,
         subagents,
         workspace: workspace.to_path_buf(),
-    }
+    })
 }
 
 // ── Static report: what got assembled, and when each hook fires ──────────────
@@ -678,7 +678,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The agent-event channel exists before the agent: `SandboxHook` holds a
     // sender so it can emit `InterventionRequired` from inside a sync hook.
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-    let stack = build_stack(client, &workspace, event_tx);
+    let stack = build_stack(client, &workspace, event_tx)?;
     print_assembly_report(&stack);
 
     if api_key.is_none() {

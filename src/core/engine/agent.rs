@@ -1870,6 +1870,63 @@ mod tests {
         }
     }
 
+    /// Pause the finish hook so the UI queue can be inspected deterministically.
+    #[tokio::test]
+    async fn legacy_result_precedes_finish_hook_but_done_waits() {
+        /// Signal entry and wait for the test to release the hook.
+        struct FinishGate {
+            /// Notified when the hook starts.
+            entered: Arc<tokio::sync::Notify>,
+            /// Notified after checking the event queue.
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl AgentHook for FinishGate {
+            async fn on_run_finish(
+                &self,
+                _session: &str,
+                _outcome: &RunOutcome,
+                _memory: &SharedMemory,
+            ) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+        // Exercise both outcomes without relying on wall-clock delays.
+        for fail in [false, true] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let agent = Agent::builder(
+                ScriptedStreamClient::new([final_answer_chunks("ok")]),
+                "model",
+            )
+            .max_steps(if fail { 0 } else { 1 })
+            .hook(FinishGate {
+                entered: entered.clone(),
+                release: release.clone(),
+            })
+            .build();
+            // The run owns the only sender, so closure proves Done was last.
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let task = tokio::spawn(async move { agent.run_with_events("input", sender).await });
+            entered.notified().await;
+            let mut outcomes = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                match event {
+                    AgentEvent::RunCompleted { .. } => outcomes.push(false),
+                    AgentEvent::RunFailed { .. } => outcomes.push(true),
+                    AgentEvent::Done => panic!("early Done"),
+                    _ => {}
+                }
+            }
+            assert_eq!(outcomes, [fail]);
+            release.notify_one();
+            assert_eq!(task.await.unwrap().is_err(), fail);
+            assert!(matches!(receiver.recv().await, Some(AgentEvent::Done)));
+            assert!(receiver.recv().await.is_none());
+        }
+    }
+
     async fn check_order<C: LLMClient + 'static>(client: C, streaming: bool, fail: bool) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let hook = |first| OrderedHook {
@@ -2103,7 +2160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_parallel_results_keep_original_ids_and_order() {
+    async fn parallel_rejection_precedes_results_in_submission_order() {
         use crate::tools::{ProgressStream, Tool};
         struct Batch(Arc<tokio::sync::Notify>);
         impl Tool for Batch {
@@ -2180,6 +2237,8 @@ mod tests {
                 _ => {}
             }
         }
+        // Legacy baseline: approval failures bypass the join loop. PR 2 will
+        // commit all messages in request order independently of UI timing.
         let expected = [
             ("reject", "reject"),
             ("slow", "ok"),

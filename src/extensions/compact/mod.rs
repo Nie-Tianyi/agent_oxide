@@ -663,6 +663,23 @@ mod tests {
 
     // ── compact_messages tests ─────────────────────────────────────────────
 
+    /// Legacy snapshots only retain the current context, including replacements.
+    fn assert_snapshot_loses_original(memory: &crate::memory::Memory, original: &str) {
+        use crate::persistence::{PersistenceConfig, load_conversation, save_conversation};
+        // Isolate the real v1 writer from the developer's workspace.
+        let directory = tempfile::tempdir().unwrap();
+        let config = PersistenceConfig::default();
+        save_conversation("compact", directory.path(), memory, &config).unwrap();
+        let restored = load_conversation("compact", directory.path(), &config).unwrap();
+        assert_eq!(restored.messages(), memory.messages());
+        assert!(
+            restored
+                .messages()
+                .iter()
+                .all(|message| message.content != original)
+        );
+    }
+
     #[test]
     fn test_compact_tool_output_noop_when_no_tools() {
         let mut messages = vec![user_msg("hello"), assistant_msg("hi there")];
@@ -689,6 +706,7 @@ mod tests {
         assert_eq!(messages[2].content, COMPACTED_TOOL_OUTPUT_PLACEHOLDER);
         assert_eq!(messages[5].content, "file contents two");
         assert_eq!(messages[8].content, "file contents three");
+        assert_snapshot_loses_original(&crate::memory::Memory::from(messages), "file contents one");
     }
 
     #[test]
@@ -1182,10 +1200,21 @@ mod tests {
         );
         let mem = make_memory_with_history(6);
 
+        // Capture a real message before the first summary replaces it.
+        let original = mem
+            .read()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .unwrap()
+            .content
+            .clone();
         // First compaction — no previous summary to merge.
         hook.on_llm_start("test", &mem).await;
         assert_eq!(summary_count(&mem), 1, "one summary after first compaction");
 
+        assert_snapshot_loses_original(&mem.read().unwrap(), &original);
         // Continue the conversation so there is new material to drain.
         {
             let mut m = mem.write().expect("memory lock poisoned");

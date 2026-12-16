@@ -101,5 +101,77 @@ fn tool_registry_ops(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, memory_append, memory_render, tool_registry_ops);
+use agent_oxide::{Agent, provider::*};
+
+/// Local scripted responses isolate engine costs from network jitter.
+struct LocalModel {
+    /// The first generation requests one tool when enabled.
+    request_tool: bool,
+}
+
+impl LLMClient for LocalModel {
+    async fn generate(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        // Only the initial user turn requests the tool.
+        let choice = if self.request_tool && request.messages.len() == 1 {
+            serde_json::json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"mock","arguments":"{}"}}]}})
+        } else {
+            serde_json::json!({"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}})
+        };
+        Ok(serde_json::from_value(serde_json::json!({"id":"1","object":"c","created":1,"model":"local","choices":[choice]})).unwrap())
+    }
+
+    async fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<
+        futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+        ProviderError,
+    > {
+        // One complete terminal chunk keeps the stream deterministic.
+        let chunk=serde_json::from_value(serde_json::json!({"id":"1","object":"c","created":1,"model":"local","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})).unwrap();
+        Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+    }
+}
+
+/// Time one fresh run per iteration, excluding agent and runtime construction.
+fn unsubscribed_runs(criterion: &mut Criterion) {
+    // All cases use one executor and no UI channel or hooks.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (scenario, streaming, request_tool) in [
+        ("plain", false, false),
+        ("stream", true, false),
+        ("tool", false, true),
+    ] {
+        criterion.bench_function(&format!("unsubscribed/{scenario}"), |benchmark| {
+            benchmark.iter_batched_ref(
+                || {
+                    // Rebuild outside the timer so history never grows across samples.
+                    let builder =
+                        Agent::builder(LocalModel { request_tool }, "local").streaming(streaming);
+                    if request_tool {
+                        builder.tool(MockTool { name: "mock" })
+                    } else {
+                        builder
+                    }
+                    .build()
+                },
+                |agent| runtime.block_on(agent.run("hello")).unwrap(),
+                criterion::BatchSize::PerIteration,
+            )
+        });
+    }
+}
+criterion_group!(
+    benches,
+    memory_append,
+    memory_render,
+    tool_registry_ops,
+    unsubscribed_runs
+);
 criterion_main!(benches);

@@ -361,6 +361,32 @@ mod tests {
         }
     }
 
+    /// Load bytes independent of today's serializer, including a linked tool result.
+    #[test]
+    fn version_one_snapshot_preserves_tool_link_and_message_order() {
+        // This literal is the historical wire format, never generated at test time.
+        let fixture = r#"{"version":1,"saved_at":"2026-01-01T00:00:00Z","messages":[
+            {"role":"user","content":"read"},
+            {"role":"assistant","content":"","tool_calls":[{"index":0,"id":"one","type":"function","function":{"name":"read","arguments":"{}"}}]},
+            {"role":"tool","content":"original","tool_call_id":"one"},
+            {"role":"assistant","content":"done"}]}"#;
+        let directory = TempDir::new().unwrap();
+        let config = test_config();
+        let threads = directory.path().join(&config.threads_dir);
+        fs::create_dir_all(&threads).unwrap();
+        fs::write(threads.join("legacy.json"), fixture).unwrap();
+        let loaded = load_conversation("legacy", directory.path(), &config).unwrap();
+        let messages = loaded.messages();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0], Message::new(Role::User, "read"));
+        let call = &messages[1].tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.id, "one");
+        assert_eq!(call.function.name, "read");
+        assert_eq!(call.function.arguments, "{}");
+        assert_eq!(messages[2], Message::tool_result("one", "original"));
+        assert_eq!(messages[3], Message::new(Role::Assistant, "done"));
+    }
+
     #[test]
     fn test_round_trip_save_and_load() {
         let tmp = TempDir::new().unwrap();

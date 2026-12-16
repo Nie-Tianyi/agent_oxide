@@ -200,12 +200,7 @@ impl AgentHook for ObservabilityHook {
         self.store.metrics.add_token_usage(&usage);
         self.store.metrics.add_step_tokens(step, usage.clone());
 
-        let finish_reason = _response
-            .tool_calls
-            .as_ref()
-            .map(|tcs| if tcs.is_empty() { "stop" } else { "tool_calls" })
-            .or(Some("stop"))
-            .map(|s| s.to_string());
+        let finish_reason = inferred_finish_reason(_response);
 
         self.emit(TraceEvent::LlmCallFinished {
             step,
@@ -335,6 +330,16 @@ impl AgentHook for ObservabilityHook {
     }
 }
 
+/// Infer the legacy reason from tool presence because the hook lacks provider metadata.
+fn inferred_finish_reason(response: &Message) -> Option<String> {
+    response
+        .tool_calls
+        .as_ref()
+        .map(|tcs| if tcs.is_empty() { "stop" } else { "tool_calls" })
+        .or(Some("stop"))
+        .map(|s| s.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +378,28 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
+    }
+    use crate::provider::{Role, Usage};
+
+    /// A retry adds an attempt while the accepted response contributes usage once.
+    #[tokio::test]
+    async fn retry_counts_two_attempts_and_one_usage_with_inferred_stop() {
+        // A length-truncated response is indistinguishable from stop in this hook.
+        let memory = SharedMemory::default();
+        memory.write().unwrap().last_usage = Some(Usage {
+            prompt_tokens: 2,
+            completion_tokens: 3,
+            total_tokens: 5,
+        });
+        let store = Arc::new(TraceStore::new());
+        let hook = ObservabilityHook::new(store.clone(), memory.clone());
+        let response = Message::new(Role::Assistant, "partial");
+        hook.on_llm_start("test", &memory).await;
+        hook.on_llm_retry("test", 1);
+        hook.on_llm_end("test", &response);
+        assert_eq!(store.metrics.llm_calls(), 1);
+        assert_eq!(store.metrics.llm_calls_total(), 2);
+        assert_eq!(store.metrics.total_tokens(), 5);
+        assert_eq!(inferred_finish_reason(&response).as_deref(), Some("stop"));
     }
 }

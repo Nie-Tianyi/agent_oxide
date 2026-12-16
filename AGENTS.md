@@ -125,3 +125,22 @@ LLM generations, typed returns = structured output — down to the core
   agent-kit/nooa guides cover macro ergonomics, sandbox-architecture.md
   covers the full security chain. README.md holds the canonical architecture
   writeup; update it alongside structural changes.
+
+## Production-quality teaching code
+
+Apply these rules to new and changed Rust, including private helpers, macro
+templates, examples, tests and benchmarks. Improve older code as it is touched.
+
+1. Name values by role, channel direction, scope and units. Prefer Duration
+   for elapsed time and typed IDs, sequence numbers and attempt counters.
+2. Use English module docs for ownership, data flow and failure boundaries.
+   Document every type, field, variant, trait item, constant and function.
+   Explain inputs, outputs, side effects, cancellation, errors and panics.
+3. Explain local bindings near their use. Group related bindings and document
+   branch rationale, ordering, lock lifetimes, limits and failure invariants.
+4. Validate at construction. Propagate recoverable errors with operation,
+   identity and source. Avoid unwrap, expect, silent loss and logging bodies
+   or credentials. Release synchronous guards before awaiting work.
+5. Name tests by scenario and outcome. Explain fixtures and fault injection.
+   Show successful use and error handling for public features. Build private
+   docs, run doctests and manually review names and comments with each PR.

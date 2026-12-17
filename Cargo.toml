@@ -1,6 +1,6 @@
 [package]
 name = "agent_oxide"
-version = "0.9.0"
+version.workspace = true
 edition.workspace = true
 description = "Agent Oxide — a modular agent framework for Rust (ReAct engine, LLM providers, tools, sandbox, persistence, skills, NOOA ergonomics)"
 license.workspace = true

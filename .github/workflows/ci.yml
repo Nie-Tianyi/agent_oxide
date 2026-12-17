@@ -19,6 +19,9 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      - run: cargo doc --workspace --all-features --locked --no-deps --document-private-items
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   clippy:
     name: clippy

@@ -2,11 +2,11 @@
 //! instructions as a System message.
 //!
 //! Follows the same pattern as [`SubagentTool`](crate::subagent::SubagentTool):
-//! define args struct → hand-write the [`Tool`](crate::tools::Tool) impl →
+//! define args struct → hand-write the [`Tool`] impl →
 //! implement `execute_stream`.
 //!
 //! On success, the skill's content is written to the shared
-//! [`ActiveSkills`](crate::skills::ActiveSkills) state so
+//! [`ActiveSkills`] state so
 //! [`SkillHook`](crate::skills::SkillHook) picks it up on the next
 //! `on_llm_start` and injects it into memory.
 

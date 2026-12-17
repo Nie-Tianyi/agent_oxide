@@ -30,7 +30,7 @@ pub enum CommandVerdict {
 
 /// Compiled shell-command policy from [`SandboxConfig`].
 ///
-/// `Clone` so the same policy can be shared between the [`SandboxHook`]
+/// `Clone` so the same policy can be shared between the [`crate::sandbox::SandboxHook`]
 /// (LLM-initiated calls) and the TUI (user `!command` invocations).
 #[derive(Clone)]
 pub struct ShellFilter {

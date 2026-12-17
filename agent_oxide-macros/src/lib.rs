@@ -3,7 +3,7 @@
 //!
 //! The proc macros behind the Agent Oxide framework:
 //!
-//! - [`#[tool]`](attr@tool) — generate a `Tool` trait implementation from a
+//! - [`#[tool]`](macro@tool) — generate a `Tool` trait implementation from a
 //!   struct plus `name` / `description` / `args` parameters, with lazily
 //!   derived JSON Schema via `schemars`.
 //! - [`#[derive(Agent)]`](derive@Agent) — NVIDIA OO Agents-style ergonomics:
@@ -11,7 +11,7 @@
 //!   `#[tool]` fields are auto-registered; `#[agent(client)]` fields supply
 //!   the LLM client; a generated `into_agent(model)` assembles a
 //!   `agent_oxide::engine::Agent`.
-//! - [`#[agent_impl]`](attr@agent_impl) — annotate an `impl` block.
+//! - [`#[agent_impl]`](macro@agent_impl) — annotate an `impl` block.
 //!   **Synchronous** methods become LLM-callable tools (their doc comment is
 //!   the tool description). **Async** methods with an empty body `{}` become
 //!   *generation methods*: the macro replaces the body with an LLM call,

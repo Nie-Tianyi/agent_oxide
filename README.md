@@ -226,6 +226,10 @@ identifies unresolved calls. Never retry tools automatically on recovery.
 with a revision. A snapshot remains valid across awaits without holding a lock.
 A shared handle may be attached to one engine. Give hooks and subagents
 `session.shared_memory()` when assembling a session-backed agent.
+After attachment, readers from either session follow the agent across
+`switch_session` calls. Previously acquired snapshots stay immutable.
+A failed hint queue binding leaves fresh memory available for another build.
+A successful build reserves its memory permanently, even after shutdown.
 
 Propose changes in `AgentHook::context_patch`. Each hook sees the preceding
 hook's confirmed changes. The engine validates the session ID, version,

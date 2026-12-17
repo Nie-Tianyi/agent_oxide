@@ -1,6 +1,6 @@
 //! [`WorkspaceFs`] — sandboxed file-system operations.
 //!
-//! All path operations go through [`WorkspaceFs::resolve`], which ensures
+//! All path operations use workspace path validation, which ensures
 //! paths cannot escape the `workspace_root` (and, for read-only operations,
 //! the optional [`FilesystemConfig::read_only_paths`] roots).
 
@@ -323,7 +323,7 @@ impl WorkspaceFs {
     /// lock and the lock is held across the actual `fs::write`, so
     /// concurrent in-process operations serialize cleanly.  A
     /// symlink-swap by an *external* attacker between the re-check and
-    /// the open remains possible — see [`recheck_identity`] for the
+    /// the open remains possible — see `recheck_identity` for the
     /// known limitations.
     pub fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
         let (resolved, lock) = self.resolve_for_write(path)?;
@@ -405,7 +405,7 @@ impl WorkspaceFs {
     ///
     /// **TOCTOU note**: The identity re-check runs under the per-file
     /// lock, which is held across the whole read → modify → write.  See
-    /// [`recheck_identity`] for the known limitations.
+    /// `recheck_identity` for the known limitations.
     pub fn edit_lines(
         &self,
         path: &str,
@@ -440,7 +440,7 @@ impl WorkspaceFs {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // Identity re-check under the per-file lock — see
-        // [`recheck_identity`] for why the ordering matters.
+        // `recheck_identity` for why the ordering matters.
         self.recheck_identity(&resolved, &[&self.workspace_root])?;
 
         let content = fs::read_to_string(&resolved).map_err(FsError::Io)?;
@@ -521,7 +521,7 @@ impl WorkspaceFs {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // Identity re-check under the per-file lock — see
-        // [`recheck_identity`] for why the ordering matters.
+        // `recheck_identity` for why the ordering matters.
         self.recheck_identity(&resolved, &[&self.workspace_root])?;
 
         let content = fs::read_to_string(&resolved).map_err(FsError::Io)?;

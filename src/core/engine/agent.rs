@@ -447,7 +447,9 @@ impl<C: LLMClient> Agent<C> {
             let mut memory = self.lock_memory()?;
             self.ctx
                 .pending_hints
-                .bind(Some(self.session_id()), next.id())?;
+                .bind(Some(self.session_id()), next.id(), || {
+                    next.shared_memory().follow(&self.ctx.memory)
+                })?;
             *memory = std::mem::take(&mut next.memory);
         }
         self.ctx.session_id = next.id();
@@ -504,14 +506,17 @@ impl<C: LLMClient> Agent<C> {
         &self.ctx.session_id
     }
 
+    /// Whether model responses are consumed as a stream.
     pub fn streaming(&self) -> bool {
         self.ctx.streaming
     }
 
+    /// Provider model selected for this agent.
     pub fn model(&self) -> &str {
         &self.ctx.model
     }
 
+    /// Maximum number of model steps in a single run.
     pub fn max_steps(&self) -> usize {
         self.ctx.max_steps
     }
@@ -3817,6 +3822,216 @@ mod tests {
         /// A fresh script supports two runs on the same agent.
         fn client() -> ScriptedStreamClient {
             ScriptedStreamClient::new([final_answer_chunks("ok"), final_answer_chunks("ok")])
+        }
+
+        /// A queue owned by another agent must fail before claiming fresh memory.
+        #[test]
+        fn failed_hint_binding_leaves_memory_available_for_retry() -> Result<(), AgentError> {
+            let occupied = crate::PendingHints::default();
+            let build = |memory, hints| {
+                EngineContext::builder(client(), memory, Default::default(), "model")
+                    .pending_hints(hints)
+                    .build()
+            };
+            let _owner = build(crate::SharedMemory::default(), occupied.clone())?;
+            let memory = crate::SharedMemory::default();
+            assert!(matches!(
+                build(memory.clone(), occupied),
+                Err(AgentError::Context(crate::memory::ContextError::Stale))
+            ));
+            let _retry = build(memory.clone(), crate::PendingHints::default())?;
+            assert!(build(memory, crate::PendingHints::default()).is_err());
+            Ok(())
+        }
+
+        /// Retained snapshots stay fixed while both sets of readers follow later runs.
+        #[tokio::test]
+        async fn switching_sessions_preserves_readers_and_isolates_history()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::{PendingHints, in_ram::InRAMStore, persistence::Session};
+            let store = Arc::new(InRAMStore::new());
+            let original = Session::create(store.clone()).await?;
+            let original_id = original.id();
+            let original_reader = original.shared_memory();
+            let hints = PendingHints::default();
+            let context =
+                EngineContext::from_session(client(), original, Default::default(), "model")
+                    .pending_hints(hints.clone())
+                    .build()?;
+            let mut agent = Agent::new(context);
+            agent.run("first").await?;
+            let before = original_reader.read()?;
+            hints.push(&original_id, "old hint")?;
+
+            let next = Session::create_with_messages(
+                store.clone(),
+                vec![Message::new(crate::Role::System, "second")],
+            )
+            .await?;
+            let next_reader = next.shared_memory();
+            let next_id = next.id();
+            agent.switch_session(next).await?;
+            assert_eq!(agent.session_id(), &next_id);
+            assert_eq!(next_reader.read()?.messages()[0].content, "second");
+            assert!(hints.snapshot()?.is_empty());
+            assert!(matches!(
+                hints.push(&original_id, "late"),
+                Err(crate::memory::ContextError::Stale)
+            ));
+            hints.push(&next_id, "current")?;
+            agent.run("second input").await?;
+            assert!(Arc::ptr_eq(&original_reader.read()?, &next_reader.read()?));
+            assert!(
+                next_reader
+                    .read()?
+                    .messages()
+                    .iter()
+                    .any(|body| body.content == "current")
+            );
+            assert_eq!(before.context_id(), &original_id);
+
+            // Reopening immediately also verifies that the previous writer drained.
+            let restored = Session::open(store.clone(), original_id).await?;
+            assert_eq!(restored.memory().messages(), before.messages());
+            agent.switch_session(restored).await?;
+            assert!(Arc::ptr_eq(&next_reader.read()?, &agent.memory().read()?));
+            assert_eq!(next_reader.read()?.messages(), before.messages());
+            agent.close().await?;
+            Ok(())
+        }
+
+        /// Clear removes messages and queued hints while preserving usage and title.
+        #[tokio::test]
+        async fn clear_and_rename_survive_reopen_without_resetting_usage()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::{
+                in_ram::InRAMStore,
+                persistence::{Session, SessionStore},
+            };
+            let store = Arc::new(InRAMStore::new());
+            let session = Session::create(store.clone()).await?;
+            let id = session.id();
+            let hints = crate::PendingHints::default();
+            let mut agent = Agent::new(
+                EngineContext::from_session(client(), session, Default::default(), "model")
+                    .pending_hints(hints.clone())
+                    .build()?,
+            );
+            agent.run("question").await?;
+            let usage = agent.memory().read()?.usage_totals;
+            assert_eq!(usage.missing, 1);
+            hints.push(&id, "pending")?;
+            agent.rename_session("saved").await?;
+            agent.clear_context().await?;
+            assert!(hints.snapshot()?.is_empty());
+            assert!(agent.memory().read()?.is_empty());
+            agent.close().await?;
+            assert_eq!(
+                store.metadata(id.clone()).await?.title.as_deref(),
+                Some("saved")
+            );
+            let restored = Session::open(store, id).await?;
+            assert!(restored.memory().is_empty());
+            assert_eq!(restored.memory().usage_totals, usage);
+            restored.close().await?;
+            Ok(())
+        }
+
+        /// Renaming requires a session and must respect its durable projection.
+        #[tokio::test]
+        async fn rename_requires_session_and_masks_private_title()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::{
+                in_ram::InRAMStore,
+                persistence::{BodyPolicy, Session, SessionStore, StoreError},
+            };
+            let detached = Agent::builder(client(), "model").build()?;
+            assert!(matches!(
+                detached.rename_session("unused").await,
+                Err(AgentError::Session(StoreError::Invalid(_)))
+            ));
+            let store = Arc::new(InRAMStore::new());
+            let session =
+                Session::create_with_policy(store.clone(), Vec::new(), BodyPolicy::Mask).await?;
+            let id = session.id();
+            let agent = Agent::builder(client(), "model").session(session).build()?;
+            agent.rename_session("private").await?;
+            agent.close().await?;
+            assert_eq!(
+                store.metadata(id).await?.title.as_deref(),
+                Some("[redacted]")
+            );
+            Ok(())
+        }
+
+        /// A failed operation still produces a paired tool response and a failed run.
+        #[tokio::test]
+        async fn failed_user_tool_reports_failure_and_replays_the_complete_group()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::{
+                in_ram::InRAMStore,
+                persistence::{Session, load_trajectory},
+            };
+            let store = Arc::new(InRAMStore::new());
+            let session = Session::create(store.clone()).await?;
+            let id = session.id();
+            let mut agent = Agent::builder(client(), "model").session(session).build()?;
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let call = serde_json::from_value(serde_json::json!({
+                "id":"external","function":{"name":"probe","arguments":"{}"}
+            }))?;
+            agent
+                .run_user_tool(call, async { Err("operation failed".into()) }, &sender)
+                .await?;
+            assert!(matches!(
+                events.try_recv()?,
+                AgentEvent::ToolCall {
+                    origin: CallOrigin::User,
+                    ..
+                }
+            ));
+            assert!(
+                matches!(events.try_recv()?, AgentEvent::ToolFailure {error, ..} if error == "operation failed")
+            );
+            let snapshot = agent.memory().read()?;
+            assert_eq!(snapshot.len(), 2);
+            agent.close().await?;
+            let history = load_trajectory(store.as_ref(), id).await?;
+            assert!(matches!(
+                history.events().last().map(|(_, event)| &event.kind),
+                Some(EventKind::RunFinished { succeeded: false })
+            ));
+            assert_eq!(history.restore_memory()?.messages(), snapshot.messages());
+            Ok(())
+        }
+
+        /// Failure on the third commit rejects intent before polling the operation.
+        #[tokio::test]
+        async fn unconfirmed_user_tool_intent_prevents_dispatch_and_ui_events()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let mut agent = Agent::builder(client(), "model")
+                .recorder(Arc::new(Writer {
+                    log: Log::default(),
+                    fail_at: 3,
+                }))
+                .build()?;
+            let (sender, events) = mpsc::unbounded_channel();
+            let call = serde_json::from_value(serde_json::json!({
+                "id":"external","function":{"name":"probe","arguments":"{}"}
+            }))?;
+            let mut dispatched = false;
+            let operation = async {
+                dispatched = true;
+                Ok(String::new())
+            };
+            assert!(matches!(
+                agent.run_user_tool(call, operation, &sender).await,
+                Err(AgentError::Record(_))
+            ));
+            assert!(!dispatched);
+            assert!(events.is_empty());
+            assert!(agent.memory().read()?.is_empty());
+            Ok(())
         }
 
         /// Fault injection on the edit itself must prevent provider dispatch,

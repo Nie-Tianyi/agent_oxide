@@ -7,7 +7,7 @@
 use super::patch::MessageRef;
 use crate::events::{MessageId, SessionId};
 use std::sync::{
-    Arc, RwLock, RwLockWriteGuard,
+    Arc, OnceLock, RwLock, RwLockWriteGuard,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -46,12 +46,17 @@ impl Default for Memory {
     }
 }
 
+/// Stable publication slot shared by the agent and attached session readers.
+type SnapshotSlot = Arc<RwLock<Arc<Memory>>>;
+
 /// Read-only handle. Snapshots can outlive a callback without holding a lock.
 /// Only one engine may ever claim a handle, including via cloned builders.
 #[derive(Clone, Debug, Default)]
 pub struct SharedMemory {
     /// Copy on write when an observer retains a previous snapshot.
-    inner: Arc<RwLock<Arc<Memory>>>,
+    inner: SnapshotSlot,
+    /// A replacement session follows the original agent slot on every later switch.
+    attached: Arc<OnceLock<SnapshotSlot>>,
     /// Prevent attaching a clone to another engine as writable initial state.
     claimed: Arc<AtomicBool>,
 }
@@ -60,17 +65,28 @@ impl From<Memory> for SharedMemory {
         Self {
             inner: Arc::new(RwLock::new(Arc::new(memory))),
             claimed: Arc::default(),
+            attached: Arc::default(),
         }
     }
 }
 impl SharedMemory {
     /// Take a consistent immutable snapshot. Reports a poisoned writer.
     pub fn read(&self) -> Result<Arc<Memory>, super::ContextError> {
-        self.inner
+        self.attached
+            .get()
+            .unwrap_or(&self.inner)
             .read()
             .map(|m| m.clone())
             .map_err(|_| super::ContextError::Invalid("poisoned context"))
     }
+    /// Connect an incoming session's prebuilt readers directly to the agent's
+    /// permanent slot. The caller holds that slot for writing during handoff.
+    pub(crate) fn follow(&self, agent: &Self) -> Result<(), super::ContextError> {
+        self.attached
+            .set(agent.inner.clone())
+            .map_err(|_| super::ContextError::Invalid("session already attached"))
+    }
+
     /// Reserve the sole writer during construction.
     pub(crate) fn claim(&self) -> Result<(), super::ContextError> {
         self.claimed
@@ -160,11 +176,15 @@ impl PendingHints {
         &self,
         previous: Option<&SessionId>,
         next: SessionId,
+        prepare: impl FnOnce() -> Result<(), super::ContextError>,
     ) -> Result<(), super::ContextError> {
         let mut queue = self.lock()?;
         if queue.owner.as_ref() != previous {
             return Err(super::ContextError::Stale);
         }
+        // Only a successful reservation may change ownership or discard hints.
+        // The callback performs a nonblocking claim or a one-time slot binding.
+        prepare()?;
         queue.owner = Some(next);
         queue.messages.clear();
         Ok(())
@@ -182,8 +202,10 @@ impl PendingHints {
 
 // ── Builder ───────────────────────────────────────────────────────────────────
 
+/// Assemble a detached conversation from initial provider messages.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryBuilder {
+    /// Initial messages in provider order.
     messages: Vec<Message>,
 }
 
@@ -199,6 +221,7 @@ impl MemoryBuilder {
         self
     }
 
+    /// Assign fresh identities to the initial conversation.
     pub fn build(self) -> Memory {
         self.messages.into()
     }

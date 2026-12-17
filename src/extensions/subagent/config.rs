@@ -4,7 +4,7 @@
 ///
 /// Internal type — constructed from a
 /// [`SubagentDef`](crate::subagent::SubagentDef) via
-/// [`SubagentDef::into_config`].  All fields have sensible defaults.
+/// `SubagentDef::into_config`.  All fields have sensible defaults.
 #[derive(Clone, Debug)]
 pub(crate) struct SubagentConfig {
     /// LLM model name for the subagent (e.g. `"deepseek-v4-flash"`).

@@ -3,7 +3,7 @@
 //! This crate maps the NVIDIA OO Agents programming paradigm onto the
 //! existing Agent Oxide `core/` API **without modifying core**.
 //!
-//! The [`agent-macros`] proc-macro crate generates the code; this crate
+//! The `agent-oxide-macros` proc-macro crate generates the code; this crate
 //! provides the runtime support:
 //!
 //! | Module | Role |

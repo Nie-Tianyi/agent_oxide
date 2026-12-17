@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Non-shell tools pass through without checks (their sandboxing is
-//! handled by [`WorkspaceFs`]).
+//! handled by [`crate::sandbox::WorkspaceFs`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

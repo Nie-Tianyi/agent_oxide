@@ -8,6 +8,42 @@ async fn jsonl_passes_shared_contract() {
     crate::persistence::tests::writer_contract(&JsonlStore::new(root.path())).await;
 }
 
+/// Filesystem timestamps can tie. Check pagination against the actual first
+/// page rather than assuming two back-to-back creates have distinct times.
+#[tokio::test]
+async fn listing_skips_unrelated_files_and_resumes_after_known_cursor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(JsonlStore::new(root.path()));
+    let page = |after| {
+        store.list_sessions(SessionQuery {
+            after,
+            limit: NonZeroUsize::MIN,
+        })
+    };
+    assert!(page(None).await?.sessions.is_empty());
+    std::fs::write(root.path().join("unrelated.jsonl"), b"unrelated")?;
+    let mut expected = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let session = Session::create(store.clone()).await?;
+        expected.insert(session.id());
+        session.close().await?;
+    }
+    let first = page(None).await?;
+    assert_eq!(first.sessions.len(), 1);
+    assert_eq!(first.next.as_ref(), Some(&first.sessions[0].id));
+    assert!(expected.remove(&first.sessions[0].id));
+    let last = page(first.next).await?;
+    assert_eq!(last.sessions.len(), 1);
+    assert!(expected.remove(&last.sessions[0].id));
+    assert!(last.next.is_none());
+    assert!(matches!(
+        page(Some(SessionId::fresh())).await,
+        Err(StoreError::Invalid(_))
+    ));
+    Ok(())
+}
+
 /// Create a new log and release its initial writer.
 async fn empty(store: &JsonlStore) -> SessionId {
     let session = Session::create(Arc::new(store.clone())).await.unwrap();

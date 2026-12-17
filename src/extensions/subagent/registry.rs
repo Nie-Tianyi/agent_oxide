@@ -2,8 +2,8 @@
 //!
 //! [`SubagentRegistry`] discovers subagent definitions from Markdown files
 //! on disk (same semantics as the skills registry); [`register_subagents`]
-//! turns each definition into a [`SubagentTool`](super::tool::SubagentTool)
-//! registered on an [`AgentBuilder`](crate::engine::AgentBuilder).
+//! turns each definition into a [`SubagentTool`]
+//! registered on an [`AgentBuilder`].
 
 use std::path::PathBuf;
 

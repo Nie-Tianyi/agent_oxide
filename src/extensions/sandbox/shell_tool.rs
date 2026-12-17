@@ -1,7 +1,7 @@
 //! [`ShellTool`] — the in-library `shell` tool.
 //!
 //! Completes the sandbox story inside the crate: the policy layers
-//! ([`ShellFilter`] via [`SandboxHook`]) and the execution layers
+//! ([`ShellFilter`] via [`crate::sandbox::SandboxHook`]) and the execution layers
 //! ([`ShellRunner`] — env sanitization, watchdog kill, bounded capture,
 //! decoding/truncation) are now both shipped and wired here.  Downstream
 //! crates register this tool instead of hand-wiring layers 4–5:
@@ -32,7 +32,7 @@ use super::shell_runner::{ShellOutput, ShellRunner};
 /// hook was never run".  [`BlockOnly`](ToolApprovalMode::BlockOnly)
 /// keeps the default (hook + tool) wiring working; `DenyUnapproved`
 /// closes the gap when `ShellTool` is used **without**
-/// [`SandboxHook`](crate::sandbox::SandboxHook) in the hook chain.
+/// [`crate::sandbox::SandboxHook`] in the hook chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolApprovalMode {
     /// Block only `Blocked` verdicts — the default, and the only mode
@@ -76,7 +76,7 @@ impl ShellTool {
 }
 
 /// Strict argument parsing — unlike the hook's lenient
-/// [`SandboxHook::parse_command`] (which renders garbage for display),
+/// [`crate::sandbox::SandboxHook::parse_command`] (which renders garbage for display),
 /// the tool must fail closed on malformed input.
 fn parse_command_strict(args: &str) -> Result<(String, Option<u64>), ToolError> {
     let value: Value = serde_json::from_str(args)

@@ -216,7 +216,6 @@ impl<C: LLMClient> EngineContextBuilder<C> {
             return Err(AgentError::DuplicateRecorder);
         }
         if self.inner.session.is_none() {
-            self.inner.memory.claim()?;
             self.inner.session_id = self
                 .inner
                 .memory
@@ -227,7 +226,14 @@ impl<C: LLMClient> EngineContextBuilder<C> {
         }
         self.inner
             .pending_hints
-            .bind(None, self.inner.session_id.clone())?;
+            .bind(None, self.inner.session_id.clone(), || {
+                // Sessions reserve their view at creation. For detached memory,
+                // claim only after every other fallible validation has passed.
+                if self.inner.session.is_none() {
+                    self.inner.memory.claim()?;
+                }
+                Ok(())
+            })?;
         Ok(self.inner)
     }
 }

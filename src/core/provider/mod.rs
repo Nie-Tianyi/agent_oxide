@@ -4,7 +4,7 @@
 //! by the rest of the agent framework: messages, tool definitions, request
 //! and response structures, and streaming primitives.
 //!
-//! Concrete provider implementations (e.g. [`deepseek`]) live in sibling
+//! Concrete provider implementations (e.g. [`crate::deepseek`]) live in sibling
 //! crates and implement [`LLMClient`].
 
 mod client;

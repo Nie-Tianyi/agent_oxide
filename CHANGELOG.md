@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed hint queue binding leaves unclaimed memory available for retry.
+- Readers obtained from an incoming session now follow the live agent context
+  across session switches, including when the previous writer fails to close.
+
 ### Added
 
 - Optional `persistence-sqlite` feature with `SqliteStore`, transactional

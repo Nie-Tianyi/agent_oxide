@@ -84,7 +84,7 @@ fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result
 
 // ── The macro ──────────────────────────────────────────────────────────────
 
-/// Generate a [`Tool`](agent_oxide::agent_oxide::tools::Tool) trait implementation for a struct.
+/// Generate a `agent_oxide::tools::Tool` trait implementation for a struct.
 ///
 /// # Parameters
 ///

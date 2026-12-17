@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 // ── Filesystem ─────────────────────────────────────────────────────────────────
 
-/// Safety limits applied to file reads and writes by [`WorkspaceFs`].
+/// Safety limits applied to file reads and writes by [`crate::sandbox::WorkspaceFs`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct FilesystemConfig {

@@ -29,10 +29,10 @@ use super::progress::ProgressStream;
 /// # Progress streaming
 ///
 /// Every tool returns a [`ProgressStream`] — a boxed, `Send`-able
-/// [`Stream`](futures_core::Stream) of [`Progress`] events.  Short-lived
-/// tools (calculator, file ops) emit a single [`Progress::Done`] event.
-/// Long-running tools (shell) emit [`Progress::InProgress`] updates
-/// followed by [`Progress::Done`].
+/// [`Stream`](futures_core::Stream) of [`crate::tools::Progress`] events.  Short-lived
+/// tools (calculator, file ops) emit a single [`crate::tools::Progress::Done`] event.
+/// Long-running tools (shell) emit [`crate::tools::Progress::InProgress`] updates
+/// followed by [`crate::tools::Progress::Done`].
 pub trait Tool: Send + Sync {
     /// Tool name — used as `function.name` in API requests.
     fn name(&self) -> &str;
@@ -45,7 +45,7 @@ pub trait Tool: Send + Sync {
 
     /// Execute the tool and return a stream of progress events.
     ///
-    /// The final event in the stream **must** be [`Progress::Done`].
+    /// The final event in the stream **must** be [`crate::tools::Progress::Done`].
     fn execute_stream(&self, args: &str) -> Result<ProgressStream, ToolError>;
 
     /// Convert to a [`crate::provider::ToolDef`] for API requests.

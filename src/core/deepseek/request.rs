@@ -1,4 +1,4 @@
-//! DeepSeek-specific request types — wraps [`CompletionRequest`](crate::provider::CompletionRequest)
+//! DeepSeek-specific request types — wraps [`CompletionRequest`]
 //! with provider-specific fields (thinking, reasoning_effort, etc.).
 
 use serde::Serialize;

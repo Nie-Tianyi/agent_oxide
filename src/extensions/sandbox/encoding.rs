@@ -1,11 +1,11 @@
-//! Output encoding and truncation helpers shared between [`ShellTool`]
+//! Output encoding and truncation helpers shared between [`crate::sandbox::ShellTool`]
 //! and user `!command` execution.
 //!
 //! # Windows encoding
 //!
 //! (SKIP ON FIRST READ — this module is platform-specific Win32 FFI for
 //! decoding ANSI code page output. The logic is straightforward:
-//! try UTF-8 first, fall back to [`MultiByteToWideChar`] with the system
+//! try UTF-8 first, fall back to `MultiByteToWideChar` with the system
 //! code page. The FFI declarations at the bottom of the
 //! `#[cfg(target_os = "windows")]` block are direct Windows API bindings
 //! and rarely need modification.)
@@ -24,8 +24,8 @@ pub const MAX_OUTPUT_BYTES: usize = 100_000;
 /// typically output UTF-8 when stdout is not a TTY.
 ///
 /// Strategy: try UTF-8 first — if every byte is valid UTF-8, use it directly.
-/// Otherwise fall back to the Windows [`GetACP`] code page via
-/// [`MultiByteToWideChar`]. On Unix this is just [`String::from_utf8_lossy`].
+/// Otherwise fall back to the Windows `GetACP` code page via
+/// `MultiByteToWideChar`. On Unix this is just [`String::from_utf8_lossy`].
 #[cfg(target_os = "windows")]
 pub fn decode_stdout(bytes: &[u8]) -> String {
     if bytes.is_empty() {

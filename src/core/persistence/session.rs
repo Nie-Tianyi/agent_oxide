@@ -322,6 +322,8 @@ impl Session {
     }
     /// Obtain a read handle for hooks assembled before engine construction.
     /// Empty until attached. Use [Self::memory] for the initial snapshot.
+    /// Once attached, this handle follows the agent across future session
+    /// switches. Previously returned snapshots keep their original contents.
     pub fn shared_memory(&self) -> crate::SharedMemory {
         self.view.clone()
     }
@@ -431,6 +433,43 @@ mod tests {
         async fn close(self) -> Result<(), StoreError> {
             Err(StoreError::Invalid("close failed"))
         }
+    }
+
+    /// The old writer fails at shutdown, after the replacement is already live.
+    #[tokio::test]
+    async fn previous_close_failure_keeps_replacement_writable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let memory = Memory::new();
+        let previous = Session::start(
+            memory.context_id().clone(),
+            FailingWriter,
+            memory,
+            SequenceNumber(std::num::NonZeroU64::MIN),
+            BodyPolicy::Full,
+        )?;
+        // No model requests are made during the handoff.
+        let mut agent = crate::Agent::builder(crate::DeepSeekClient::new("unused"), "model")
+            .session(previous)
+            .build()?;
+        let store = Arc::new(InRAMStore::new());
+        let next = Session::create(store.clone()).await?;
+        let id = next.id();
+        let reader = next.shared_memory();
+        assert!(matches!(
+            agent.switch_session(next).await,
+            Err(crate::AgentError::Session(StoreError::Invalid(
+                "close failed"
+            )))
+        ));
+        assert_eq!(agent.session_id(), &id);
+        assert_eq!(reader.read()?.context_id(), &id);
+        agent.rename_session("replacement").await?;
+        agent.close().await?;
+        assert_eq!(
+            store.metadata(id).await?.title.as_deref(),
+            Some("replacement")
+        );
+        Ok(())
     }
 
     /// A rejected batch stops the queue, preserves the cause and still closes the writer.

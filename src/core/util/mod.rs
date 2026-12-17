@@ -35,7 +35,7 @@ pub fn iso8601_now() -> String {
 ///
 /// The hook registration order decides the ordering inside the tail: the
 /// more volatile an injector, the later it must run, so it lands closer to
-/// the history.  `TodoListHook` is the most volatile ([TODO] changes on
+/// the history.  `TodoListHook` is the most volatile (`[TODO]` changes on
 /// every plan update) and runs last, keeping the rarely-changing
 /// `[COMPACT_SUMMARY]` before it — a plan update then only invalidates the
 /// cache prefix past the history boundary, never the compaction summary.

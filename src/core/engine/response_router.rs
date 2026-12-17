@@ -4,11 +4,11 @@
 //!
 //! Multiple components can need user intervention simultaneously:
 //!
-//! - [`SandboxHook`] — shell command approval in `before_tool_call`.
-//! - [`AskUserQuestionTool`] — LLM-initiated questions during tool execution.
+//! - [`SandboxHook`](crate::sandbox::SandboxHook) — shell command approval in `before_tool_call`.
+//! - `AskUserQuestionTool` — LLM-initiated questions during tool execution.
 //!
 //! Each requester creates its own `sync_channel(0)` pair, registers the
-//! sender under a unique [`request_id`], sends an
+//! sender under a unique `request_id`, sends an
 //! [`InterventionRequired`](crate::AgentEvent::InterventionRequired) event,
 //! and blocks on its own receiver.  The TUI's agent handler routes responses
 //! through this router instead of a single hard-coded channel.

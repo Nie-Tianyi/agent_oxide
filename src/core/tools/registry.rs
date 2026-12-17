@@ -1,7 +1,7 @@
 //! [`ToolRegistry`] — a thread-safe, name-indexed collection of [`Tool`]s.
 //!
 //! Tools are stored as `Arc<dyn Tool>` keyed by [`Tool::name()`]. The registry
-//! can convert all tools to [`ToolDef`](crate::provider::ToolDef)s for API requests
+//! can convert all tools to [`ToolDef`]s for API requests
 //! and dispatch execution by name.
 
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ impl ToolRegistry {
     /// Dispatch execution by name, returning a progress stream.
     ///
     /// - `None` — no tool found with that name.
-    /// - `Some(Ok(stream))` — tool is executing; pull [`Progress`] events from the stream.
+    /// - `Some(Ok(stream))` — tool is executing; pull [`crate::tools::Progress`] events from the stream.
     /// - `Some(Err(e))` — tool failed to start.
     pub fn execute_stream(
         &self,

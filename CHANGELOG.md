@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `RunSnapshot::from_events` and `RunMetrics::snapshot` share live and offline
+  accounting. Use `.metrics(...)` on the builders or Agent Kit and register
+  `TracingObserver` independently. Reports separate child and auxiliary costs,
+  missing usage, provider attempts and measured tool execution.
+
 - `JsonlStore` for opt-in session replay across processes with exclusive writer
   locks, sync-before-acknowledgement, checksums and incomplete-tail recovery.
 - `Agent::switch_session`, cooperative cancellation via `EngineContextBuilder`,
@@ -24,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an optional recorder with asynchronous commit acknowledgements.
 
 ### Changed
+
+- **Breaking** Removed `ObservabilityHook`, `TraceStore`, `TraceEvent` and
+  `SubagentTool::with_trace_store`. Attempts start at one, including in error
+  hooks. The first retry is attempt two. Handle `EventKind::Auxiliary` and
+  additional measurement fields in exhaustive matches. Replace
+  `Memory::usage_history` with bounded `usage_totals` or read the trajectory.
 
 - **Breaking** `SharedMemory` now exposes immutable snapshots. Use
   `Memory::messages()` and `AgentHook::context_patch` for versioned edits.

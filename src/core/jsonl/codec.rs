@@ -29,6 +29,13 @@ enum FactV1 {
     },
     /// Model request descriptor.
     LlmRequested {
+        /// Legacy requests did not expose retries.
+        #[serde(default = "first_attempt")]
+        attempt: NonZeroUsize,
+        #[serde(default)]
+        tool_count: usize,
+        max_tokens: Option<u32>,
+        reasoning_effort: Option<crate::provider::ReasoningEffort>,
         /// Committed context at dispatch. Absent in early v1 recordings.
         #[serde(default)]
         context_version: Option<u64>,
@@ -38,9 +45,15 @@ enum FactV1 {
         streaming: bool,
     },
     /// Failed generation.
-    LlmFailed { step: usize },
+    LlmFailed {
+        step: usize,
+        failure: Option<crate::events::AttemptFailure>,
+    },
+    /// Hook-owned model usage.
+    Auxiliary(crate::events::AuxiliaryCall),
     /// Accepted assistant response.
     LlmCompleted {
+        elapsed: Option<std::time::Duration>,
         step: usize,
         reason: crate::FinishReason,
         usage: Option<crate::Usage>,
@@ -50,6 +63,7 @@ enum FactV1 {
     ToolIntent { request: MessageId, call_id: String },
     /// One attempted or rejected result.
     ToolResult {
+        execution: Option<crate::events::ToolExecution>,
         request: MessageId,
         status: ToolStatus,
         message: RecordedMessage,
@@ -224,4 +238,35 @@ pub(super) fn decode(
         })
         .collect();
     RecordBatch::new(id.clone(), payload.batch_id, previous, records).map_err(|_| corrupt())
+}
+
+/// Earlier v1 requests correspond to one logical dispatch.
+fn first_attempt() -> NonZeroUsize {
+    NonZeroUsize::MIN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decode an early v1 request without guessing extra dispatches. Zero
+    /// attempts are never valid even in a hand-edited record.
+    #[test]
+    fn legacy_requests_default_to_one_and_zero_is_invalid() -> Result<(), serde_json::Error> {
+        let mut record = serde_json::json!({"event":"llm_requested","data":{
+            "step":1,"model":"test","context_len":4,"streaming":true
+        }});
+        let request = FactV1::deserialize(record.clone())?;
+        assert!(matches!(
+            request,
+            EventKind::LlmRequested {
+                attempt: NonZeroUsize::MIN,
+                context_version: None,
+                ..
+            }
+        ));
+        record["data"]["attempt"] = serde_json::json!(0);
+        assert!(FactV1::deserialize(record).is_err());
+        Ok(())
+    }
 }

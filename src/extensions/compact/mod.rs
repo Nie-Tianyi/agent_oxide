@@ -250,24 +250,12 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
             .as_ref()
             .map(|m| m.content.trim_start_matches(COMPACT_SUMMARY_MARKER).trim());
 
-        tracing::info!(
-            drained_count = old.len(),
-            keep_last_n = self.keep_last_n,
-            prev_summary = prev_summary.is_some(),
-            "macro-compaction triggered, summarising drained messages",
-        );
-
         // Build summarisation transcript
         let transcript: String = old
             .iter()
             .map(|m| format!("[{}]: {}", m.role.label(), m.content))
             .collect::<Vec<_>>()
             .join("\n\n");
-        tracing::debug!(
-            message_count = old.len(),
-            transcript_chars = transcript.len(),
-            "macro-compaction transcript built",
-        );
 
         // When a previous summary exists, the output must cover the FULL
         // history (old summary + newly drained messages), not just the
@@ -300,17 +288,10 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
             )
         };
 
-        tracing::debug!(
-            model = %self.compact_model,
-            prompt_chars = prompt.len(),
-            merges_prev_summary = prev_summary.is_some(),
-            "macro-compaction calling summariser",
-        );
-
         let request =
             CompletionRequest::new(&self.compact_model, vec![Message::new(Role::User, prompt)]);
 
-        let result = self.client.generate(request).await;
+        let result = crate::events::generate_auxiliary(&self.client, "compaction", request).await;
 
         match result {
             Ok(resp) => {
@@ -321,13 +302,6 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                     .next()
                     .and_then(|c| c.message.content)
                     .unwrap_or_default();
-                tracing::debug!(
-                    model = %resp.model,
-                    finish_reason = ?finish_reason,
-                    usage = ?resp.usage,
-                    summary_chars = summary.len(),
-                    "macro-compaction summariser succeeded",
-                );
                 if summary.trim().is_empty() || finish_reason != Some(crate::FinishReason::Stop) {
                     // Degenerate model output — treat as failure: leave
                     // the history untouched and gate the next attempt.
@@ -370,7 +344,7 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                 ));
                 return Ok(Some(mem.patch("macro_compact", ops)?));
             }
-            Err(e) => {
+            Err(_) => {
                 // Nothing was drained — the history is fully intact.
                 // Record the failure and gate retries until the context
                 // grows (see the retry gate above).
@@ -379,7 +353,6 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                     .store(prompt_tokens as usize, Ordering::Relaxed);
                 if first_failure {
                     tracing::warn!(
-                        error = %e,
                         prompt_tokens,
                         "Macro-compaction summarisation failed — history untouched; will retry once the context grows",
                     );

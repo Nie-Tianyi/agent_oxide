@@ -293,7 +293,7 @@ impl Memory {
             context_id: self.context_id.clone(),
             version: self.version + 1,
             last_usage: self.last_usage.clone(),
-            usage_history: self.usage_history.clone(),
+            usage_totals: self.usage_totals,
         })
     }
 }

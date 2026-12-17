@@ -159,18 +159,11 @@ impl Tool for ShellTool {
         // backstop for deployments where the hook chain was bypassed.
         match self.filter.classify(&command) {
             CommandVerdict::Blocked { reason } => {
-                tracing::warn!(
-                    command = %command,
-                    reason = %reason,
-                    "Shell command blocked by second-pass filter"
-                );
+                tracing::warn!("Shell command blocked by second-pass filter");
                 return Err(ToolError::Execution(reason));
             }
             CommandVerdict::RequiresApproval if self.mode == ToolApprovalMode::DenyUnapproved => {
-                tracing::warn!(
-                    command = %command,
-                    "Shell command requires approval — DenyUnapproved mode refuses"
-                );
+                tracing::warn!("Shell command requires approval — DenyUnapproved mode refuses");
                 return Err(ToolError::Execution(
                     "command requires user approval (ShellTool running without SandboxHook)".into(),
                 ));

@@ -68,7 +68,7 @@ pub use core::events;
 pub use core::in_ram;
 /// Explicitly selected file-backed session storage.
 pub use core::jsonl;
-/// Full-chain tracing — `TraceEvent`, `TraceStore`, `RunMetrics`.
+/// Confirmed run statistics and opt-in tracing.
 pub use core::observability;
 /// Conversation persistence — save/load threads.
 pub use core::persistence;

@@ -173,6 +173,11 @@ impl<C: LLMClient> EngineContextBuilder<C> {
         self
     }
 
+    /// Subscribe a per-run counter using the same path as offline replay.
+    pub fn metrics(self, metrics: Arc<crate::observability::RunMetrics>) -> Self {
+        self.observer(metrics)
+    }
+
     /// Add a short synchronous observer in registration order.
     pub fn observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
         self.inner.delivery.observers.push(observer);

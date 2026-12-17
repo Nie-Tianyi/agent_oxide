@@ -13,7 +13,7 @@
 //! | Tool | `SkillTool` | `agent_oxide::skills` (writer of `ActiveSkills`) |
 //! | Tool | `SubagentTool` (one per `agents/*.md`) | `agent_oxide::subagent` |
 //! | Tool | `read` / `ls` *(example-local)* | built here on `WorkspaceFs` (sandbox layer 1) |
-//! | Hook | `ObservabilityHook` | `agent_oxide::observability` |
+//! | Observer | `RunMetrics` | `agent_oxide::observability` |
 //! | Store | `Session` | `agent_oxide::persistence` |
 //! | Hook | `SkillHook` | `agent_oxide::skills` |
 //! | Hook | `MicroCompactHook` | `agent_oxide::compact` |
@@ -30,36 +30,8 @@
 //!   that make the sandbox and the subagents usable end to end; they are the
 //!   same shape a downstream harness would write.
 //!
-//! # Chronological hook map — what each assembled hook does, phase by phase
-//!
-//! Registration order is policy order: hooks run in registration order for
-//! every callback, and the first `Err` from `before_tool_call` blocks the
-//! call.  So `ObservabilityHook` is registered **first** (it still receives a
-//! terminal callback when a later hook rejects a call), and `SandboxHook` is
-//! registered **last** (it is the final gate before execution).
-//!
-//! | # | Phase (time flows down) | Callback | Hook | What it implements |
-//! |---|-------------------------|----------|------|--------------------|
-//! | 1 | Run begins | `on_run_start` | `Session` | Session records a run start |
-//! |   |            | `on_run_start` | `ObservabilityHook` | Resets per-run counters/timers, emits `RunStarted` |
-//! |   |            | `on_run_start` | `MacroCompactHook` | Clears the failed-summarisation retry gate |
-//! |   |            | `on_run_start` | `SandboxHook` | Releases shell-quota slots leaked by a cancelled run |
-//! | 2 | Each ReAct iteration | `on_step_start` | `ObservabilityHook` | Records the 1-indexed step, emits `StepStarted` |
-//! | 3 | Before each LLM call | `context_patch` | `MicroCompactHook` | In-place clears stale tool outputs (keeps the most recent 15) |
-//! |   |                     | `context_patch` | `MacroCompactHook` | `prompt_tokens` > 1M → summarises old messages via the cheap model (`.await`) |
-//! |   |                     | `context_patch` | `SkillHook` | Drains activated skills into `[SKILL]` System messages, before the history |
-//! |   |                     | `on_llm_start` | `ObservabilityHook` | Starts the LLM-call timer |
-//! | 4 | LLM responds | `on_llm_end` | `ObservabilityHook` | Records call duration + token usage |
-//! |   |              | `on_llm_error` | `ObservabilityHook` | Records retries/backoff and terminal provider errors |
-//! | 5 | Tool call requested | `before_tool_call` | `SandboxHook` | Total-ops quota; for `shell`: concurrent-slot + deny/auto-approve/user prompt (`ResponseRouter`) + JSONL audit |
-//! |   |                      | `before_tool_call` | `ObservabilityHook` | Starts the per-call tool timer |
-//! | 6 | Tool result | `after_tool_call` | `SandboxHook` | Commits the shell slot, records the op, audits the observation |
-//! |   |             | `after_tool_call` | `ObservabilityHook` | Records tool duration + success |
-//! |   |             | `on_tool_failed` | `SandboxHook` + `ObservabilityHook` | Releases quota + audits the failure / counts the error |
-//! |   |             | `on_tool_rejected` | `SandboxHook` + `ObservabilityHook` | Cancels the reserved slot / counts the rejection |
-//! | 7 | Run ends | `on_run_finish` | `Session` | Confirms the terminal record |
-//! |   |          | `on_run_finish` | `SandboxHook` | Backstop slot release + `__run_finish__` audit entry |
-//! |   |          | `on_run_finish` | `ObservabilityHook` | Emits `RunFinished` with totals; stops streaming |
+//! The sandbox is the last policy gate. RunMetrics and TracingObserver
+//! consume confirmed events independently of hook registration order.
 //!
 //! # Run it
 //!
@@ -84,7 +56,7 @@ use agent_oxide::compact::{
     DEFAULT_COMPACT_ELIGIBLE_TOOLS, DEFAULT_COMPACT_TOKEN_LIMIT, DEFAULT_KEEP_LAST_N,
     DEFAULT_KEEP_RECENT_TOOL_OUTPUTS, MacroCompactHook, MicroCompactHook,
 };
-use agent_oxide::observability::{ObservabilityHook, TraceStore};
+use agent_oxide::observability::{RunMetrics, TracingObserver};
 use agent_oxide::sandbox::audit_logger::AuditLogger;
 use agent_oxide::sandbox::resource_tracker::ResourceTracker;
 use agent_oxide::sandbox::{SandboxConfig, SandboxHook, ShellFilter, ShellTool, WorkspaceFs};
@@ -273,7 +245,7 @@ fn prepare_demo_workspace() -> std::io::Result<PathBuf> {
 struct FullStack {
     agent: Agent<DeepSeekClient>,
     router: Arc<ResponseRouter>,
-    trace_store: Arc<TraceStore>,
+    run_metrics: Arc<RunMetrics>,
     /// Sender half of the agent-event channel — the live run hands it to
     /// `run_with_events`; `SandboxHook` holds a clone of it.
     event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
@@ -284,9 +256,7 @@ struct FullStack {
     workspace: PathBuf,
 }
 
-/// Assemble tools + hooks onto one agent, exactly as `docs/harness-ui-guide.md`
-/// prescribes (policy order: Observability → Persistence → Skills → Compact →
-/// Sandbox; subagents registered last).
+/// Wire the session and observers independently of policy hook order.
 async fn build_stack(
     client: DeepSeekClient,
     workspace: &Path,
@@ -296,7 +266,7 @@ async fn build_stack(
 
     let sandbox_config = SandboxConfig::default();
     let response_router = Arc::new(ResponseRouter::new());
-    let trace_store = Arc::new(TraceStore::new());
+    let run_metrics = Arc::new(RunMetrics::new());
 
     // ── Tools ────────────────────────────────────────────────────────────
     // Discovery first: skills and subagents are plain `.md` files on disk.
@@ -325,8 +295,6 @@ async fn build_stack(
 
     // ── Hooks, in registration = policy order ────────────────────────────
     //
-    // 1. Observability — first so it observes the terminal callback even when
-    //    a later hook (Sandbox) rejects a tool call.
     // ── System prompt: static text + the discovered-skill list ───────────
     let mut system_prompt = String::from(SYSTEM_PROMPT);
     if let Some(section) = skills.system_prompt_section() {
@@ -340,12 +308,11 @@ async fn build_stack(
     )
     .await?;
     let memory = session.shared_memory();
-    let observability = ObservabilityHook::new(trace_store.clone(), memory.clone());
 
     // 3. Skills — the reading half of the SkillTool/ActiveSkills/SkillHook trio.
     let skill_hook = SkillHook::new(active_skills.clone());
 
-    // 4. Micro compaction — clears stale tool outputs in place.
+    // 4. Micro compaction — revises stale tool outputs.
     let micro_compact = MicroCompactHook::new(
         DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
         DEFAULT_COMPACT_ELIGIBLE_TOOLS
@@ -379,7 +346,8 @@ async fn build_stack(
     let mut builder = Agent::builder(client.clone(), MODEL)
         .session(session)
         .tools(parent_tools)
-        .hook(observability)
+        .metrics(run_metrics.clone())
+        .observer(Arc::new(TracingObserver))
         .hook(skill_hook)
         .hook(micro_compact)
         .hook(macro_compact)
@@ -395,7 +363,7 @@ async fn build_stack(
     Ok(FullStack {
         agent: builder.build()?,
         router: response_router,
-        trace_store,
+        run_metrics,
         event_tx,
         tools,
         skills,
@@ -431,13 +399,9 @@ fn print_assembly_report(stack: &FullStack) {
 
     println!("── Hook chain (registration order = policy order) ──");
     for (i, (name, callbacks)) in [
-        (
-            "ObservabilityHook",
-            "on_run_start/finish, on_step_start, on_llm_start/end/error, before/after_tool_call, on_tool_failed/rejected",
-        ),
-        ("SkillHook", "on_llm_start"),
-        ("MicroCompactHook", "on_llm_start"),
-        ("MacroCompactHook", "on_run_start, on_llm_start"),
+        ("SkillHook", "context_patch"),
+        ("MicroCompactHook", "context_patch"),
+        ("MacroCompactHook", "on_run_start, context_patch"),
         (
             "SandboxHook",
             "on_run_start/finish, before_tool_call, after_tool_call, on_tool_failed/rejected",
@@ -454,11 +418,11 @@ fn print_assembly_report(stack: &FullStack) {
     for line in [
         "1  run begins        Session(open) · Observability(reset) · MacroCompact(gate) · Sandbox(stale slots)",
         "2  per ReAct step    Observability(step counter)",
-        "3  before LLM call   MicroCompact(clear) → MacroCompact(summarise) → Skill(inject) → Observability(timer)",
+        "3  before LLM call   Skill(inject) → MicroCompact(clear) → MacroCompact(summarise) → provider timer",
         "4  LLM responds      Observability(duration, tokens, retries)",
-        "5  before tool call  Observability(timer) → Sandbox(quota, classify, prompt, audit)",
+        "5  before tool call  Sandbox(quota, classify, prompt, audit) → intent confirmation → tool timer",
         "6  tool result       Sandbox(slot commit/release) + Observability(metrics)   [after_tool_call / on_tool_failed / on_tool_rejected]",
-        "7  run ends          Session(confirm) · Sandbox(backstop + audit) · Observability(final metrics)",
+        "7  run ends          Sandbox(backstop + audit) · Session(confirm) · Observability(final metrics)",
     ] {
         println!("  {line}");
     }
@@ -619,15 +583,15 @@ async fn drain_events(
 // ── Post-run: what the hooks left on disk ────────────────────────────────────
 
 fn print_artifacts(stack: &FullStack) {
-    let metrics = &stack.trace_store.metrics;
+    let metrics = stack.run_metrics.snapshot();
     println!(
         "[metrics] steps={} llm_calls={} tool_calls={} tool_errors={} rejections={} tokens={}",
-        metrics.steps(),
-        metrics.llm_calls(),
-        metrics.tool_calls(),
-        metrics.tool_errors(),
-        metrics.tool_rejections(),
-        metrics.total_tokens(),
+        metrics.steps,
+        metrics.llm_calls,
+        metrics.tool_calls,
+        metrics.tool_errors,
+        metrics.tool_rejections,
+        metrics.totals().total,
     );
 
     let threads = stack.workspace.join(".agent").join("sessions");

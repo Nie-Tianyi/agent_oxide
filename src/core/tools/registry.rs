@@ -73,14 +73,7 @@ impl ToolRegistry {
         args: &str,
     ) -> Option<Result<crate::ProgressStream, ToolError>> {
         match self.tools.get(name) {
-            Some(tool) => {
-                tracing::debug!(name = %name, "Tool execution started");
-                let result = tool.execute_stream(args);
-                if let Err(e) = &result {
-                    tracing::warn!(name = %name, error = %e, "Tool failed to start");
-                }
-                Some(result)
-            }
+            Some(tool) => Some(tool.execute_stream(args)),
             None => {
                 tracing::warn!(name = %name, "Tool not found in registry");
                 None

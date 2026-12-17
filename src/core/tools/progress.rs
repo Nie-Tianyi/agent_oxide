@@ -25,19 +25,37 @@ pub enum Progress {
 ///
 /// Wraps `Pin<Box<dyn Stream<Item = Progress> + Send>>` and implements
 /// [`Stream`] + [`Debug`] so it interoperates with `Result::unwrap`.
-pub struct ProgressStream(Pin<Box<dyn Stream<Item = Progress> + Send + 'static>>);
+pub struct ProgressStream(
+    /// Tool-owned updates.
+    Pin<Box<dyn Stream<Item = Progress> + Send + 'static>>,
+    /// A per-invocation summary taken after the last update.
+    Option<Box<dyn FnOnce() -> Option<crate::events::ChildRun> + Send>>,
+);
 
 impl ProgressStream {
     /// Wrap a boxed stream.
     pub fn new(inner: Pin<Box<dyn Stream<Item = Progress> + Send + 'static>>) -> Self {
-        Self(inner)
+        Self(inner, None)
+    }
+
+    /// Attach a child summary without introducing UI progress or sharing a parent counter.
+    pub(crate) fn with_child(
+        mut self,
+        summary: impl FnOnce() -> Option<crate::events::ChildRun> + Send + 'static,
+    ) -> Self {
+        self.1 = Some(Box::new(summary));
+        self
+    }
+    /// Drain the isolated child counter once when this invocation ends.
+    pub(crate) fn child_summary(self) -> Option<crate::events::ChildRun> {
+        self.1.and_then(|summary| summary())
     }
 
     /// Create a stream that emits a single [`Progress::Done`] event.
     ///
     /// This is the common case for tools that complete synchronously.
     pub fn done(result: String) -> Self {
-        Self(Box::pin(futures_util::stream::once(async move {
+        Self::new(Box::pin(futures_util::stream::once(async move {
             Progress::Done(result)
         })))
     }
@@ -65,7 +83,7 @@ impl fmt::Debug for ProgressStream {
 
 impl From<Pin<Box<dyn Stream<Item = Progress> + Send + 'static>>> for ProgressStream {
     fn from(inner: Pin<Box<dyn Stream<Item = Progress> + Send + 'static>>) -> Self {
-        Self(inner)
+        Self(inner, None)
     }
 }
 

@@ -76,7 +76,7 @@ impl DeepSeekStream {
                     return Some(Ok(text));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "error while reading SSE stream chunk");
+                    tracing::warn!("error while reading SSE stream chunk");
                     return Some(Err(DeepSeekError::Http(e)));
                 }
             }
@@ -112,8 +112,9 @@ impl DeepSeekStream {
                 Ok(chunk) => return Some(Ok(chunk)),
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
-                        data = %data.chars().take(300).collect::<String>(),
+                        line = e.line(),
+                        column = e.column(),
+                        data_bytes = data.len(),
                         "failed to parse SSE stream chunk",
                     );
                     self.finished = true;

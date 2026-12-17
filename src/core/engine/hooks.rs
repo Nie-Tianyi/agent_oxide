@@ -85,7 +85,7 @@ pub trait AgentHook: Send + Sync {
     }
 
     /// Called after backoff, immediately before a retry request is sent.
-    /// The first retry has attempt number 1.
+    /// The first retry has attempt number 2.
     fn on_llm_retry(&self, _session_id: &str, _attempt: usize) {}
 
     /// Called after receiving a response from the LLM.
@@ -93,7 +93,7 @@ pub trait AgentHook: Send + Sync {
 
     /// Called when an LLM provider call fails.
     ///
-    /// `attempt` is 0-indexed (0 = first failure).  `will_retry` is `true`
+    /// `attempt` is one-based (1 = first request).  `will_retry` is `true`
     /// when the framework will retry after exponential backoff, `false`
     /// when this is the terminal failure (retries exhausted or non-retryable
     /// error).

@@ -222,12 +222,6 @@ impl AgentHook for SandboxHook {
         match self.shell_filter.classify(&command) {
             CommandVerdict::Blocked { reason } => {
                 // Log the block and reject immediately — no prompt.
-                tracing::warn!(
-                    session_id,
-                    command = %command,
-                    reason = %reason,
-                    "Shell command blocked by sandbox policy"
-                );
                 self.audit_logger.log(AuditEntry {
                     timestamp: crate::util::iso8601_now(),
                     session_id: session_id.to_string(),
@@ -249,11 +243,6 @@ impl AgentHook for SandboxHook {
 
             CommandVerdict::AutoApproved => {
                 // Log and allow — no prompt.
-                tracing::debug!(
-                    session_id,
-                    command = %command,
-                    "Shell command auto-approved"
-                );
                 self.audit_logger.log(AuditEntry {
                     timestamp: crate::util::iso8601_now(),
                     session_id: session_id.to_string(),
@@ -267,18 +256,8 @@ impl AgentHook for SandboxHook {
 
             CommandVerdict::RequiresApproval => {
                 // Prompt the user.
-                tracing::debug!(
-                    session_id,
-                    command = %command,
-                    "Shell command requires user approval — prompting"
-                );
                 match self.request_user_approval(tool_call, &command) {
                     Ok(()) => {
-                        tracing::info!(
-                            session_id,
-                            command = %command,
-                            "Shell command approved by user"
-                        );
                         self.audit_logger.log(AuditEntry {
                             timestamp: crate::util::iso8601_now(),
                             session_id: session_id.to_string(),
@@ -293,12 +272,6 @@ impl AgentHook for SandboxHook {
                         // Release the reserved slot — dropping it cancels
                         // the reservation made at the top of
                         // before_tool_call.
-                        tracing::warn!(
-                            session_id,
-                            command = %command,
-                            error = %e,
-                            "Shell command rejected: user denied or approval timed out"
-                        );
                         if let Ok(mut slots) = self.pending_slots.lock() {
                             slots.remove(&tool_call.id);
                         }

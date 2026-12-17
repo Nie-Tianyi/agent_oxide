@@ -74,30 +74,35 @@ pub fn request_intervention(
     // Notify the TUI to render an interactive intervention prompt.
     let _ = agent_tx.send(AgentEvent::InterventionRequired(InterventionRequest {
         request_id: request_id.clone(),
-        title: title.clone(),
-        description: description.clone(),
+        title,
+        description,
         options,
     }));
-    tracing::debug!(
-        request_id = %request_id,
-        title = %title,
-        description_len = description.len(),
-        timeout_secs = timeout.as_secs(),
-        "intervention requested — awaiting user response",
-    );
-
+    let started = std::time::Instant::now();
     // Block until the user responds (with timeout to prevent deadlock).
     let result = rx.recv_timeout(timeout);
+
+    // Standalone callers have no owning engine tool result.
+    let _ = DECISIONS.try_with(|decisions| {
+        use crate::events::{Intervention, InterventionOutcome::*};
+        let outcome = match &result {
+            Ok(response) => response.chosen.map_or(Dismissed, Selected),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => TimedOut,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Disconnected,
+        };
+        decisions.borrow_mut().push(Intervention {
+            request_id: request_id.clone(),
+            elapsed: started.elapsed(),
+            outcome,
+        });
+    });
 
     // ALWAYS clean up — the TUI's route() may have already removed the
     // entry, in which case unregister() is a no-op.
     response_router.unregister(&request_id);
 
     match result {
-        Ok(resp) => {
-            tracing::debug!(request_id = %request_id, "intervention response received");
-            Ok(resp)
-        }
+        Ok(resp) => Ok(resp),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             tracing::warn!(request_id = %request_id, "intervention request timed out");
             Err(InterventionError::Timeout)
@@ -190,4 +195,9 @@ mod tests {
             }
         ));
     }
+}
+
+tokio::task_local! {
+    /// The parent owns the call ID. Scope answers to the exact executing future.
+    pub(super) static DECISIONS: std::cell::RefCell<Vec<crate::events::Intervention>>;
 }

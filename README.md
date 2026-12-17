@@ -113,7 +113,7 @@ Core concepts at a glance:
 | Structured output | `-> T where T: Deserialize + JsonSchema` | Pydantic-style typed returns (auto-retried on parse failure) |
 | Strategy | `#[strategy(predict)]` / `#[strategy(code_act, max_iterations = 15)]` | Single LLM call vs full ReAct loop with tools |
 | Context | `#[context(static)]` / `#[context(dynamic)]` | Context blocks, re-rendered before every LLM call |
-| Full agent | `.into_agent(model)` / `.into_agent_with(model, BuildConfig)` | Promote to `engine::Agent` — all hooks apply (sandbox, persistence, observability, compaction) |
+| Full agent | `.into_agent(model)` / `.into_agent_with(model, BuildConfig)` | Promote to `engine::Agent` — configure session, metrics and policy hooks |
 
 **Rule of thumb:** one-shot tasks that want type-safe returns → **generation
 methods**; conversations, security, persistence → **`into_agent()`**. Full
@@ -361,7 +361,7 @@ agent_oxide/
 │   │   ├── persistence/    # Session, writer contracts and replay
 │   │   ├── in_ram/         # InRAMStore, the process-local reference backend
 │   │   ├── jsonl/          # JsonlStore, locked append-only session files
-│   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
+│   │   └── observability/  # RunMetrics, RunSnapshot and TracingObserver
 │   └── extensions/         # optional capabilities layered on the engine
 │       ├── skills/         # SkillDef, SkillRegistry, SkillTool, SkillHook
 │       ├── compact/        # MicroCompactHook + MacroCompactHook
@@ -397,7 +397,7 @@ provider (no internal deps)   util (no internal deps)   skills (no internal deps
             ↑
 hooks ─────────────── (uses provider + memory + engine + util)
 persistence ───────── (uses provider + engine + memory + deepseek + util)
-observability ─────── (uses provider + engine + memory)
+observability ─────── (uses events + provider)
 sandbox ───────────── (uses engine + memory + provider + util)
 subagent ──────────── (uses provider + tools + engine + memory + observability + util)
 agent_kit ─────────── (uses provider + tools + engine + memory)
@@ -448,7 +448,7 @@ Lifecycle notifications and tool callbacks receive a session ID.
 - `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
 - `on_step_start(&str, step: usize, max_steps: usize)`
 - `on_llm_start(&str, memory: &SharedMemory)`
-- `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (starting at 1).
+- `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (first retry is attempt 2).
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
 - `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
@@ -525,12 +525,35 @@ defaults if the file is missing. Shell output is capped at **100 KB**
 (enforced at read time). Default audit log path: `.agent/audit.jsonl`
 (relative to workspace root).
 
-#### Observability (full-chain tracing)
+#### Run metrics and structured tracing
 
-`ObservabilityHook` captures lifecycle events with timing data and token
-counts via a side channel (`Arc<TraceStore>`) shared between the agent task
-and the UI. `TraceStore` is a thread-safe ring buffer (4096 entries) with
-lock-free `RunMetrics` atomics. Trace events flow via the `tracing` crate.
+Register `Arc<RunMetrics>` through `.metrics(metrics.clone())` on either
+builder or Agent Kit's `BuildConfig`. Read `metrics.snapshot()` from the UI.
+Each confirmed run start resets the counters. To reproduce a completed run
+from its trajectory, use the same reducer on that run's ordered events.
+
+```rust
+use agent_oxide::observability::RunSnapshot;
+let snapshot = RunSnapshot::from_events(history.run(run_id).map(|(_, event)| event));
+let tokens = snapshot.totals();
+```
+
+`steps` counts loop iterations. `llm_calls` counts first dispatches and
+`attempts` includes actual retries. Cancelling a planned backoff adds no
+retry. Model time includes trailing usage chunks. Tool time sums individual
+executions, excludes policy approval, and can exceed wall time for parallel
+tools. A declined request contributes only to requests and rejections.
+
+`direct`, `auxiliary` and `children` separate main model, hook and child
+usage. Each category tracks missing samples. A failed connection with no
+response has no usage sample. Child summaries travel with the parent tool
+result. Hook authors can use `events::generate_auxiliary` for independent
+model calls awaited inside a hook. Old v1 logs expose one attempt per
+recorded request and no historical timing for unmeasured calls.
+
+Add `.observer(Arc::new(TracingObserver))` separately for structured lifecycle
+logs. The application installs the subscriber. The adapter omits message text,
+arguments and results. Session files still contain the bodies needed for replay.
 
 #### Skills system
 

@@ -42,7 +42,7 @@ agent_oxide/
 │   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
 │   │   ├── persistence/    # Confirmed session batches and replay
-│   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
+│   │   └── observability/  # RunMetrics, RunSnapshot and TracingObserver
 │   └── extensions/         # optional capabilities layered on the engine
 │       ├── compact/        # MicroCompactHook, MacroCompactHook
 │       ├── sandbox/        # WorkspaceFs, ShellFilter, SandboxHook, etc.
@@ -669,7 +669,7 @@ agent.run(user_input)
   │     │
   │     ├─ on_llm_start(session_id, &memory).await     ← Compaction happens here
   │     │
-  │     ├─ [LLM API call]
+  │     ├─ [LLM API call, attempt starts at 1]
   │     │     │
   │     │     ├─ success → on_llm_end(session_id, &response)
   │     │     │

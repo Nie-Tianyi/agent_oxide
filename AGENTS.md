@@ -93,7 +93,9 @@ LLM generations, typed returns = structured output — down to the core
   gets a new run ID. Register synchronous observers and at most one async
   recorder. Finish hooks precede terminal confirmation and UI delivery.
 - Core persistence manages sessions, confirmed batches and replay.
-  Core observability provides the tracing adapter and shared run metrics.
+  Register RunMetrics via .metrics() and TracingObserver via .observer().
+  Use RunSnapshot::from_events for replay. Attempts start at one per step.
+  Child summaries attach to tool results. Keep direct and child costs separate.
   Explicit Session supports InRAMStore and JsonlStore. A JSONL writer holds
   an exclusive OS lock. Share its store for reads during a run. Drain runs
   before switching sessions and await shutdown before exiting.

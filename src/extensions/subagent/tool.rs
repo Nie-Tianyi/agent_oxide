@@ -6,11 +6,10 @@
 //! [`ProgressStream`].
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::engine::{Agent, EngineContext};
 use crate::memory::{Memory, SharedMemory};
-use crate::observability::{ObservabilityHook, TraceEvent, TraceStore};
+use crate::observability::RunMetrics;
 use crate::provider::{LLMClient, Message, Role};
 use crate::tools::{Progress, ProgressStream, Tool, ToolError, ToolRegistry, generate_schema};
 use schemars::JsonSchema;
@@ -48,9 +47,6 @@ pub struct SubagentTool<C: LLMClient + Clone + 'static> {
     /// Tool description — the routing signal the parent LLM sees when
     /// deciding which subagent to delegate to.
     tool_description: String,
-    /// Optional trace store — when set, subagent runs emit
-    /// [`TraceEvent::SubagentFinished`] on completion.
-    trace_store: Option<Arc<TraceStore>>,
 }
 
 impl<C: LLMClient + Clone + 'static> Tool for SubagentTool<C> {
@@ -113,14 +109,7 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
             parent_memory,
             tool_name,
             tool_description,
-            trace_store: None,
         }
-    }
-
-    /// Attach a trace store for subagent observability.
-    pub fn with_trace_store(mut self, store: Arc<TraceStore>) -> Self {
-        self.trace_store = Some(store);
-        self
     }
 }
 
@@ -159,9 +148,9 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
         let config = self.config.clone();
         let subagent_tools = Arc::clone(&self.subagent_tools);
         let parent_memory = self.parent_memory.clone();
-        let trace_store = self.trace_store.clone();
+        let child_metrics = Arc::new(RunMetrics::new());
         let run = SubagentRun {
-            child_store: Arc::default(),
+            child_metrics: child_metrics.clone(),
             description: args.description,
             prompt: args.prompt,
             progress_tx,
@@ -170,25 +159,16 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
         // Spawn the sub-agent on the current tokio runtime.
         // `execute_stream` is called from within the async agent loop,
         // so `tokio::spawn` always has an active runtime context.
-        tracing::info!(
-            model = %self.config.model,
-            max_steps = self.config.max_steps,
-            timeout_secs = self
-                .config
-                .timeout_secs
-                .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_SECS),
-            description = %run.description.chars().take(100).collect::<String>(),
-            "sub-agent spawned",
-        );
         tokio::spawn(async move {
-            run_subagent(llm, config, subagent_tools, parent_memory, trace_store, run).await;
+            run_subagent(llm, config, subagent_tools, parent_memory, run).await;
         });
 
         // Return a ProgressStream backed by the channel receiver.
         let stream = futures_util::stream::unfold(progress_rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
-        Ok(ProgressStream::new(Box::pin(stream)))
+        Ok(ProgressStream::new(Box::pin(stream))
+            .with_child(move || child_metrics.snapshot().child()))
     }
 }
 
@@ -196,10 +176,9 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
 
 /// Inputs and per-run state for one invocation of a subagent.
 struct SubagentRun {
-    /// Shared with the child's observability hook.  A run has only one
-    /// terminal event, even when the child makes several LLM calls.
-    /// Read the hook's counters for both normal completion and timeout.
-    child_store: Arc<TraceStore>,
+    /// Isolated counters remain readable after cancellation.
+    child_metrics: Arc<RunMetrics>,
+    /// User-visible task label.
     description: String,
     prompt: String,
     progress_tx: mpsc::UnboundedSender<Progress>,
@@ -210,30 +189,26 @@ async fn run_subagent<C: LLMClient + 'static>(
     config: SubagentConfig,
     subagent_tools: Arc<ToolRegistry>,
     parent_memory: SharedMemory,
-    trace_store: Option<Arc<TraceStore>>,
+
     run: SubagentRun,
 ) {
     let SubagentRun {
-        child_store,
+        child_metrics,
         description,
         prompt,
         progress_tx,
     } = run;
-    let start = Instant::now();
 
     // 1. Build fresh, isolated memory (user prompt is pushed automatically
     //    by `run_with_events` when the agent loop starts).
     let memory = build_subagent_memory(&config, &parent_memory);
 
-    // 2. Build EngineContext for the sub-agent, with its own observability
-    //    hook so internal steps, LLM calls, and tool calls are traced.
-
-    let obs_hook = ObservabilityHook::new(child_store.clone(), memory.clone());
+    // Child events never enter the parent context. Return only a bounded summary.
     let ctx = EngineContext::builder(llm, memory.clone(), subagent_tools, &config.model)
         .max_steps(config.max_steps)
         .max_retries(config.max_retries)
         .streaming(config.streaming)
-        .hook(obs_hook)
+        .metrics(child_metrics.clone())
         .build();
     // A failed assembly produces a terminal tool result without spawning a task.
     let agent = match ctx {
@@ -267,7 +242,6 @@ async fn run_subagent<C: LLMClient + 'static>(
         .unwrap_or_else(|| std::time::Duration::from_secs(DEFAULT_SUBAGENT_TIMEOUT_SECS));
     let deadline = tokio::time::Instant::now() + timeout;
 
-    let metrics = &child_store.metrics;
     let result = loop {
         tokio::select! {
             event = sub_rx.recv() => {
@@ -282,12 +256,12 @@ async fn run_subagent<C: LLMClient + 'static>(
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::warn!(
                     timeout_secs = timeout.as_secs(),
-                    tool_calls = metrics.tool_calls(),
+                    tool_calls = child_metrics.snapshot().tool_calls,
                     "sub-agent timed out, aborting",
                 );
                 agent_handle.abort();
                 let _ = agent_handle.await;
-                emit_subagent_trace(&trace_store, &description, start, &memory, metrics);
+
                 let _ = progress_tx.send(Progress::Done(format!(
                     "Sub-agent timed out after {:.0}s",
                     timeout.as_secs_f64()
@@ -297,23 +271,12 @@ async fn run_subagent<C: LLMClient + 'static>(
         }
     };
 
-    // 7. Emit subagent trace before the final result.
-    emit_subagent_trace(&trace_store, &description, start, &memory, metrics);
-
-    // 8. Agent finished (or panicked).  Emit final result.
-    let duration_ms = start.elapsed().as_millis() as u64;
+    // Closing the stream makes the final counters visible to the parent.
     match result {
         Ok(Ok(answer)) => {
-            tracing::info!(
-                duration_ms = duration_ms,
-                answer_len = answer.len(),
-                tool_calls = metrics.tool_calls(),
-                "sub-agent finished successfully",
-            );
             let _ = progress_tx.send(Progress::Done(answer));
         }
         Ok(Err(e)) => {
-            tracing::error!(error = %e, duration_ms = duration_ms, "sub-agent run failed");
             let _ = progress_tx.send(Progress::Done(format!("Sub-agent error: {e}")));
         }
         Err(join_err) => {
@@ -324,37 +287,9 @@ async fn run_subagent<C: LLMClient + 'static>(
             } else {
                 "Sub-agent task was cancelled".into()
             };
-            tracing::error!(error = %msg, "sub-agent task panicked");
+            tracing::error!("sub-agent task panicked");
             let _ = progress_tx.send(Progress::Done(msg));
         }
-    }
-}
-
-/// Helper — emit a [`TraceEvent::SubagentFinished`] if a trace store is attached.
-fn emit_subagent_trace(
-    trace_store: &Option<Arc<TraceStore>>,
-    description: &str,
-    start: Instant,
-    memory: &SharedMemory,
-    metrics: &crate::observability::RunMetrics,
-) {
-    if let Some(store) = trace_store {
-        let duration = start.elapsed();
-        let usage = memory
-            .read()
-            .map(|mem| mem.cumulative_usage())
-            .unwrap_or_default();
-        store.metrics.add_subagent(description.to_string());
-        store.metrics.add_token_usage(&usage);
-
-        store.emit(TraceEvent::SubagentFinished {
-            description: description.to_string(),
-            steps: metrics.steps(),
-            llm_calls: metrics.llm_calls(),
-            tool_calls: metrics.tool_calls(),
-            usage,
-            duration,
-        });
     }
 }
 
@@ -644,6 +579,102 @@ mod tests {
         assert!(child.is_empty());
     }
 
+    /// The parent calls an actual SubagentTool. Each model response costs
+    /// three tokens. Only the parent messages belong in the restored context.
+    #[tokio::test]
+    async fn child_cost_is_counted_once_on_parent_replay() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::{
+            events::EventKind,
+            observability::RunSnapshot,
+            persistence::{Session, load_trajectory},
+        };
+        use serde_json::json;
+
+        /// Select the scripted response by model and current context.
+        #[derive(Clone)]
+        struct Delegation;
+        impl LLMClient for Delegation {
+            async fn generate(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                unreachable!()
+            }
+            async fn stream(
+                &self,
+                request: CompletionRequest,
+            ) -> Result<BoxStream<'static, Result<StreamChunk, ProviderError>>, ProviderError>
+            {
+                let (delta, reason) = if request.model == "parent" && request.messages.len() == 1 {
+                    (
+                        json!({"tool_calls":[{"index":0,"id":"parent-call","type":"function","function":{"name":"research","arguments":json!({"description":"task","prompt":"private input"}).to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (json!({"content":"done"}), "stop")
+                };
+                let chunk = serde_json::from_value(json!({
+                    "id":"1","model":"m","object":"c","created":1,
+                    "choices":[{"index":0,"delta":delta,"finish_reason":reason}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+                }))
+                .map_err(|error| ProviderError::Parse(error.to_string()))?;
+                Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+            }
+        }
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(crate::jsonl::JsonlStore::new(directory.path()));
+        let session = Session::create(store.clone()).await?;
+        let id = session.id();
+        let mut definition = sample_def("research", "task", &[]);
+        definition.streaming = Some(true);
+        let tool = SubagentTool::new(
+            Delegation,
+            definition,
+            &ToolRegistry::new(),
+            session.shared_memory(),
+            "child",
+        );
+        let metrics = Arc::new(RunMetrics::new());
+        let agent = Agent::builder(Delegation, "parent")
+            .session(session)
+            .tool(tool)
+            .streaming(true)
+            .metrics(metrics.clone())
+            .build()?;
+        agent.run("go").await?;
+        agent.close().await?;
+        let history = load_trajectory(store.as_ref(), id).await?;
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            (
+                snapshot.direct.total,
+                snapshot.children.total,
+                snapshot.totals().total
+            ),
+            (6, 3, 9)
+        );
+        assert_eq!(
+            (snapshot.steps, snapshot.child_runs, snapshot.child_errors),
+            (2, 1, 0)
+        );
+        assert_eq!(
+            snapshot,
+            RunSnapshot::from_events(history.events().map(|(_, event)| event))
+        );
+        assert!(history.events().any(|(_,event)|matches!(&event.kind,EventKind::ToolResult{execution:Some(execution),message,..}
+            if execution.child.as_ref().is_some_and(|child|child.run_id!=event.run_id) && message.body.tool_call_id.as_deref()==Some("parent-call"))));
+        assert!(
+            !history
+                .restore_memory()?
+                .messages()
+                .iter()
+                .any(|message| message.content == "private input")
+        );
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn child_metrics_cover_retries_failures_and_timeout() {
         use serde_json::json;
@@ -700,11 +731,10 @@ mod tests {
             ("failure", "Sub-agent error", 3),
             ("interrupted", "Sub-agent error", 3),
         ] {
-            let parent = Arc::new(TraceStore::new());
-            let child = Arc::new(TraceStore::new());
+            let child = Arc::new(RunMetrics::new());
             let (progress_tx, mut rx) = mpsc::unbounded_channel();
             let run = SubagentRun {
-                child_store: child.clone(),
+                child_metrics: child.clone(),
                 description: case.into(),
                 prompt: "go".into(),
                 progress_tx,
@@ -717,7 +747,6 @@ mod tests {
                 },
                 Arc::new(parent_registry(&["read"])),
                 parent_memory(),
-                Some(parent.clone()),
                 run,
             )
             .await;
@@ -729,19 +758,19 @@ mod tests {
             }
             assert_eq!(answers.len(), 1, "{case}");
             assert!(answers[0].starts_with(prefix), "{case}: {answers:?}");
-            let m = &child.metrics;
+            let m = child.snapshot();
+            assert_eq!((m.steps, m.llm_calls, m.attempts), (2, 2, 3), "{case}");
             assert_eq!(
-                (m.steps(), m.llm_calls(), m.llm_calls_total()),
-                (2, 2, 3),
-                "{case}"
-            );
-            assert_eq!(
-                (m.tool_calls(), m.tool_errors(), m.tool_rejections()),
+                (m.tool_calls, m.tool_errors, m.tool_rejections),
                 (2, 1, 0),
                 "{case}"
             );
-            assert_eq!(m.total_tokens(), tokens, "{case}");
-            assert_eq!(parent.metrics.total_tokens(), tokens, "{case}");
+            assert_eq!(m.direct.total, tokens, "{case}");
+            assert_eq!(
+                m.child().map(|child| child.tokens.total),
+                Some(tokens),
+                "{case}"
+            );
         }
     }
 }

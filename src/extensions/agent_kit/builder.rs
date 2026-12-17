@@ -28,6 +28,8 @@ pub struct BuildConfig {
     pub memory: Option<SharedMemory>,
     /// A prepared session supplies its own system seed and restored context.
     pub session: Option<crate::persistence::Session>,
+    /// Optional per-run counters shared with the caller.
+    pub metrics: Option<Arc<crate::observability::RunMetrics>>,
     /// Extra lifecycle hooks appended after the derive-generated ones.
     pub extra_hooks: Vec<Box<dyn AgentHook>>,
     /// Queue for user hints injected during active runs.
@@ -41,6 +43,7 @@ impl std::fmt::Debug for BuildConfig {
             .field("max_retries", &self.max_retries)
             .field("streaming", &self.streaming)
             .field("session", &self.session.is_some())
+            .field("metrics", &self.metrics.is_some())
             .field("memory", &self.memory.is_some())
             .field("extra_hooks", &self.extra_hooks.len())
             .field("pending_hints", &self.pending_hints.is_some())
@@ -56,6 +59,7 @@ impl Default for BuildConfig {
             streaming: crate::engine::DEFAULT_STREAMING,
             memory: None,
             session: None,
+            metrics: None,
             extra_hooks: Vec::new(),
             pending_hints: None,
         }
@@ -63,6 +67,12 @@ impl Default for BuildConfig {
 }
 
 impl BuildConfig {
+    /// Subscribe a run counter independently of policy hooks.
+    pub fn metrics(mut self, metrics: Arc<crate::observability::RunMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     pub fn max_steps(mut self, n: usize) -> Self {
         self.max_steps = n;
         self
@@ -167,6 +177,9 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
             .max_steps(self.config.max_steps)
             .max_retries(self.config.max_retries)
             .streaming(self.config.streaming);
+        if let Some(metrics) = self.config.metrics {
+            builder = builder.metrics(metrics);
+        }
         if let Some(hints) = self.config.pending_hints {
             builder = builder.pending_hints(hints);
         }

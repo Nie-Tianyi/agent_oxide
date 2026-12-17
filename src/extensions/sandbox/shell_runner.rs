@@ -134,11 +134,7 @@ impl ShellRunner {
         // the timeout while gigabytes stream in).
         let exit_status = loop {
             if capture.truncated() {
-                tracing::warn!(
-                    pid,
-                    command = %command,
-                    "Output budget exceeded — killing process tree"
-                );
+                tracing::warn!(pid, "Output budget exceeded — killing process tree");
                 watchdog::kill_tree(pid);
                 break child.wait().map_err(ShellRunnerError::Io)?;
             }

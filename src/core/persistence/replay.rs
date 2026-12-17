@@ -160,6 +160,7 @@ impl Trajectory {
                         request,
                         status,
                         message,
+                        ..
                     } => {
                         let pending = group.as_mut().ok_or_else(corrupt)?;
                         let call_id = message.body.tool_call_id.as_ref().ok_or_else(corrupt)?;
@@ -200,7 +201,10 @@ impl Trajectory {
                     } if group.is_none()
                         && *context_len == memory.len()
                         && context_version.is_none_or(|v| v == memory.version()) => {}
-                    EventKind::StepStarted(_) | EventKind::LlmFailed { .. } if group.is_none() => {}
+                    EventKind::Auxiliary(_)
+                    | EventKind::StepStarted(_)
+                    | EventKind::LlmFailed { .. }
+                        if group.is_none() => {}
                     EventKind::RunCancelled | EventKind::RunFinished { .. } if group.is_none() => {
                         active = None
                     }

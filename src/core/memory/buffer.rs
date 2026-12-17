@@ -29,9 +29,8 @@ pub struct Memory {
     /// Token usage from the most recent LLM response.
     /// `None` until the first LLM call completes.
     pub last_usage: Option<Usage>,
-    /// Per-call token usage history, appended alongside `last_usage`.
-    /// Used for trace persistence and cumulative metrics.
-    pub usage_history: Vec<Usage>,
+    /// Bounded totals for accepted messages. Read the trajectory for individual samples.
+    pub usage_totals: crate::events::TokenTotals,
 }
 
 impl Default for Memory {
@@ -42,7 +41,7 @@ impl Default for Memory {
             context_id: SessionId::fresh(),
             version: 0,
             last_usage: None,
-            usage_history: Vec::new(),
+            usage_totals: Default::default(),
         }
     }
 }
@@ -217,23 +216,6 @@ impl Memory {
     pub fn builder() -> MemoryBuilder {
         MemoryBuilder::new()
     }
-
-    /// Sum recorded usage for the conversation.  The most recent response
-    /// is already in `usage_history` when the engine records it.  Fall back
-    /// to `last_usage` only for memory populated without a history.
-    pub(crate) fn cumulative_usage(&self) -> Usage {
-        if self.usage_history.is_empty() {
-            return self.last_usage.clone().unwrap_or_default();
-        }
-        self.usage_history
-            .iter()
-            .fold(Usage::default(), |mut sum, u| {
-                sum.prompt_tokens += u.prompt_tokens;
-                sum.completion_tokens += u.completion_tokens;
-                sum.total_tokens += u.total_tokens;
-                sum
-            })
-    }
 }
 
 impl From<Vec<Message>> for Memory {
@@ -281,7 +263,7 @@ impl Memory {
     /// Apply a confirmed response's accounting once during execution or replay.
     /// An unknown usage clears the last sample without inventing a history entry.
     pub(crate) fn accept_usage(&mut self, usage: Option<Usage>) {
-        self.usage_history.extend(usage.iter().cloned());
+        self.usage_totals.record(usage.as_ref());
         self.last_usage = usage;
     }
 
@@ -358,7 +340,7 @@ mod tests {
         ] {
             assert_eq!(mem.messages(), &msgs[..count], "{case}");
             assert!(
-                mem.last_usage.is_none() && mem.usage_history.is_empty(),
+                mem.last_usage.is_none() && mem.usage_totals == Default::default(),
                 "{case}"
             );
         }
@@ -417,23 +399,25 @@ mod tests {
     }
 
     #[test]
-    fn usage_totals_prefer_history() {
-        let mut mem = Memory::new();
-        let totals = |m: &Memory| {
-            let u = m.cumulative_usage();
-            (u.prompt_tokens, u.completion_tokens, u.total_tokens)
-        };
-        assert_eq!(totals(&mem), (0, 0, 0));
-        let u = Usage {
-            prompt_tokens: 1,
-            completion_tokens: 2,
-            total_tokens: 3,
-        };
-        mem.last_usage = Some(u.clone());
-        assert_eq!(totals(&mem), (1, 2, 3));
-        mem.usage_history.push(u.clone());
-        assert_eq!(totals(&mem), (1, 2, 3));
-        mem.usage_history.push(u);
-        assert_eq!(totals(&mem), (2, 4, 6));
+    fn cumulative_usage_keeps_known_samples_and_counts_unknowns() {
+        let mut memory = Memory::new();
+        for _ in 0..2 {
+            memory.accept_usage(Some(Usage {
+                prompt_tokens: 1,
+                completion_tokens: 2,
+                total_tokens: 3,
+            }));
+        }
+        memory.accept_usage(None);
+        assert!(memory.last_usage.is_none());
+        assert_eq!(
+            memory.usage_totals,
+            crate::events::TokenTotals {
+                prompt: 2,
+                completion: 4,
+                total: 6,
+                missing: 1
+            }
+        );
     }
 }

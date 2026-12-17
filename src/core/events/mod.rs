@@ -121,6 +121,9 @@ pub enum ToolStatus {
     Failed,
 }
 
+mod measurement;
+pub use measurement::*;
+
 /// Facts emitted by the engine. Token previews never become records.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EventKind {
@@ -137,6 +140,14 @@ pub enum EventKind {
     },
     /// Logical request after hooks and before provider dispatch.
     LlmRequested {
+        /// One-based dispatch within this step.
+        attempt: NonZeroUsize,
+        /// Number of tool definitions supplied.
+        tool_count: usize,
+        /// Optional generation limit.
+        max_tokens: Option<u32>,
+        /// Reasoning setting sent to the provider.
+        reasoning_effort: Option<crate::provider::ReasoningEffort>,
         /// Committed context at dispatch. Absent in early v1 recordings.
         context_version: Option<u64>,
         /// One-based logical step.
@@ -148,13 +159,19 @@ pub enum EventKind {
         /// Whether the provider uses a stream.
         streaming: bool,
     },
-    /// Failed provider call or invalid response. No preview becomes a message.
+    /// A hook's independent model call, excluded from the main step budget.
+    Auxiliary(AuxiliaryCall),
+    /// Failure before accepting an assistant message.
     LlmFailed {
+        /// Absent for legacy failures.
+        failure: Option<AttemptFailure>,
         /// Logical step of the failure.
         step: usize,
     },
     /// Accepted response. Tool requests remain pending until their group commits.
     LlmCompleted {
+        /// Time through the last stream chunk, excluding backoff and persistence.
+        elapsed: Option<std::time::Duration>,
         /// Logical step of the response.
         step: usize,
         /// Actual provider finish metadata.
@@ -173,6 +190,8 @@ pub enum EventKind {
     },
     /// One final result, stored once independently of context order.
     ToolResult {
+        /// Actual dispatch and origin. Missing in earlier recordings.
+        execution: Option<ToolExecution>,
         /// Assistant request identity.
         request: MessageId,
         /// Distinguishes rejection from attempted execution.

@@ -285,6 +285,37 @@ Use `Agent::switch_session` only after draining old work. It replaces shared
 memory, clears pending hints and awaits the previous writer's close.
 A close error at that point leaves the new session installed.
 
+### SQLite sessions
+
+Enable `persistence-sqlite` to build the bundled SQLite driver. The default
+build has no database dependency. Open a local file in an existing private
+directory and share the store across sessions.
+
+```rust
+use agent_oxide::{persistence::Session, sqlite::SqliteStore};
+use std::sync::Arc;
+
+async fn resume() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(SqliteStore::open("sessions.db").await?);
+    let session = Session::create(store.clone()).await?;
+    let id = session.id();
+    session.close().await?;
+    let reopened = Session::open(store, id).await?;
+    reopened.close().await?;
+    Ok(())
+}
+```
+
+Each open starts one worker thread. A transaction commits records, the batch
+ID and the session title and tail together. SQLite uses WAL with full sync
+and waits up to 500 ms for a busy lock. Another writer for the same session
+gets `StoreError::Busy`. Retry an uncertain commit with the original batch.
+
+Keep the database, WAL, shared memory and adjacent `sessions.db.locks/`
+directory private. Message bodies are plaintext. Use a single path per
+database without hard-link aliases. Leave lock files in place across restarts.
+Close agents before moving the database and use SQLite-aware backups.
+
 ### Legacy snapshots and masked archives
 
 Import only trusted v1 JSON snapshots. The following command creates a new
@@ -361,7 +392,7 @@ impl EchoTool {
 - **Compaction** retains original tool outputs and summaries in session
   history while updating the active context through versioned patches.
 - **Persistence** records confirmed batches through an attached session.
-  Choose `InRAMStore` or `JsonlStore` when creating or reopening it.
+  Choose `InRAMStore`, `JsonlStore` or the optional `SqliteStore` when creating or reopening it.
 - **Skills** — `.md` files with YAML frontmatter discovered at startup;
   `SkillTool` lets the LLM load one by name, `SkillHook` injects active
   skills as System messages.
@@ -389,6 +420,7 @@ agent_oxide/
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
 │   │   ├── persistence/    # Session, writer contracts and replay
 │   │   ├── in_ram/         # InRAMStore, the process-local reference backend
+│   │   ├── sqlite/         # Optional SQLite session store and worker thread
 │   │   ├── jsonl/          # JsonlStore, locked append-only session files
 │   │   └── observability/  # RunMetrics, RunSnapshot and TracingObserver
 │   └── extensions/         # optional capabilities layered on the engine

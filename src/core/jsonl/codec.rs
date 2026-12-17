@@ -3,107 +3,9 @@
 //! The wire projection is separate from the engine's evolving event enum.
 
 use super::*;
+use crate::persistence::wire::RecordV1;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::num::NonZeroUsize;
-
-/// Explicitly enumerate supported event variants so adding a new runtime
-/// transition forces a decision about wire compatibility.
-#[derive(Serialize, Deserialize)]
-#[serde(
-    remote = "EventKind",
-    tag = "event",
-    content = "data",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum FactV1 {
-    /// Invocation entry.
-    RunStarted,
-    /// Logical model step.
-    StepStarted(NonZeroUsize),
-    /// Confirmed input.
-    Input {
-        hint: bool,
-        message: RecordedMessage,
-    },
-    /// Model request descriptor.
-    LlmRequested {
-        /// Legacy requests did not expose retries.
-        #[serde(default = "first_attempt")]
-        attempt: NonZeroUsize,
-        #[serde(default)]
-        tool_count: usize,
-        max_tokens: Option<u32>,
-        reasoning_effort: Option<crate::provider::ReasoningEffort>,
-        /// Committed context at dispatch. Absent in early v1 recordings.
-        #[serde(default)]
-        context_version: Option<u64>,
-        step: usize,
-        model: String,
-        context_len: usize,
-        streaming: bool,
-    },
-    /// Failed generation.
-    LlmFailed {
-        step: usize,
-        failure: Option<crate::events::AttemptFailure>,
-    },
-    /// Hook-owned model usage.
-    Auxiliary(crate::events::AuxiliaryCall),
-    /// Accepted assistant response.
-    LlmCompleted {
-        elapsed: Option<std::time::Duration>,
-        step: usize,
-        reason: crate::FinishReason,
-        usage: Option<crate::Usage>,
-        message: RecordedMessage,
-    },
-    /// Confirmed approval.
-    ToolIntent { request: MessageId, call_id: String },
-    /// One attempted or rejected result.
-    ToolResult {
-        execution: Option<crate::events::ToolExecution>,
-        request: MessageId,
-        status: ToolStatus,
-        message: RecordedMessage,
-    },
-    /// Publication marker.
-    ToolGroupCommitted(MessageId),
-    /// Confirmed cooperative cancellation.
-    RunCancelled,
-    /// Ordered context delta confirmed before publication.
-    ContextEdited(Arc<crate::memory::ContextPatch>),
-    /// A direct application invocation, paired with the usual intent and result.
-    UserToolRequested(RecordedMessage),
-    /// Run terminal.
-    RunFinished { succeeded: bool },
-}
-
-/// Session identity appears once in the batch header.
-#[derive(Serialize, Deserialize)]
-#[serde(
-    tag = "type",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum RecordV1 {
-    /// Original preloaded context.
-    Created(Arc<[RecordedMessage]>),
-    /// Imported or masked seed with explicit recovery limitations.
-    Seeded(HistoryOrigin, Arc<[RecordedMessage]>),
-    /// New display title.
-    Renamed(String),
-    /// Ordered engine transition.
-    Execution {
-        /// Invocation association.
-        run_id: RunId,
-        /// Frozen wire representation.
-        #[serde(with = "FactV1")]
-        fact: EventKind,
-    },
-}
 
 /// Serialized content protected by the checksum.
 #[derive(Serialize, Deserialize)]
@@ -160,21 +62,7 @@ impl Write for Buffer {
 
 /// Encode before touching the destination. The limit includes framing and LF.
 pub(super) fn encode(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>, StoreError> {
-    let records = batch
-        .records()
-        .iter()
-        .map(|record| match record {
-            SessionRecord::SessionCreated(initial) => RecordV1::Created(initial.clone()),
-            SessionRecord::Seeded(origin, initial) => {
-                RecordV1::Seeded(origin.clone(), initial.clone())
-            }
-            SessionRecord::Renamed(title) => RecordV1::Renamed(title.clone()),
-            SessionRecord::Execution(event) => RecordV1::Execution {
-                run_id: event.run_id,
-                fact: event.kind.clone(),
-            },
-        })
-        .collect();
+    let records = batch.records().iter().map(RecordV1::from).collect();
     let payload = Payload {
         schema_version: batch.schema_version(),
         session_id: batch.session_id().as_str().into(),
@@ -232,47 +120,7 @@ pub(super) fn decode(
     let records = payload
         .records
         .into_iter()
-        .map(|record| match record {
-            RecordV1::Created(initial) => SessionRecord::SessionCreated(initial),
-            RecordV1::Seeded(origin, initial) => SessionRecord::Seeded(origin, initial),
-            RecordV1::Renamed(title) => SessionRecord::Renamed(title),
-            RecordV1::Execution { run_id, fact } => SessionRecord::Execution(EngineEvent {
-                session_id: id.clone(),
-                run_id,
-                kind: fact,
-            }),
-        })
+        .map(|record| record.into_record(id))
         .collect();
     RecordBatch::new(id.clone(), payload.batch_id, previous, records).map_err(|_| corrupt())
-}
-
-/// Earlier v1 requests correspond to one logical dispatch.
-fn first_attempt() -> NonZeroUsize {
-    NonZeroUsize::MIN
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Decode an early v1 request without guessing extra dispatches. Zero
-    /// attempts are never valid even in a hand-edited record.
-    #[test]
-    fn legacy_requests_default_to_one_and_zero_is_invalid() -> Result<(), serde_json::Error> {
-        let mut record = serde_json::json!({"event":"llm_requested","data":{
-            "step":1,"model":"test","context_len":4,"streaming":true
-        }});
-        let request = FactV1::deserialize(record.clone())?;
-        assert!(matches!(
-            request,
-            EventKind::LlmRequested {
-                attempt: NonZeroUsize::MIN,
-                context_version: None,
-                ..
-            }
-        ));
-        record["data"]["attempt"] = serde_json::json!(0);
-        assert!(FactV1::deserialize(record).is_err());
-        Ok(())
-    }
 }

@@ -64,6 +64,19 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    /// Database operation failed before confirmation.
+    #[error("{operation} failed for {path:?} (session {session:?}): {source}")]
+    Database {
+        /// Failed worker operation.
+        operation: &'static str,
+        /// Database file.
+        path: std::path::PathBuf,
+        /// Target when operating on one session.
+        session: Option<SessionId>,
+        /// Driver or encoding failure.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// A gap or impossible transition prevented replay.
     #[error("invalid history in {0:?} at sequence {1}")]
     Corrupt(SessionId, u64),

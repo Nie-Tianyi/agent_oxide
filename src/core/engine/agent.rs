@@ -3525,14 +3525,15 @@ mod tests {
     /// Three tool steps in one run exercise repeated summary replacement.
     /// Compare provider inputs against the replay prefix at every request.
     #[tokio::test]
-    async fn cold_replay_preserves_original_tools_and_every_compacted_request() {
+    async fn cold_replay_preserves_original_tools_and_every_compacted_request()
+    -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
             compact::{MacroCompactHook, MicroCompactHook},
             jsonl::JsonlStore,
             persistence::{Session, load_trajectory},
         };
         for compact in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = tempfile::tempdir()?;
             let store = || Arc::new(JsonlStore::new(directory.path()));
             let session =
                 Session::create_with_messages(store(), vec![Message::new(Role::System, "seed")])
@@ -3565,6 +3566,8 @@ mod tests {
             let before = agent.memory().read().unwrap();
             agent.close().await.unwrap();
             let history = load_trajectory(store().as_ref(), id.clone()).await.unwrap();
+            #[cfg(feature = "persistence-sqlite")]
+            let history = crate::sqlite::tests::reopen_copy(&history).await?;
             let live = metrics.snapshot();
             assert_eq!(live.auxiliary_calls, if compact { 3 } else { 0 });
             assert_eq!(
@@ -3631,6 +3634,7 @@ mod tests {
             resumed.close().await.unwrap();
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3660,14 +3664,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt() {
+    async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt()
+    -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
             in_ram::InRAMStore,
             persistence::{Session, load_trajectory, restore_memory},
         };
         for streaming in [false, true] {
             exercise(Arc::new(InRAMStore::new()), streaming).await;
-            let directory = tempfile::tempdir().unwrap();
+            #[cfg(feature = "persistence-sqlite")]
+            {
+                let directory = tempfile::tempdir()?;
+                let store =
+                    crate::sqlite::SqliteStore::open(directory.path().join("sessions.db")).await?;
+                exercise(Arc::new(store), streaming).await;
+            }
+            let directory = tempfile::tempdir()?;
             exercise(
                 Arc::new(crate::jsonl::JsonlStore::new(directory.path())),
                 streaming,
@@ -3736,6 +3748,7 @@ mod tests {
                 ["seed", "hi", "partial", "end", "next", "again"]
             );
         }
+        Ok(())
     }
 
     /// Exercise delivery at the engine boundary with an in-process writer.

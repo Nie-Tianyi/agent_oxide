@@ -33,6 +33,7 @@ mod contract;
 pub use archive::{BodyPolicy, HistoryOrigin, import_legacy_json};
 mod replay;
 mod session;
+pub(crate) mod wire;
 pub use contract::*;
 pub use replay::{PendingCall, Trajectory, load_trajectory, restore_memory};
 pub use session::Session;

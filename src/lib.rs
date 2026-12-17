@@ -46,6 +46,7 @@
 //! | [`tools`] | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
 //! | [`events`] | Execution facts, observers and recorders |
 //! | [`jsonl`] | Append-only session files |
+//! | `sqlite` | Transactional sessions with `persistence-sqlite` |
 //! | [`in_ram`] | Process-local session storage |
 //! | [`engine`] | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 //! | [`util`] | Shared utilities (`iso8601_now`) |
@@ -72,6 +73,8 @@ pub use core::jsonl;
 pub use core::observability;
 /// Conversation persistence — save/load threads.
 pub use core::persistence;
+#[cfg(feature = "persistence-sqlite")]
+pub use core::sqlite;
 
 /// LLM provider abstraction — `LLMClient` trait and shared types.
 pub use core::provider;
@@ -139,6 +142,8 @@ pub use serde_json;
 
 /// Convenience prelude — the most commonly used types and macros.
 pub mod prelude {
+    #[cfg(feature = "persistence-sqlite")]
+    pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
         Agent, AgentBuilder, AgentHook, DeepSeekClient, LLMClient, Memory, Message, Role,
         SharedMemory, Tool, ToolRegistry, agent_impl, agent_kit, compact, deepseek, engine, events,

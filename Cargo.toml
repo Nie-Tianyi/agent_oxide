@@ -9,7 +9,11 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 
+[features]
+persistence-sqlite = ["dep:sqlite-driver"]
+
 [dependencies]
+sqlite-driver = { package = "sqlite", version = "0.37.4", features = ["bundled"], optional = true }
 async-trait = "0.1"
 # Proc macros — #[derive(Agent)], #[agent_impl], #[tool].
 agent-oxide-macros = { version = "0.9.0", path = "agent_oxide-macros" }

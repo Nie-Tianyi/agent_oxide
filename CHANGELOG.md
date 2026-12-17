@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `persistence-sqlite` feature with `SqliteStore`, transactional
+  session replay, cross-process writer locks and exact batch retries.
+
 - Explicit v1 JSON migration via `import_legacy_json` with SHA-256 duplicate
   detection and partial-history provenance. See the `import_legacy` example.
 - `Session::create_with_policy` supports masked archives for evaluation.

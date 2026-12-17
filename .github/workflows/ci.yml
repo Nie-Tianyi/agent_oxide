@@ -22,31 +22,48 @@ jobs:
 
   clippy:
     name: clippy
+    strategy:
+      matrix:
+        features: ["", "--no-default-features --features persistence-sqlite", "--all-features"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --all --all-targets --locked
+      - run: cargo clippy --all --all-targets --locked ${{ matrix.features }}
 
   test:
     name: test
+    strategy:
+      matrix:
+        features: ["", "--no-default-features --features persistence-sqlite", "--all-features"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all --locked
+      - run: cargo test --all --locked ${{ matrix.features }}
+
+      - name: Keep database drivers out of default builds
+        if: matrix.features == ''
+        run: |
+          cargo tree --workspace --locked --prefix none > default-tree.txt
+          if grep -Eq '^(sqlite|sqlite3-src|sqlite3-sys|rusqlite|libsqlite3-sys) ' default-tree.txt; then
+            exit 1
+          fi
 
   msrv:
     name: msrv (1.88)
+    strategy:
+      matrix:
+        features: ["", "--no-default-features --features persistence-sqlite", "--all-features"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
       # --locked: fail loudly instead of silently re-resolving the lockfile
       # (newest deps may require newer rustc than the MSRV).
-      - run: cargo build --all --locked
+      - run: cargo build --all --locked ${{ matrix.features }}
 
   audit:
     name: audit
@@ -70,7 +87,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      - run: cargo deny check
+      - run: cargo deny --all-features check
 
   coverage:
     name: coverage
@@ -83,7 +100,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - run: cargo llvm-cov --all --lcov --output-path lcov.info
+      - run: cargo llvm-cov --all --all-features --lcov --output-path lcov.info
       - uses: codecov/codecov-action@v5
         with:
           files: lcov.info

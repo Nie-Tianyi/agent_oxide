@@ -9,5 +9,7 @@ pub mod memory;
 pub mod observability;
 pub mod persistence;
 pub mod provider;
+#[cfg(feature = "persistence-sqlite")]
+pub mod sqlite;
 pub mod tools;
 pub mod util;

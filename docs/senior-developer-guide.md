@@ -1485,7 +1485,17 @@ task if it runs past `timeout_secs`.
 
 ### Session lifecycle
 
-Create a session on `InRAMStore` or `JsonlStore`, then attach it to exactly
+With `persistence-sqlite`, await `SqliteStore::open(path)` once and share
+the handle. Each connection runs on a dedicated thread with a 32-job queue.
+A per-session OS lock covers the entire lease, including queued appends
+whose callers stopped waiting. SQLite serializes writers only during short
+`BEGIN IMMEDIATE` transactions. Reusing a prepared insert per record bounds
+the parameter count. The primary key orders records by session and sequence,
+and a second index groups records by run. A retry looks up the original
+batch before checking the tail. JSONL and SQLite share the v1 record codec.
+SQLite positions are limited to positive signed 64-bit integers.
+
+Create a session on `InRAMStore`, `JsonlStore` or `SqliteStore`, then attach it to exactly
 one agent. Use `Session::create_with_messages` to seed a system prompt.
 `Agent::flush` is a barrier and `Agent::close` releases the writer.
 Open the same UUID to resume. An independent writer receives `Busy` while

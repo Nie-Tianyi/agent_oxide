@@ -64,8 +64,13 @@ impl Trajectory {
     /// Rebuild this exact window. Never publish a partial tool group.
     ///
     /// # Errors
-    /// Reports missing results or malformed history.
+    /// Reports masked bodies, missing results or malformed history.
     pub fn restore_memory(&self) -> Result<Memory, StoreError> {
+        if self.batches.first().is_some_and(|batch| {
+            super::HistoryOrigin::from_creation(batch) == super::HistoryOrigin::Masked
+        }) {
+            return Err(StoreError::Invalid("masked archives have no exact context"));
+        }
         let replay = self.replay()?;
         if let Some(group) = replay.group {
             let missing = group.missing();
@@ -93,7 +98,7 @@ impl Trajectory {
                     )
                 };
                 let event = match record {
-                    SessionRecord::SessionCreated(initial) => {
+                    SessionRecord::SessionCreated(initial) | SessionRecord::Seeded(_, initial) => {
                         for message in initial.iter() {
                             if !ids.insert(message.id) {
                                 return Err(corrupt());

@@ -91,6 +91,8 @@ enum FactV1 {
 enum RecordV1 {
     /// Original preloaded context.
     Created(Arc<[RecordedMessage]>),
+    /// Imported or masked seed with explicit recovery limitations.
+    Seeded(HistoryOrigin, Arc<[RecordedMessage]>),
     /// New display title.
     Renamed(String),
     /// Ordered engine transition.
@@ -163,6 +165,9 @@ pub(super) fn encode(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>, Store
         .iter()
         .map(|record| match record {
             SessionRecord::SessionCreated(initial) => RecordV1::Created(initial.clone()),
+            SessionRecord::Seeded(origin, initial) => {
+                RecordV1::Seeded(origin.clone(), initial.clone())
+            }
             SessionRecord::Renamed(title) => RecordV1::Renamed(title.clone()),
             SessionRecord::Execution(event) => RecordV1::Execution {
                 run_id: event.run_id,
@@ -229,6 +234,7 @@ pub(super) fn decode(
         .into_iter()
         .map(|record| match record {
             RecordV1::Created(initial) => SessionRecord::SessionCreated(initial),
+            RecordV1::Seeded(origin, initial) => SessionRecord::Seeded(origin, initial),
             RecordV1::Renamed(title) => SessionRecord::Renamed(title),
             RecordV1::Execution { run_id, fact } => SessionRecord::Execution(EngineEvent {
                 session_id: id.clone(),

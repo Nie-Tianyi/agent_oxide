@@ -28,7 +28,9 @@
 //! }
 //! ```
 
+mod archive;
 mod contract;
+pub use archive::{BodyPolicy, HistoryOrigin, import_legacy_json};
 mod replay;
 mod session;
 pub use contract::*;

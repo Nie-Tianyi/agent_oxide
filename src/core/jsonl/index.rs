@@ -24,6 +24,8 @@ pub(super) struct Index {
     keys: HashMap<BatchId, usize>,
     /// Last confirmed display title.
     title: Option<String>,
+    /// Fixed by the creation frame.
+    origin: HistoryOrigin,
     /// End of the confirmed prefix in bytes.
     pub(super) end: u64,
 }
@@ -36,6 +38,9 @@ impl Index {
     }
     /// Index one validated frame after its bytes are durable.
     pub(super) fn push(&mut self, batch: &RecordBatch, length: usize) {
+        if self.entries.is_empty() {
+            self.origin = HistoryOrigin::from_creation(batch);
+        }
         let receipt = batch.receipt();
         for record in batch.records() {
             if let SessionRecord::Renamed(title) = record {
@@ -126,6 +131,7 @@ impl Index {
         Ok(SessionMetadata {
             id: id.clone(),
             title: self.title.clone(),
+            origin: self.origin.clone(),
             last_sequence: entry.receipt.last,
         })
     }

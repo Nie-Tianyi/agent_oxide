@@ -17,7 +17,7 @@ The core APIs you will use:
 
 - `Agent::builder(client, model)` / `EngineContext::builder(...)` — assemble
   an agent with tools, memory, hooks, and loop limits.
-- `AgentHook` — the 9-lifecycle-callback plugin interface.
+- `AgentHook` — the 12-callback lifecycle interface.
 - `AgentEvent` — the streaming event channel that drives any UI.
 - `ResponseRouter` — routes user decisions back to blocking hooks/tools.
 - `SkillRegistry` / `SubagentTool` / `SharedMemory` — harness building blocks.
@@ -58,26 +58,14 @@ implementations and can be registered independently.
 Two rules to remember:
 
 - Hooks run in **registration order** — order matters when hooks depend on
-  each other (e.g. register sandbox after observability).
+  each other (e.g. run cheap policy checks before sandbox approval).
 - The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` one hook at a time.
   Use `.await` for model calls and release any lock guards first.
 
-A trivial plugin — a logging hook:
-
-```rust,ignore
-struct LoggingHook;
-
-#[agent_oxide::async_trait]
-impl AgentHook for LoggingHook {
-    async fn on_run_start(&self, session_id: &str, user_input: &str, _memory: &SharedMemory) {
-        println!("[{session_id}] run: {user_input}");
-    }
-    fn before_tool_call(&self, _session_id: &str, tool_call: &ToolCall) -> Result<(), AgentError> {
-        println!("[tool] {}", tool_call.name);
-        Ok(())
-    }
-}
-```
+For run counters, register an `Arc<RunMetrics>` with `.metrics(metrics.clone())`.
+An optional `.observer(Arc::new(TracingObserver))` emits structured lifecycle
+logs. Read `metrics.snapshot()` on each frame. The event history for a run
+can be checked with `RunSnapshot::from_events(history.run(id).map(|(_, event)| event))`.
 
 ### 2. SKILLs: SkillRegistry
 
@@ -98,9 +86,9 @@ wires the pieces together:
 
 1. **`SkillTool`** — the LLM calls `skill(name)` to activate one; it writes
    the content into the shared `ActiveSkills` state, and
-2. **`SkillHook`** — on every `on_llm_start` it drains and re-injects the
-   active skills' content as System messages (before the first non-System
-   message, preserving the prompt-cache prefix).
+2. **`SkillHook`** proposes one versioned edit in `context_patch` when
+   the active set changes. Restore its shared state from named skill blocks
+   before starting the next turn.
 
 ```rust,ignore
 use std::sync::Arc;
@@ -166,6 +154,32 @@ creation, shared read handles, tools, compaction and shutdown. Queue user
 actions against the originating session. Before switching, cooperatively
 stop the run, release approvals and wait for tool results and writer
 confirmation. Refresh the UI after the handoff succeeds.
+
+### Recovery and migration
+
+Keep startup and interactive switching separate. When a saved ID is supplied,
+open it directly. Keep the workspace seed for a future new conversation.
+Validate saved tool state before the handoff. Confirm the new ID to the UI
+after the switch. A failed close must reach the caller even if the new
+session is already installed.
+
+To migrate a trusted snapshot, call `persistence::import_legacy_json` once.
+The returned session owns a writer. Install it or await its close. On
+`StoreError::Exists(id)`, show the existing ID and offer an explicit resume.
+Use `SessionMetadata::origin` to distinguish imported partial histories and
+exclude masked archives from the resume picker. Never infer missing turns
+or usage from the final message list.
+
+On hard interruption, a UI may never receive `Done`. After the old writer
+has exited, inspect `Trajectory::unfinished_runs()`. If `Session::open`
+reports `StoreError::Pending`, surface each unresolved call and its intent flag.
+An external effect may already have happened. Do not automatically execute
+that call again. A missing group marker can be repaired when all results exist.
+
+Full sessions persist sensitive data. For metrics-only collection select
+`BodyPolicy::Mask` at creation. It covers stored message bodies, tool arguments
+and titles. Protect routing metadata, UI previews, observers, logs and audit
+files separately. See the [acceptance report](pr6-acceptance.md).
 
 ## Part II — The UI layer
 

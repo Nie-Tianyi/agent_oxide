@@ -84,6 +84,7 @@ impl SessionStore for InRAMStore {
                 let log = Arc::new(Mutex::new(Log {
                     metadata: SessionMetadata {
                         id: id.clone(),
+                        origin: HistoryOrigin::from_creation(&first),
                         title: None,
                         last_sequence: first.receipt().last,
                     },

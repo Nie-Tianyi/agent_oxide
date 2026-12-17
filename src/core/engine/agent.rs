@@ -3396,6 +3396,131 @@ mod tests {
         }
     }
 
+    /// Abandon the caller after external dispatch. No retry, synthetic tool
+    /// body or successful terminal can be inferred from a durable intent.
+    #[tokio::test]
+    async fn interrupted_user_operation_stays_unresolved_on_repeated_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            jsonl::JsonlStore,
+            persistence::{Session, StoreError, load_trajectory},
+        };
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(JsonlStore::new(root.path()));
+        let session = Session::create(store.clone()).await?;
+        let id = session.id();
+        let mut agent = Agent::builder(ScriptedStreamClient::new([]), "test")
+            .session(session)
+            .build()?;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let call = serde_json::from_value(
+            serde_json::json!({"id":"external","function":{"name":"probe","arguments":"{}"}}),
+        )?;
+        let entered = tokio::sync::Notify::new();
+        let operation = async {
+            entered.notify_one();
+            std::future::pending().await
+        };
+        tokio::select! {
+            ()=entered.notified()=>{},
+            _=agent.run_user_tool(call,operation,&sender)=>return Err("unexpected dispatch result".into()),
+        }
+        agent.close().await?;
+        for _ in 0..2 {
+            assert!(
+                matches!(Session::open(store.clone(),id.clone()).await,Err(StoreError::Pending(calls)) if calls.len()==1 && calls[0].has_intent)
+            );
+        }
+        let history = load_trajectory(store.as_ref(), id).await?;
+        assert_eq!(history.unfinished_runs().len(), 1);
+        assert_eq!(history.events().count(), 3);
+        Ok(())
+    }
+
+    /// Drop the run at two safe boundaries without giving the engine a
+    /// cancellation signal. Neither a summary nor a terminal may be invented.
+    #[tokio::test]
+    async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            compact::MacroCompactHook,
+            jsonl::JsonlStore,
+            persistence::{Session, load_trajectory},
+        };
+        /// Both gates signal before waiting indefinitely.
+        struct Gate(Arc<tokio::sync::Notify>);
+        impl LLMClient for Gate {
+            async fn generate(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+            async fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<
+                futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+                ProviderError,
+            > {
+                unreachable!()
+            }
+        }
+        #[crate::async_trait]
+        impl AgentHook for Gate {
+            async fn on_run_finish(&self, _: &str, _: &RunOutcome, _: &SharedMemory) {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+        for summary in [true, false] {
+            let root = tempfile::tempdir()?;
+            let session = Session::create(Arc::new(JsonlStore::new(root.path()))).await?;
+            let id = session.id();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let reason = if summary { "length" } else { "stop" };
+            let client = ScriptedStreamClient::new([vec![
+                Ok(delta(serde_json::json!({"content":"kept"}), Some(reason))),
+                Ok(usage_only()),
+            ]]);
+            let builder = Agent::builder(client, "test")
+                .session(session)
+                .streaming(true);
+            let gate = Gate(entered.clone());
+            let agent = if summary {
+                builder.hook(MacroCompactHook::new("summary".into(), 1, 1, gate))
+            } else {
+                builder.hook(gate)
+            }
+            .build()?;
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            tokio::select! {
+                ()=entered.notified()=>{},
+                _=agent.run_with_events("input",sender)=>return Err("unexpected run result".into()),
+            }
+            let before = agent.memory().read()?;
+            agent.close().await?;
+            while let Ok(event) = receiver.try_recv() {
+                assert!(!matches!(
+                    event,
+                    AgentEvent::Done | AgentEvent::RunCompleted { .. }
+                ));
+            }
+            let store = Arc::new(JsonlStore::new(root.path()));
+            let history = load_trajectory(store.as_ref(), id.clone()).await?;
+            assert_eq!(history.unfinished_runs().len(), 1);
+            assert_eq!(before.messages().len(), 2);
+            for _ in 0..2 {
+                let restored = Session::open(store.clone(), id.clone()).await?;
+                assert_eq!(restored.memory().messages(), before.messages());
+                assert_eq!(restored.memory().version(), before.version());
+                restored.close().await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Both provider modes restore system input, length continuations and usage.
     /// Three tool steps in one run exercise repeated summary replacement.
     /// Compare provider inputs against the replay prefix at every request.

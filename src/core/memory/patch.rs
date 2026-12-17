@@ -66,6 +66,17 @@ pub struct ContextPatch {
 }
 
 impl ContextPatch {
+    /// Visit only owned delta bodies when preparing a masked storage copy.
+    pub(crate) fn map_bodies(&mut self, project: fn(&mut Arc<Message>)) {
+        for operation in &mut self.operations {
+            match operation {
+                ContextOperation::Insert(_, message) => project(&mut message.body),
+                ContextOperation::Replace(_, body) => project(body),
+                _ => {}
+            }
+        }
+    }
+
     /// Policy or command responsible for this edit.
     pub fn origin(&self) -> &str {
         &self.origin

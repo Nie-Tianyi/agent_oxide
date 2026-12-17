@@ -1,6 +1,6 @@
 # Agent Oxide 核心事件、持久化与可观测性重构计划
 
-基于 0.9.0 · 已完成 PR 0–4，见[实测报告](core-events-baseline.md)、[受控上下文编辑](../README.md#versioned-context-edits)与 [JSONL 会话](../README.md#jsonl-sessions)。Loomis 默认使用 JSONL。旧快照保留在原处，显式导入列入 PR 6。下文 Rust 片段展示拟议接口，省略部分业务类型定义、导入和实现。
+基于 0.9.0 · 已完成 PR 0–6，见[实测报告](core-events-baseline.md)、[受控上下文编辑](../README.md#versioned-context-edits)与 [JSONL 会话](../README.md#jsonl-sessions)。Loomis 默认使用 JSONL。旧快照保留在原处，可显式导入。见[双仓验收报告](pr6-acceptance.md)。下文 Rust 片段展示拟议接口，省略部分业务类型定义、导入和实现。
 
 本次允许直接变更公开 API。唯一已知下游 Loomis 与 Agent Oxide 在同一轮重构中迁移。每个破坏性改动都要在对应阶段更新两边的调用点和测试，不设兼容期。已有用户会话的保全独立于代码接口迁移。
 

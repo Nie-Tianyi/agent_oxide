@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Explicit v1 JSON migration via `import_legacy_json` with SHA-256 duplicate
+  detection and partial-history provenance. See the `import_legacy` example.
+- `Session::create_with_policy` supports masked archives for evaluation.
+  Masked archives are readable as events and cannot resume a conversation.
+  The `session_profile` example measures synchronized appends and recovery.
+
 - `RunSnapshot::from_events` and `RunMetrics::snapshot` share live and offline
   accounting. Use `.metrics(...)` on the builders or Agent Kit and register
   `TracingObserver` independently. Reports separate child and auxiliary costs,
@@ -29,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an optional recorder with asynchronous commit acknowledgements.
 
 ### Changed
+
+- **Breaking** Storage adapters must handle `SessionRecord::Seeded` and
+  return `SessionMetadata::origin`. Existing v1 native creation records remain readable.
 
 - **Breaking** Removed `ObservabilityHook`, `TraceStore`, `TraceEvent` and
   `SubagentTool::with_trace_store`. Attempts start at one, including in error

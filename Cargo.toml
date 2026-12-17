@@ -36,6 +36,8 @@ tracing = { workspace = true }
 uuid = { version = "~1.26", features = ["v4", "serde"] }
 fs2 = "0.4"
 crc32fast = "1"
+# Reuse the TLS stack’s SHA-256 implementation for legacy file identities.
+aws-lc-rs = { version = "1", default-features = false }
 
 [dev-dependencies]
 criterion = "0.5"

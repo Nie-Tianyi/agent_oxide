@@ -97,6 +97,7 @@ async fn drive<W: SessionWriter>(
     id: SessionId,
     tail: Arc<AtomicU64>,
     mut requests: mpsc::Receiver<Submission>,
+    policy: BodyPolicy,
 ) -> Result<(), StoreError> {
     let mut failed = false;
     while let Some(request) = requests.recv().await {
@@ -107,7 +108,7 @@ async fn drive<W: SessionWriter>(
                 id.clone(),
                 request.id,
                 tail.load(Ordering::Acquire),
-                request.records,
+                policy.project(request.records),
             );
             match batch {
                 Ok(batch) => append(&mut writer, &batch).await.map(Some),
@@ -176,17 +177,52 @@ impl Session {
         store: Arc<S>,
         messages: Vec<Message>,
     ) -> Result<Self, StoreError> {
+        Self::create_with_policy(store, messages, BodyPolicy::Full).await
+    }
+
+    /// Select the durable body policy before the first record. Masked archives
+    /// retain metrics but cannot resume. The live agent sees unmodified bodies.
+    ///
+    /// # Errors
+    /// Propagates validation, acquisition and confirmation failures.
+    pub async fn create_with_policy<S: SessionStore>(
+        store: Arc<S>,
+        messages: Vec<Message>,
+        policy: BodyPolicy,
+    ) -> Result<Self, StoreError> {
+        let origin = match policy {
+            BodyPolicy::Full => HistoryOrigin::Native,
+            BodyPolicy::Mask => HistoryOrigin::Masked,
+        };
+        Self::seeded(store, SessionId::fresh(), messages, origin).await
+    }
+
+    /// Publish context and provenance together, before starting the writer.
+    pub(super) async fn seeded<S: SessionStore>(
+        store: Arc<S>,
+        id: SessionId,
+        messages: Vec<Message>,
+        origin: HistoryOrigin,
+    ) -> Result<Self, StoreError> {
         // Reject missing executors before making a new session discoverable.
         tokio::runtime::Handle::try_current()
             .map_err(|_| StoreError::Invalid("Tokio runtime required"))?;
-        let id = SessionId::fresh();
         let initial: Arc<[_]> = messages.into_iter().map(RecordedMessage::new).collect();
         let memory = Memory::seed(id.clone(), &initial);
+        let policy = if origin == HistoryOrigin::Masked {
+            BodyPolicy::Mask
+        } else {
+            BodyPolicy::Full
+        };
+        let creation = match origin {
+            HistoryOrigin::Native => SessionRecord::SessionCreated(initial),
+            other => SessionRecord::Seeded(other, initial),
+        };
         let first = RecordBatch::new(
             id.clone(),
             BatchId::fresh(),
             0,
-            vec![SessionRecord::SessionCreated(initial)],
+            policy.project(vec![creation]),
         )?;
         let writer = match store
             .open_writer(OpenWriterRequest::CreateNew(first.clone()))
@@ -207,7 +243,7 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
-        Self::start(id, writer, memory, first.receipt().last)
+        Self::start(id, writer, memory, first.receipt().last, policy)
     }
     /// Acquire the writer before fixing the replay tail. Repair a complete group
     /// exactly once. Unknown tool outcomes block continuation without reexecution.
@@ -218,6 +254,14 @@ impl Session {
             .open_writer(OpenWriterRequest::Resume(id.clone()))
             .await?;
         let history = load_trajectory(store.as_ref(), id.clone()).await?;
+        if history
+            .batches
+            .first()
+            .is_some_and(|batch| HistoryOrigin::from_creation(batch) == HistoryOrigin::Masked)
+        {
+            writer.close().await?;
+            return Err(StoreError::Invalid("masked archives cannot be resumed"));
+        }
         let mut restored = history.replay()?;
         let mut tail = history.through;
         if let Some(group) = restored.group {
@@ -241,7 +285,7 @@ impl Session {
                 .apply(&mut restored.memory)
                 .ok_or_else(|| StoreError::Corrupt(id.clone(), tail.0.get()))?;
         }
-        Self::start(id, writer, restored.memory, tail)
+        Self::start(id, writer, restored.memory, tail, BodyPolicy::Full)
     }
     /// Move the concrete writer into a bounded serial task without exposing its type.
     fn start<W: SessionWriter>(
@@ -249,6 +293,7 @@ impl Session {
         writer: W,
         memory: Memory,
         sequence: SequenceNumber,
+        policy: BodyPolicy,
     ) -> Result<Self, StoreError> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| StoreError::Invalid("Tokio runtime required"))?;
@@ -257,7 +302,7 @@ impl Session {
             .map_err(|_| StoreError::Invalid("failed to reserve context"))?;
         let (sender, requests) = mpsc::channel(32);
         let tail = Arc::new(AtomicU64::new(sequence.0.get()));
-        let task = runtime.spawn(drive(writer, id.clone(), tail.clone(), requests));
+        let task = runtime.spawn(drive(writer, id.clone(), tail.clone(), requests, policy));
         Ok(Self {
             id,
             memory,
@@ -396,6 +441,7 @@ mod tests {
             FailingWriter,
             Memory::new(),
             SequenceNumber(std::num::NonZeroU64::MIN),
+            BodyPolicy::Full,
         )
         .unwrap();
         assert!(matches!(

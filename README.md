@@ -285,6 +285,35 @@ Use `Agent::switch_session` only after draining old work. It replaces shared
 memory, clears pending hints and awaits the previous writer's close.
 A close error at that point leaves the new session installed.
 
+### Legacy snapshots and masked archives
+
+Import only trusted v1 JSON snapshots. The following command creates a new
+session from the saved message list and closes its writer.
+
+```sh
+cargo run --example import_legacy -- old.json .agent/sessions
+```
+
+`persistence::import_legacy_json` returns an open session. Its first frame
+contains the original ordered context, file name, save time, SHA-256 of the
+exact input bytes and `history_complete=false`. Inspect `SessionMetadata::origin`
+for provenance. Identical bytes select the same UUID in a store, so a duplicate
+returns `StoreError::Exists(id)`. Editing the JSON, even just whitespace,
+changes the fingerprint. Originals are left untouched. The reader accepts
+regular .json files up to 16 MiB. The encoded seed must also fit the backend's
+batch limit. Markdown, missing history and unrecorded token costs cannot
+be recovered.
+
+Use `Session::create_with_policy(store, messages, BodyPolicy::Mask)` for a
+metrics-only archive. The storage copy replaces message bodies, reasoning,
+participant names, call arguments and titles. Live hooks, observers, model
+requests and tools still receive original data. Model and tool names, IDs,
+patch origins, finish metadata and timings remain visible. Keep metadata
+free of secrets. This policy neither encrypts files nor covers external logs.
+`load_trajectory` remains available. Both `Session::open` and
+`restore_memory` reject masked archives. Normal sessions and imports use full
+bodies by default. See the [acceptance report](docs/pr6-acceptance.md).
+
 ## Defining tools
 
 Annotate a struct with `#[tool]` — the macro generates the `Tool` trait

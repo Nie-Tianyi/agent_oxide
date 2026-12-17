@@ -89,6 +89,8 @@ pub enum StoreError {
 pub enum SessionRecord {
     /// Initial ordered context, created atomically with the session.
     SessionCreated(Arc<[RecordedMessage]>),
+    /// Non-native creation with provenance in the same atomic batch.
+    Seeded(super::HistoryOrigin, Arc<[RecordedMessage]>),
     /// Update only the display title.
     Renamed(String),
     /// A fact emitted by the engine.
@@ -118,14 +120,29 @@ impl RecordBatch {
     ) -> Result<Self, StoreError> {
         let invalid = StoreError::Invalid("invalid batch or sequence range");
         if records.is_empty() || records.iter().enumerate().any(|(index, record)| {
-            matches!(record, SessionRecord::SessionCreated(_))
+            matches!(record, SessionRecord::SessionCreated(_) | SessionRecord::Seeded(..))
                 != (index == 0 && expected_last_sequence == 0)
                 || matches!(record, SessionRecord::Execution(event) if event.session_id != session_id)
         }) || (expected_last_sequence == 0 && records.len() != 1)
         {
             return Err(invalid);
         }
-        if let SessionRecord::SessionCreated(messages) = &records[0] {
+        if matches!(
+            records[0],
+            SessionRecord::Seeded(
+                super::HistoryOrigin::Native
+                    | super::HistoryOrigin::LegacyJson {
+                        history_complete: true,
+                        ..
+                    },
+                _
+            )
+        ) {
+            return Err(invalid);
+        }
+        if let SessionRecord::SessionCreated(messages) | SessionRecord::Seeded(_, messages) =
+            &records[0]
+        {
             validate_initial(messages)?;
         }
         // Both endpoints must be nonzero and representable.
@@ -196,6 +213,8 @@ pub struct SessionMetadata {
     pub id: SessionId,
     /// Optional application-assigned label.
     pub title: Option<String>,
+    /// Import provenance and body fidelity, fixed at creation.
+    pub origin: super::HistoryOrigin,
     /// Inclusive tail of the last complete batch.
     pub last_sequence: SequenceNumber,
 }

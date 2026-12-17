@@ -12,7 +12,7 @@ This document describes the complete security-check chain that an LLM tool call 
 
 ## Step 0: Agent Loop Dispatch
 
-Code: [`src/core/engine/agent.rs`](../src/core/engine/agent.rs#L217-L269)
+See [tool approval and dispatch](../src/core/engine/agent/tools.rs).
 ![Agent Loop permission-check flow](./assets/sandbox.png)
 
 The only hook currently registered is `SandboxHook`.

@@ -1,0 +1,369 @@
+//! Exercise interrupted runs, compaction and cold recovery across session stores.
+
+use super::test_support::{
+    RecordingTool, ScriptedClient, ScriptedStreamClient, delta, final_answer_chunks,
+    plain_response, tool_chunk, usage_only,
+};
+use super::{Agent, AgentEvent, RunOutcome};
+use crate::engine::{AgentHook, EngineContext};
+use crate::events::EventKind;
+use crate::memory::SharedMemory;
+use crate::provider::{
+    CompletionRequest, CompletionResponse, LLMClient, Message, ProviderError, Role, StreamChunk,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// Abandon the caller after external dispatch. No retry, synthetic tool
+/// body or successful terminal can be inferred from a durable intent.
+#[tokio::test]
+async fn interrupted_user_operation_stays_unresolved_on_repeated_open()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        jsonl::JsonlStore,
+        persistence::{Session, StoreError, load_trajectory},
+    };
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(JsonlStore::new(root.path()));
+    let session = Session::create(store.clone()).await?;
+    let id = session.id();
+    let mut agent = Agent::builder(ScriptedStreamClient::new([]), "test")
+        .session(session)
+        .build()?;
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    let call = serde_json::from_value(
+        serde_json::json!({"id":"external","function":{"name":"probe","arguments":"{}"}}),
+    )?;
+    let entered = tokio::sync::Notify::new();
+    let operation = async {
+        entered.notify_one();
+        std::future::pending().await
+    };
+    tokio::select! {
+        ()=entered.notified()=>{},
+        _=agent.run_user_tool(call,operation,&sender)=>return Err("unexpected dispatch result".into()),
+    }
+    agent.close().await?;
+    for _ in 0..2 {
+        assert!(
+            matches!(Session::open(store.clone(),id.clone()).await,Err(StoreError::Pending(calls)) if calls.len()==1 && calls[0].has_intent)
+        );
+    }
+    let history = load_trajectory(store.as_ref(), id).await?;
+    assert_eq!(history.unfinished_runs().len(), 1);
+    assert_eq!(history.events().count(), 3);
+    Ok(())
+}
+
+/// Drop the run at two safe boundaries without giving the engine a
+/// cancellation signal. Neither a summary nor a terminal may be invented.
+#[tokio::test]
+async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        compact::MacroCompactHook,
+        jsonl::JsonlStore,
+        persistence::{Session, load_trajectory},
+    };
+    /// Both gates signal before waiting indefinitely.
+    struct Gate(Arc<tokio::sync::Notify>);
+    impl LLMClient for Gate {
+        async fn generate(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        async fn stream(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<
+            futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+            ProviderError,
+        > {
+            unreachable!()
+        }
+    }
+    #[crate::async_trait]
+    impl AgentHook for Gate {
+        async fn on_run_finish(&self, _: &str, _: &RunOutcome, _: &SharedMemory) {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    for summary in [true, false] {
+        let root = tempfile::tempdir()?;
+        let session = Session::create(Arc::new(JsonlStore::new(root.path()))).await?;
+        let id = session.id();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let reason = if summary { "length" } else { "stop" };
+        let client = ScriptedStreamClient::new([vec![
+            Ok(delta(serde_json::json!({"content":"kept"}), Some(reason))),
+            Ok(usage_only()),
+        ]]);
+        let builder = Agent::builder(client, "test")
+            .session(session)
+            .streaming(true);
+        let gate = Gate(entered.clone());
+        let agent = if summary {
+            builder.hook(MacroCompactHook::new("summary".into(), 1, 1, gate))
+        } else {
+            builder.hook(gate)
+        }
+        .build()?;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        tokio::select! {
+            ()=entered.notified()=>{},
+            _=agent.run_with_events("input",sender)=>return Err("unexpected run result".into()),
+        }
+        let before = agent.memory().read()?;
+        agent.close().await?;
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(
+                event,
+                AgentEvent::Done | AgentEvent::RunCompleted { .. }
+            ));
+        }
+        let store = Arc::new(JsonlStore::new(root.path()));
+        let history = load_trajectory(store.as_ref(), id.clone()).await?;
+        assert_eq!(history.unfinished_runs().len(), 1);
+        assert_eq!(before.messages().len(), 2);
+        for _ in 0..2 {
+            let restored = Session::open(store.clone(), id.clone()).await?;
+            assert_eq!(restored.memory().messages(), before.messages());
+            assert_eq!(restored.memory().version(), before.version());
+            restored.close().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Both provider modes restore system input, length continuations and usage.
+/// Three tool steps in one run exercise repeated summary replacement.
+/// Compare provider inputs against the replay prefix at every request.
+#[tokio::test]
+async fn cold_replay_preserves_original_tools_and_every_compacted_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        compact::{MacroCompactHook, MicroCompactHook},
+        jsonl::JsonlStore,
+        persistence::{Session, load_trajectory},
+    };
+    for compact in [true, false] {
+        let directory = tempfile::tempdir()?;
+        let store = || Arc::new(JsonlStore::new(directory.path()));
+        let session =
+            Session::create_with_messages(store(), vec![Message::new(Role::System, "seed")])
+                .await
+                .unwrap();
+        let id = session.id();
+        let tool_step = || vec![Ok(tool_chunk(Some("tool_calls"))), Ok(usage_only())];
+        let client = ScriptedStreamClient::new([
+            tool_step(),
+            tool_step(),
+            tool_step(),
+            final_answer_chunks("done"),
+        ]);
+        let requests = client.requests.clone();
+        let metrics = Arc::new(crate::observability::RunMetrics::new());
+        let mut builder = Agent::builder(client, "m")
+            .metrics(metrics.clone())
+            .session(session)
+            .tool(RecordingTool(Default::default()));
+        if compact {
+            let summaries = ScriptedClient {
+                responses: Mutex::new(["first", "second", "third"].map(plain_response).into()),
+            };
+            builder = builder
+                .hook(MicroCompactHook::new(0, ["echo".to_owned()].into()))
+                .hook(MacroCompactHook::new("cheap".into(), 1, 1, summaries));
+        }
+        let agent = builder.build().unwrap();
+        assert_eq!(agent.run("input").await.unwrap(), "done");
+        let before = agent.memory().read().unwrap();
+        agent.close().await.unwrap();
+        let history = load_trajectory(store().as_ref(), id.clone()).await.unwrap();
+        #[cfg(feature = "persistence-sqlite")]
+        let history = crate::sqlite::tests::reopen_copy(&history).await?;
+        let live = metrics.snapshot();
+        assert_eq!(live.auxiliary_calls, if compact { 3 } else { 0 });
+        assert_eq!(
+            live,
+            crate::observability::RunSnapshot::from_events(
+                history.events().map(|(_, event)| event)
+            )
+        );
+        let mut original = 0;
+        let mut edits = Vec::new();
+        let mut dispatch = 0;
+        for (seq, event) in history.events() {
+            match &event.kind {
+                EventKind::ToolResult { message, .. } => {
+                    assert_eq!(message.body.content, "ok");
+                    original += 1;
+                }
+                EventKind::ContextEdited(patch) => edits.push(patch.origin()),
+                EventKind::LlmRequested {
+                    context_version, ..
+                } => {
+                    let batches = history
+                        .batches
+                        .iter()
+                        .take_while(|batch| batch.receipt().last.0.get() < seq)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let through = batches.last().unwrap().receipt().last;
+                    let prefix = crate::persistence::Trajectory { through, batches }
+                        .restore_memory()
+                        .unwrap();
+                    assert_eq!(Some(prefix.version()), *context_version);
+                    assert_eq!(prefix.messages(), requests.lock().unwrap()[dispatch]);
+                    dispatch += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((original, dispatch), (3, 4));
+        if compact {
+            assert_eq!(edits, ["micro_compact", "macro_compact"].repeat(3));
+            assert!(
+                before
+                    .messages()
+                    .iter()
+                    .any(|msg| msg.content.contains("third"))
+            );
+        } else {
+            assert!(edits.is_empty());
+        }
+        let session = Session::open(store(), id).await.unwrap();
+        assert_eq!(before.references(), session.memory().references());
+        assert_eq!(before.version(), session.memory().version());
+        let client = ScriptedStreamClient::new([final_answer_chunks("again")]);
+        let next = client.requests.clone();
+        let resumed = Agent::builder(client, "m")
+            .session(session)
+            .build()
+            .unwrap();
+        resumed.run("next").await.unwrap();
+        let mut expected = before.to_context_vec();
+        expected.push(Message::new(Role::User, "next"));
+        assert_eq!(next.lock().unwrap()[0], expected);
+        resumed.close().await.unwrap();
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn jsonl_replays_a_tool_group_after_cold_open() {
+    use crate::{jsonl::JsonlStore, persistence::Session};
+    let directory = tempfile::tempdir().unwrap();
+    let store = || Arc::new(JsonlStore::new(directory.path()));
+    let session = Session::create(store()).await.unwrap();
+    let id = session.id();
+    let executed = Arc::new(AtomicBool::new(false));
+    let client = ScriptedStreamClient::new([
+        vec![Ok(tool_chunk(Some("tool_calls")))],
+        final_answer_chunks("done"),
+    ]);
+    let agent = Agent::builder(client, "m")
+        .session(session)
+        .tool(RecordingTool(executed.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(agent.run("hi").await.unwrap(), "done");
+    assert!(executed.load(Ordering::SeqCst));
+    let before = agent.memory().read().unwrap().clone();
+    agent.close().await.unwrap();
+    let session = Session::open(store(), id).await.unwrap();
+    assert_eq!(session.memory().messages(), before.messages());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        in_ram::InRAMStore,
+        persistence::{Session, load_trajectory, restore_memory},
+    };
+    for streaming in [false, true] {
+        exercise(Arc::new(InRAMStore::new()), streaming).await;
+        #[cfg(feature = "persistence-sqlite")]
+        {
+            let directory = tempfile::tempdir()?;
+            let store =
+                crate::sqlite::SqliteStore::open(directory.path().join("sessions.db")).await?;
+            exercise(Arc::new(store), streaming).await;
+        }
+        let directory = tempfile::tempdir()?;
+        exercise(
+            Arc::new(crate::jsonl::JsonlStore::new(directory.path())),
+            streaming,
+        )
+        .await;
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    async fn exercise<S: crate::persistence::SessionStore>(store: Arc<S>, streaming: bool) {
+        let session =
+            Session::create_with_messages(store.clone(), vec![Message::new(Role::System, "seed")])
+                .await
+                .unwrap();
+        let id = session.id();
+        let mut partial = delta(serde_json::json!({"content":"partial"}), Some("length"));
+        partial.usage = usage_only().usage;
+        let client = ScriptedStreamClient::new([
+            vec![Ok(partial)],
+            vec![Ok(delta(
+                serde_json::json!({"content":"end"}),
+                Some("stop"),
+            ))],
+        ]);
+        let agent = Agent::builder(client, "model")
+            .session(session)
+            .streaming(streaming)
+            .build()
+            .unwrap();
+        assert_eq!(agent.run("hi").await.unwrap(), "end");
+        agent.flush().await.unwrap();
+        let original = agent.memory().read().unwrap().clone();
+        agent.close().await.unwrap();
+        let session = Session::open(store.clone(), id.clone()).await.unwrap();
+        assert_eq!(session.memory().messages(), original.messages());
+        assert_eq!(session.memory().usage_totals, original.usage_totals);
+        assert_eq!(session.memory().usage_totals.missing, 1);
+        assert!(session.memory().last_usage.is_none());
+        let context = EngineContext::from_session(
+            ScriptedStreamClient::new([final_answer_chunks("again")]),
+            session,
+            Default::default(),
+            "model",
+        )
+        .build()
+        .unwrap();
+        let resumed = Agent::new(context);
+        assert_eq!(resumed.run("next").await.unwrap(), "again");
+        resumed.close().await.unwrap();
+        let history = load_trajectory(store.as_ref(), id.clone()).await.unwrap();
+        assert!(history.unfinished_runs().is_empty());
+        let starts = history
+            .events()
+            .filter(|(_, event)| event.kind == EventKind::RunStarted)
+            .map(|(_, event)| event.run_id)
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(history.run(starts[1]).count(), 6);
+        let restored = restore_memory(store.as_ref(), id).await.unwrap();
+        assert_eq!(
+            restored
+                .messages()
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            ["seed", "hi", "partial", "end", "next", "again"]
+        );
+    }
+    Ok(())
+}

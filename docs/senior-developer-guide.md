@@ -98,7 +98,7 @@ provider ───────────────────────�
 | `compact` | `MicroCompactHook` | Tool-output clearing | `src/extensions/compact/mod.rs` |
 | `compact` | `MacroCompactHook<C>` | LLM summarisation | `src/extensions/compact/mod.rs` |
 | `engine` | `Agent` | ReAct loop runner | `src/core/engine/agent.rs` |
-| `engine` | `AgentEvent` | Unified event stream (single channel) | `src/core/engine/agent.rs` |
+| `engine` | `AgentEvent` | Unified event stream (single channel) | `src/core/engine/agent/protocol.rs` |
 | `engine` | `AgentHook` | Lifecycle hook trait | `src/core/engine/hooks.rs` |
 | `engine` | `EngineContext` | Agent dependencies (advanced API) | `src/core/engine/context.rs` |
 | `engine` | `InterventionRequest`, `InterventionResponse` | User-interaction protocol | `src/core/engine/intervention.rs` |
@@ -928,7 +928,7 @@ change the context. A storage failure stops the run before provider dispatch.
 ### Complete `AgentEvent` Enum
 
 ```rust
-// src/core/engine/agent.rs
+// src/core/engine/agent/protocol.rs
 pub enum AgentEvent {
     /// Run is starting. user_input is the original user question.
     RunStarted { session_id: String, run_id: RunId, user_input: String },
@@ -1690,6 +1690,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Want to... | Read this file |
 |---|---|
 | Understand the ReAct loop | `src/core/engine/agent.rs` |
+| Trace model retries and stream assembly | `src/core/engine/agent/dispatch.rs` and `stream.rs` |
+| Follow tool approval and execution | `src/core/engine/agent/tools.rs` |
+| Inspect session switching and context edits | `src/core/engine/agent/session.rs` |
 | See how tools are defined | `src/core/tools/registry.rs` |
 | See how sandbox works | `src/extensions/sandbox/` |
 | See how TUI renders events | [`harness-ui-guide.md`](harness-ui-guide.md) |
@@ -1699,7 +1702,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Understand subagents | `src/extensions/subagent/tool.rs` |
 | Understand the Tool trait | `src/core/tools/tool.rs` |
 | Understand the hook lifecycle | `src/core/engine/hooks.rs` |
-| Understand events | `src/core/engine/agent.rs` |
+| Understand events | `src/core/engine/agent/protocol.rs` |
 | Understand sandbox config | `src/extensions/sandbox/config.rs` |
 
 ### D. Glossary

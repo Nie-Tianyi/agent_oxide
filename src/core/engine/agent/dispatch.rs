@@ -1,0 +1,660 @@
+//! Execute one model step with retries and cancellation.
+//! Only a validated response may return to the loop for publication.
+
+use super::{Agent, AgentError, AgentEvent};
+use crate::events::{AttemptFailure, EventKind, FailureStage, RunId};
+use crate::provider::{
+    CompletionRequest, FinishReason, LLMClient, Message, ProviderError, Role, Usage,
+};
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+/// Next loop transition after validating the entire model response.
+pub(super) enum CompletionAction {
+    /// End the run with visible text.
+    FinalAnswer,
+    /// Dispatch a complete set of tool calls.
+    ExecuteTools,
+    /// Request the remainder of a length-limited response.
+    ContinueGeneration,
+}
+
+/// Reject inconsistent finish reasons and malformed calls before dispatch.
+fn resolve_completion(
+    reason: FinishReason,
+    message: &Message,
+) -> Result<CompletionAction, AgentError> {
+    let calls = message.tool_calls.as_deref().unwrap_or_default();
+    match reason {
+        FinishReason::Stop if calls.is_empty() => {
+            if message.content.trim().is_empty() {
+                return Err(AgentError::NoOutput);
+            }
+            Ok(CompletionAction::FinalAnswer)
+        }
+        FinishReason::Length if calls.is_empty() => Ok(CompletionAction::ContinueGeneration),
+        FinishReason::ToolCalls if !calls.is_empty() => {
+            // Validate the whole batch before any call can have side effects.
+            let mut ids = HashSet::new();
+            for (index, call) in calls.iter().enumerate() {
+                let invalid = |reason| AgentError::InvalidToolCall { index, reason };
+                if call.id.trim().is_empty() {
+                    return Err(invalid("missing id"));
+                }
+                if !ids.insert(&call.id) {
+                    return Err(invalid("duplicate id"));
+                }
+                if call.function.name.trim().is_empty() {
+                    return Err(invalid("missing function name"));
+                }
+                if !matches!(
+                    serde_json::from_str(&call.function.arguments),
+                    Ok(serde_json::Value::Object(_))
+                ) {
+                    return Err(invalid("arguments must be a JSON object"));
+                }
+            }
+            Ok(CompletionAction::ExecuteTools)
+        }
+        FinishReason::ContentFilter => Err(AgentError::ContentFiltered),
+        FinishReason::InsufficientSystemResource => {
+            Err(ProviderError::InsufficientSystemResource.into())
+        }
+        _ => Err(AgentError::InvalidFinishReason(reason)),
+    }
+}
+
+/// One validated assistant body ready for a single atomic publication.
+pub(super) struct AcceptedResponse {
+    /// Provider body.
+    pub(super) message: Message,
+    /// Actual terminal reason.
+    pub(super) reason: FinishReason,
+    /// Provider-reported consumption.
+    pub(super) usage: Option<Usage>,
+    /// Validated loop transition.
+    pub(super) action: CompletionAction,
+    /// Provider time including trailing usage.
+    pub(super) elapsed: Duration,
+}
+
+impl<C: LLMClient> Agent<C> {
+    /// Commit each dispatch before I/O. A stop during backoff prevents the
+    /// next request. A stop after dispatch can cancel I/O but never a commit.
+    pub(super) async fn dispatch_model(
+        &self,
+        run_id: RunId,
+        step: usize,
+        request: CompletionRequest,
+        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<AcceptedResponse, AgentError> {
+        let mut attempt = NonZeroUsize::MIN;
+        let mut delay = Duration::from_millis(500);
+        let mut pending = Some(request);
+        loop {
+            if self.stopping() {
+                return Err(AgentError::Cancelled);
+            }
+            // Retain a copy only while a retry remains possible.
+            let request = if attempt.get() <= self.ctx.max_retries {
+                pending.clone()
+            } else {
+                pending.take()
+            }
+            .ok_or_else(|| AgentError::Memory("missing retry request".into()))?;
+            if self.ctx.delivery.enabled() {
+                let context_version = Some(self.memory().read()?.version());
+                self.ctx
+                    .delivery
+                    .publish(
+                        self.session_id(),
+                        run_id,
+                        EventKind::LlmRequested {
+                            step,
+                            attempt,
+                            model: request.model.clone(),
+                            context_len: request.messages.len(),
+                            context_version,
+                            streaming: request.stream,
+                            tool_count: request.tools.as_ref().map_or(0, Vec::len),
+                            max_tokens: request.max_tokens,
+                            reasoning_effort: request.reasoning_effort,
+                        },
+                    )
+                    .await?;
+            }
+            if attempt.get() > 1 {
+                for hook in &self.ctx.hooks {
+                    hook.on_llm_retry(self.session_id().as_str(), attempt.get());
+                }
+            }
+            let mut report = AttemptFailure {
+                stage: FailureStage::Request,
+                elapsed: Duration::ZERO,
+                reason: None,
+                usage: None,
+                backoff: None,
+            };
+            let started = Instant::now();
+            let response = {
+                let generation = async {
+                    if request.stream {
+                        self.stream_completion(request, tx, &mut report).await
+                    } else {
+                        self.generate_completion(request, &mut report).await
+                    }
+                };
+                if let Some(mut stop) = self.ctx.cancellation.clone() {
+                    tokio::select! {
+                        biased;
+                        result = generation => result,
+                        Ok(_) = stop.wait_for(|flag| *flag) => Err(AgentError::Cancelled),
+                    }
+                } else {
+                    generation.await
+                }
+            };
+            report.elapsed = started.elapsed();
+            let validated = response.and_then(|(message, reason)| {
+                let action = resolve_completion(reason.clone(), &message)?;
+                Ok(AcceptedResponse {
+                    message,
+                    reason,
+                    usage: report.usage.take(),
+                    action,
+                    elapsed: report.elapsed,
+                })
+            });
+            let error = match validated {
+                Ok(accepted) => return Ok(accepted),
+                Err(error) => error,
+            };
+            if matches!(error, AgentError::Cancelled) {
+                report.stage = FailureStage::Cancelled;
+            }
+            if let AgentError::Provider(source) = &error {
+                // Reopening a stream could duplicate already displayed previews.
+                let retry = report.stage == FailureStage::Request
+                    && attempt.get() <= self.ctx.max_retries
+                    && attempt.get() < usize::MAX
+                    && is_retryable(source);
+                report.backoff = retry.then_some(delay);
+                for hook in &self.ctx.hooks {
+                    hook.on_llm_error(self.session_id().as_str(), source, attempt.get(), retry);
+                }
+            }
+            let retry = report.backoff.is_some();
+            if self.ctx.delivery.enabled() {
+                self.ctx
+                    .delivery
+                    .publish(
+                        self.session_id(),
+                        run_id,
+                        EventKind::LlmFailed {
+                            step,
+                            failure: Some(report),
+                        },
+                    )
+                    .await?;
+            }
+            if !retry {
+                return Err(error);
+            }
+            if let Some(mut stop) = self.ctx.cancellation.clone() {
+                tokio::select! {
+                    Ok(_) = stop.wait_for(|flag| *flag) => return Err(AgentError::Cancelled),
+                    () = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+            delay = delay.saturating_mul(2);
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    /// Preserve metadata even if response validation rejects the assistant body.
+    async fn generate_completion(
+        &self,
+        request: CompletionRequest,
+        report: &mut AttemptFailure,
+    ) -> Result<(Message, FinishReason), AgentError> {
+        let response = self.ctx.llm.generate(request).await?;
+        report.stage = FailureStage::Validation;
+        report.usage = response.usage;
+        let choice = response
+            .choices
+            .into_iter()
+            .next()
+            .ok_or(AgentError::NoChoices)?;
+        report.reason = choice.finish_reason.clone();
+        let reason = choice
+            .finish_reason
+            .ok_or(AgentError::MissingFinishReason)?;
+        let msg = Message {
+            role: Role::Assistant,
+            content: choice.message.content.unwrap_or_default(),
+            reasoning_content: choice.message.reasoning_content,
+            tool_calls: choice.message.tool_calls.filter(|calls| !calls.is_empty()),
+            tool_call_id: None,
+            name: None,
+        };
+
+        Ok((msg, reason))
+    }
+}
+
+/// Classify provider errors before opening a stream.
+fn is_retryable(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Http(_) => true,
+        ProviderError::Api { status, .. } => status >= &500u16,
+        ProviderError::Parse(_) => false,
+        ProviderError::StreamingNotSupported | ProviderError::InsufficientSystemResource => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{
+        RecordingTool, ScriptedStreamClient, delta, final_answer_chunks, plain_response,
+        tool_chunk, usage_only,
+    };
+    use super::*;
+    use crate::engine::{AgentHook, EngineContext};
+    use crate::provider::{
+        CompletionResponse, StreamChunk, ToolCall, ToolCallFunction, ToolCallKind,
+    };
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn test_is_retryable() {
+        assert!(is_retryable(&ProviderError::http_message("timeout")));
+        assert!(is_retryable(&ProviderError::Api {
+            status: 503,
+            body: "".into()
+        }));
+        assert!(!is_retryable(&ProviderError::Api {
+            status: 400,
+            body: "".into()
+        }));
+        assert!(!is_retryable(&ProviderError::Parse("oops".into())));
+    }
+
+    struct RejectCompletionHook;
+
+    impl AgentHook for RejectCompletionHook {
+        fn on_llm_end(&self, _: &str, _: &Message) {
+            panic!("unvalidated response reached on_llm_end");
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_never_commit_or_execute() {
+        let text = |reason| delta(serde_json::json!({"content":"partial"}), reason);
+        let batch = |id: &str, name: &str, args: &str, reason| {
+            let mut chunk = tool_chunk(Some(reason));
+            chunk.choices[0]
+                .delta
+                .tool_calls
+                .as_mut()
+                .unwrap()
+                .push(ToolCall {
+                    index: 1,
+                    id: id.into(),
+                    kind: ToolCallKind::Function,
+                    function: ToolCallFunction {
+                        name: name.into(),
+                        arguments: args.into(),
+                    },
+                });
+            vec![Ok(chunk)]
+        };
+        let invalid = |reason| AgentError::InvalidToolCall { index: 1, reason };
+        for streaming in [true, false] {
+            for (mut chunks, expected) in [
+                (
+                    batch("2", "echo", "{", "length"),
+                    AgentError::InvalidFinishReason(FinishReason::Length),
+                ),
+                (
+                    batch(" ", "echo", "{}", "tool_calls"),
+                    invalid("missing id"),
+                ),
+                (
+                    batch("2", "", "{}", "tool_calls"),
+                    invalid("missing function name"),
+                ),
+                (
+                    batch("2", "echo", "{", "tool_calls"),
+                    invalid("arguments must be a JSON object"),
+                ),
+                (
+                    batch("2", "echo", "[]", "tool_calls"),
+                    invalid("arguments must be a JSON object"),
+                ),
+                (
+                    vec![Ok(tool_chunk(Some("content_filter")))],
+                    AgentError::ContentFiltered,
+                ),
+                (vec![Ok(text(None))], AgentError::IncompleteStream),
+                (vec![], AgentError::NoChoices),
+                (vec![Ok(usage_only())], AgentError::NoChoices),
+                (
+                    vec![Ok(delta(serde_json::json!({"role":"assistant"}), None))],
+                    AgentError::IncompleteStream,
+                ),
+                (
+                    vec![Ok(text(None)), Ok(usage_only())],
+                    AgentError::IncompleteStream,
+                ),
+                (vec![Ok(tool_chunk(None))], AgentError::IncompleteStream),
+                (final_answer_chunks("  "), AgentError::NoOutput),
+                (
+                    vec![Ok(tool_chunk(Some("stop")))],
+                    AgentError::InvalidFinishReason(FinishReason::Stop),
+                ),
+                (
+                    vec![Ok(tool_chunk(Some("length")))],
+                    AgentError::InvalidFinishReason(FinishReason::Length),
+                ),
+                (
+                    vec![Ok(text(Some("tool_calls")))],
+                    AgentError::InvalidFinishReason(FinishReason::ToolCalls),
+                ),
+                (
+                    vec![Ok(text(Some("content_filter")))],
+                    AgentError::ContentFiltered,
+                ),
+                (
+                    vec![Ok(text(Some("insufficient_system_resource")))],
+                    AgentError::Provider(ProviderError::InsufficientSystemResource),
+                ),
+                (
+                    vec![Ok(text(Some("unknown")))],
+                    AgentError::InvalidFinishReason(FinishReason::Other("unknown".into())),
+                ),
+            ] {
+                if !streaming && chunks.len() != 1 {
+                    continue; // Stream-only EOF and trailing usage cases.
+                }
+                let expected = match expected {
+                    AgentError::IncompleteStream if !streaming => AgentError::MissingFinishReason,
+                    other => other,
+                };
+                if let [Ok(chunk)] = chunks.as_mut_slice() {
+                    chunk.usage = usage_only().usage;
+                }
+                let executed = Arc::new(AtomicBool::new(false));
+                let agent = Agent::builder(ScriptedStreamClient::new([chunks]), "test")
+                    .hook(RejectCompletionHook)
+                    .tool(RecordingTool(executed.clone()))
+                    .streaming(streaming)
+                    .build()
+                    .unwrap();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let err = agent.run_with_events("hi", tx).await.unwrap_err();
+                assert!(!executed.load(Ordering::SeqCst));
+                assert_eq!(format!("{err:?}"), format!("{expected:?}"));
+                let mut lifecycle = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        AgentEvent::RunStarted { .. } => lifecycle.push("started"),
+                        AgentEvent::RunFailed { .. } => lifecycle.push("failed"),
+                        AgentEvent::Done => lifecycle.push("done"),
+                        AgentEvent::RunCompleted { .. } | AgentEvent::ToolCall { .. } => {
+                            panic!("invalid response committed")
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(lifecycle, ["started", "failed", "done"]);
+                let memory = agent.memory().read().unwrap();
+                assert!(memory.usage_totals == Default::default() && memory.last_usage.is_none());
+                assert!(!memory.messages().iter().any(|m| m.role == Role::Assistant));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn continues_after_length_and_tools_and_keeps_trailing_usage() {
+        for streaming in [true, false] {
+            let answer = if streaming {
+                let mut answer = final_answer_chunks("done");
+                answer.push(Ok(usage_only()));
+                answer
+            } else {
+                let mut chunk = delta(serde_json::json!({"content":"done"}), Some("stop"));
+                chunk.usage = usage_only().usage;
+                vec![Ok(chunk)]
+            };
+            let client = ScriptedStreamClient::new([
+                vec![Ok(delta(
+                    serde_json::json!({"content":"prefix"}),
+                    Some("length"),
+                ))],
+                vec![Ok(tool_chunk(Some("tool_calls")))],
+                answer,
+            ]);
+            let executed = Arc::new(AtomicBool::new(false));
+            let agent = Agent::builder(client, "test")
+                .streaming(streaming)
+                .tool(RecordingTool(executed.clone()))
+                .build()
+                .unwrap();
+            assert_eq!(agent.run("hi").await.unwrap(), "done");
+            assert!(executed.load(Ordering::SeqCst));
+            let memory = agent.memory().read().unwrap();
+            assert!(memory.messages().iter().any(|m| m.content == "prefix"));
+            assert!(memory.messages().iter().any(|m| m.role == Role::Tool));
+            assert_eq!(memory.last_usage.as_ref().unwrap().total_tokens, 3);
+        }
+    }
+
+    /// First open fails. The next stream returns Length and a delayed usage
+    /// chunk. Subsequent Stop responses deliberately omit usage.
+    struct RetryingStream(std::sync::atomic::AtomicUsize);
+    impl LLMClient for RetryingStream {
+        async fn generate(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!()
+        }
+        async fn stream(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<
+            futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+            ProviderError,
+        > {
+            use futures_util::stream;
+            match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(ProviderError::http_message("failed opening")),
+                1 => Ok(Box::pin(
+                    stream::iter([Ok(delta(
+                        serde_json::json!({"content":"partial"}),
+                        Some("length"),
+                    ))])
+                    .chain(stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        Ok(usage_only())
+                    })),
+                )),
+                _ => Ok(Box::pin(stream::iter([Ok(delta(
+                    serde_json::json!({"content":"done"}),
+                    Some("stop"),
+                ))]))),
+            }
+        }
+    }
+
+    /// The same reducer must account for every attempt across a cold JSONL read.
+    #[tokio::test(start_paused = true)]
+    async fn retries_length_and_trailing_usage_match_each_replayed_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            jsonl::JsonlStore,
+            observability::{RunMetrics, RunSnapshot, RunState, TracingObserver},
+            persistence::{Session, load_trajectory},
+        };
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(JsonlStore::new(directory.path()));
+        let session = Session::create(store.clone()).await?;
+        let id = session.id();
+        let metrics = Arc::new(RunMetrics::new());
+        let agent = Agent::builder(RetryingStream(Default::default()), "m")
+            .session(session)
+            .streaming(true)
+            .metrics(metrics.clone())
+            .observer(Arc::new(TracingObserver))
+            .max_retries(2)
+            .build()?;
+        agent.run("first").await?;
+        let first = metrics.snapshot();
+        assert_eq!(
+            (
+                first.steps,
+                first.llm_calls,
+                first.attempts,
+                first.retries,
+                first.length_stops,
+                first.llm_errors
+            ),
+            (2, 2, 3, 1, 1, 1)
+        );
+        assert_eq!(first.llm_elapsed, Duration::from_millis(75));
+        assert_eq!((first.direct.total, first.direct.missing), (3, 1));
+        agent.run("second").await?;
+        let second = metrics.snapshot();
+        assert_eq!(
+            (
+                second.steps,
+                second.retries,
+                second.direct.total,
+                second.direct.missing
+            ),
+            (1, 0, 0, 1)
+        );
+        agent.close().await?;
+        let history = load_trajectory(store.as_ref(), id).await?;
+        for snapshot in [first, second] {
+            assert_eq!(snapshot.state, RunState::Succeeded);
+            let run = snapshot.run_id.ok_or("missing run ID")?;
+            assert_eq!(
+                snapshot,
+                RunSnapshot::from_events(history.run(run).map(|(_, event)| event))
+            );
+        }
+        Ok(())
+    }
+
+    /// A retry decision is not an additional dispatch.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_during_backoff_records_only_one_dispatch() -> Result<(), AgentError> {
+        let (stop, signal) = tokio::sync::watch::channel(false);
+        let metrics = Arc::new(crate::observability::RunMetrics::new());
+        let agent = Agent::new(
+            EngineContext::builder(
+                RetryingStream(Default::default()),
+                crate::SharedMemory::from(crate::Memory::new()),
+                Default::default(),
+                "m",
+            )
+            .streaming(true)
+            .max_retries(2)
+            .cancellation(signal)
+            .metrics(metrics.clone())
+            .build()?,
+        );
+        let (result, ()) = tokio::join!(agent.run("stop"), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send_replace(true);
+        });
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            (snapshot.attempts, snapshot.retries, snapshot.llm_errors),
+            (1, 0, 1)
+        );
+        assert_eq!(snapshot.state, crate::observability::RunState::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_contract() {
+        /// Return the programmed HTTP status for the first N dispatches.
+        struct RetryClient {
+            status: u16,
+            failures: usize,
+            calls: Arc<AtomicUsize>,
+        }
+        impl LLMClient for RetryClient {
+            async fn generate(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) < self.failures {
+                    Err(ProviderError::Api {
+                        status: self.status,
+                        body: String::new(),
+                    })
+                } else {
+                    Ok(plain_response("done"))
+                }
+            }
+            async fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<
+                futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+                ProviderError,
+            > {
+                unreachable!()
+            }
+        }
+        use std::sync::atomic::AtomicUsize;
+        struct Errors(Arc<Mutex<Vec<(usize, bool)>>>);
+        impl AgentHook for Errors {
+            fn on_llm_error(&self, _: &str, _: &ProviderError, n: usize, retry: bool) {
+                self.0.lock().unwrap().push((n, retry));
+            }
+        }
+        for (limit, status, failures, expected) in [
+            (0, 500, 1, vec![(1, false)]),
+            (2, 500, 1, vec![(1, true)]),
+            (2, 503, 3, vec![(1, true), (2, true), (3, false)]),
+            (3, 400, 1, vec![(1, false)]),
+        ] {
+            let errors = Arc::new(Mutex::new(vec![]));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let client = RetryClient {
+                status,
+                failures,
+                calls: calls.clone(),
+            };
+            let agent = Agent::builder(client, "test")
+                .streaming(false)
+                .max_retries(limit)
+                .hook(Errors(errors.clone()))
+                .build()
+                .unwrap();
+            let start = Instant::now();
+            let result = agent.run("retry").await;
+            let calls = calls.load(Ordering::Relaxed);
+            let success = expected.last().unwrap().1;
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(calls, expected.len() + usize::from(success));
+            assert_eq!(*errors.lock().unwrap(), expected);
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis([0, 500, 1500][calls - 1])
+            );
+        }
+    }
+}

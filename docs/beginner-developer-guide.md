@@ -870,7 +870,8 @@ in depth:
 | Agent assembly | `src/extensions/agent_kit/builder.rs` | How AgentAssembler wires hooks | How the reference app wires everything |
 | Compaction hooks | `src/extensions/hooks/` | MicroCompact and MacroCompact |
 | DeepSeek client | `src/core/deepseek/` | SSE streaming implementation |
-| Engine core | `src/core/engine/agent.rs` | The ReAct loop in full detail |
+| Engine core | `src/core/engine/agent.rs` | ReAct loop and hook ordering |
+| Engine internals | `src/core/engine/agent/` | Model dispatch, streaming, tools, sessions and events |
 
 ### Ideas for Your Next Project
 

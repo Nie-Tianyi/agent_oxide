@@ -153,6 +153,12 @@ Every feature is a module of `agent_oxide`:
 | `skills` | Skill discovery, registry, `SkillTool` + `SkillHook` |
 | `subagent` | Spawn child agents as tools |
 
+The [ReAct loop](src/core/engine/agent.rs) coordinates hooks and confirmed
+state changes. Its [private modules](src/core/engine/agent/) handle model
+dispatch, stream assembly, tool execution and session management.
+The [event and error types](src/core/engine/agent/protocol.rs) remain
+available through `agent_oxide::engine`.
+
 ## Lifecycle events on the development branch
 
 Both builders return `Result`. Use `.build()?` to propagate configuration

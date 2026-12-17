@@ -65,12 +65,13 @@ LLM generations, typed returns = structured output — down to the core
   a single `Progress::Done`; long-running tools emit `Progress::InProgress`
   then `Done`. `#[tool]` derives the `Tool` impl and lazily generates JSON
   Schema via `schemars`.
-- **`AgentHook`** ([src/core/engine/hooks.rs](src/core/engine/hooks.rs)): 10
+- **`AgentHook`** ([src/core/engine/hooks.rs](src/core/engine/hooks.rs)): 12
   lifecycle callbacks, all default no-ops, run in registration order.
   Naming convention: `on_<event>` = pure notification; `before_<action>` =
   can intervene (return `Err` to block); `after_<action>` = observe only.
   The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
-  The other seven callbacks are synchronous. Release lock guards before awaiting I/O.
+  Each model-start notification is followed by that hook’s async `context_patch`.
+  The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
 - **`AgentEvent` stream**: single `mpsc::unbounded_channel` from
   `run_with_events`; `CallOrigin::Llm` vs `CallOrigin::User` distinguishes
   LLM-initiated from user-invoked tool calls; `Done` is always the last
@@ -91,14 +92,15 @@ LLM generations, typed returns = structured output — down to the core
 - Both builders return Result. A context owns one session ID and each run
   gets a new run ID. Register synchronous observers and at most one async
   recorder. Finish hooks precede terminal confirmation and UI delivery.
-- Core persistence still provides the opt-in JSON and Markdown snapshot hook.
+- Core persistence manages sessions, confirmed batches and replay.
   Core observability provides the tracing adapter and shared run metrics.
   Explicit Session supports InRAMStore and JsonlStore. A JSONL writer holds
   an exclusive OS lock. Share its store for reads during a run. Drain runs
   before switching sessions and await shutdown before exiting.
   Seed initial messages via Session::create_with_messages and await Agent::close.
-  Keep legacy snapshot hooks and context-mutating hooks off the session path
-  until controlled context edits are implemented.
+  SharedMemory::read returns immutable snapshots. Use Memory::patch or
+  Memory::system_patch for edits. Use Agent::apply_patch at idle boundaries
+  and AgentHook::context_patch during runs. Keep tool groups intact.
 
 ### Extensions ([src/extensions/](src/extensions/))
 
@@ -109,7 +111,7 @@ LLM generations, typed returns = structured output — down to the core
   at 100 KB. Windows-specific quoting logic in `shell_runner.rs`
   (`cmd /S /C` quote-stripping — see CHANGELOG 0.6.1).
 - **compact** — two-tier compaction: MicroCompact clears stale
-  tool outputs in place; MacroCompact summarises old messages via a cheap
+  tool outputs via new revisions. MacroCompact summarises old messages via a cheap
   model over a token threshold (default 1M). Tuning constants live in
   `compact/mod.rs`.
 - **skills** — `.md` files with YAML frontmatter discovered at startup;

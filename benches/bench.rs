@@ -5,7 +5,7 @@
 //! they compile).
 
 use std::hint::black_box;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use agent_oxide::{
     Memory, Message, ProgressStream, Role, SharedMemory, Tool, ToolError, ToolRegistry,
@@ -51,20 +51,18 @@ fn memory_append(c: &mut Criterion) {
 }
 
 fn memory_render(c: &mut Criterion) {
-    let mem: SharedMemory = Arc::new(RwLock::new(Memory::new()));
-    {
-        let mut guard = mem.write().expect("lock poisoned");
-        for i in 0..50 {
-            guard.push(Message::new(
-                if i % 2 == 0 {
-                    Role::User
-                } else {
-                    Role::Assistant
-                },
-                format!("a conversation message with some content and detail {i}"),
-            ));
-        }
+    let mut guard = Memory::new();
+    for i in 0..50 {
+        guard.push(Message::new(
+            if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            format!("a conversation message with some content and detail {i}"),
+        ));
     }
+    let mem = SharedMemory::from(guard);
     c.bench_function("memory/to_context_vec_50", |b| {
         b.iter(|| black_box(mem.read().expect("lock poisoned").to_context_vec()));
     });

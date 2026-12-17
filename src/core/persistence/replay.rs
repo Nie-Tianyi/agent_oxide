@@ -98,8 +98,8 @@ impl Trajectory {
                             if !ids.insert(message.id) {
                                 return Err(corrupt());
                             }
-                            memory.push((*message.body).clone());
                         }
+                        memory = Memory::seed(batch.session_id().clone(), initial);
                         continue;
                     }
                     SessionRecord::Renamed(_) => continue,
@@ -112,7 +112,9 @@ impl Trajectory {
                     active = Some(event.run_id);
                     continue;
                 }
-                if active != Some(event.run_id) {
+                if active != Some(event.run_id)
+                    && !matches!(event.kind, EventKind::ContextEdited(_))
+                {
                     return Err(corrupt());
                 }
                 match &event.kind {
@@ -120,7 +122,7 @@ impl Trajectory {
                         if !ids.insert(message.id) {
                             return Err(corrupt());
                         }
-                        memory.push((*message.body).clone());
+                        memory.push_with_id(message.id, (*message.body).clone());
                     }
                     EventKind::LlmCompleted {
                         message,
@@ -133,22 +135,16 @@ impl Trajectory {
                         }
                         memory.accept_usage(usage.clone());
                         if *reason == crate::FinishReason::ToolCalls {
-                            let calls = message.body.tool_calls.as_deref().ok_or_else(corrupt)?;
-                            let requested: HashSet<_> =
-                                calls.iter().map(|call| call.id.clone()).collect();
-                            if requested.is_empty() || requested.len() != calls.len() {
-                                return Err(corrupt());
-                            }
-                            group = Some(Group {
-                                run: event.run_id,
-                                assistant: message.clone(),
-                                requested,
-                                intents: HashSet::new(),
-                                results: HashMap::new(),
-                            });
+                            group = Some(Group::new(event.run_id, message).ok_or_else(corrupt)?);
                         } else {
-                            memory.push((*message.body).clone());
+                            memory.push_with_id(message.id, (*message.body).clone());
                         }
+                    }
+                    EventKind::UserToolRequested(message) if group.is_none() => {
+                        if !ids.insert(message.id) {
+                            return Err(corrupt());
+                        }
+                        group = Some(Group::new(event.run_id, message).ok_or_else(corrupt)?);
                     }
                     EventKind::ToolIntent { request, call_id } => {
                         let pending = group.as_mut().ok_or_else(corrupt)?;
@@ -174,7 +170,7 @@ impl Trajectory {
                                 == (*status == ToolStatus::Rejected)
                             || pending
                                 .results
-                                .insert(call_id.clone(), (*message.body).clone())
+                                .insert(call_id.clone(), (message.id, (*message.body).clone()))
                                 .is_some()
                         {
                             return Err(corrupt());
@@ -187,8 +183,23 @@ impl Trajectory {
                         }
                         pending.apply(&mut memory).ok_or_else(corrupt)?;
                     }
-                    EventKind::LlmRequested { context_len, .. }
-                        if group.is_none() && *context_len == memory.len() => {}
+                    EventKind::ContextEdited(patch) if group.is_none() => {
+                        for op in patch.operations() {
+                            if let crate::memory::ContextOperation::Insert(_, msg) = op
+                                && !ids.insert(msg.id)
+                            {
+                                return Err(corrupt());
+                            }
+                        }
+                        memory = memory.patched(patch).map_err(|_| corrupt())?;
+                    }
+                    EventKind::LlmRequested {
+                        context_len,
+                        context_version,
+                        ..
+                    } if group.is_none()
+                        && *context_len == memory.len()
+                        && context_version.is_none_or(|v| v == memory.version()) => {}
                     EventKind::StepStarted(_) | EventKind::LlmFailed { .. } if group.is_none() => {}
                     EventKind::RunCancelled | EventKind::RunFinished { .. } if group.is_none() => {
                         active = None
@@ -219,9 +230,28 @@ pub(super) struct Group {
     /// Calls authorized to execute.
     intents: HashSet<String>,
     /// Bodies available for deterministic assembly.
-    results: HashMap<String, Message>,
+    results: HashMap<String, (MessageId, Message)>,
 }
 impl Group {
+    /// Open one validated request without publishing its assistant body.
+    fn new(run: RunId, message: &RecordedMessage) -> Option<Self> {
+        if message.body.role != crate::Role::Assistant {
+            return None;
+        }
+        let calls = message.body.tool_calls.as_deref()?;
+        let requested: HashSet<_> = calls.iter().map(|call| call.id.clone()).collect();
+        if requested.is_empty() || requested.len() != calls.len() {
+            return None;
+        }
+        Some(Self {
+            run,
+            assistant: message.clone(),
+            requested,
+            intents: HashSet::new(),
+            results: HashMap::new(),
+        })
+    }
+
     /// List unresolved calls in provider order.
     pub fn missing(&self) -> Vec<PendingCall> {
         self.assistant
@@ -244,7 +274,10 @@ impl Group {
             .iter()
             .map(|call| self.results.remove(&call.id))
             .collect::<Option<Vec<_>>>()?;
-        memory.append_tool_group((*self.assistant.body).clone(), messages);
+        memory.append_tool_group(
+            (self.assistant.id, (*self.assistant.body).clone()),
+            messages,
+        );
         Some(())
     }
 }

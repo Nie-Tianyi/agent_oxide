@@ -631,7 +631,7 @@ mod tests {
     }
 
     fn make_memory() -> SharedMemory {
-        Arc::new(std::sync::RwLock::new(crate::memory::Memory::new()))
+        SharedMemory::default()
     }
 
     #[tokio::test]

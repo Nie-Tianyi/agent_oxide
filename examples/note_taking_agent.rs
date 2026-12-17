@@ -123,11 +123,16 @@ async fn validate_context(agent: &NoteTakingAgent) {
     // 2. The hook pipeline (used by full agent runs) injects the block.
     let hooks = agent_oxide::agent_kit::AgentBlueprint::blueprint_context_hooks(agent);
     assert_eq!(hooks.len(), 1, "one hook for the notes field");
-    let mem = std::sync::Arc::new(std::sync::RwLock::new(
-        agent_oxide::agent_kit::memory::Memory::new(),
-    ));
-    hooks[0].on_llm_start("session", &mem).await;
-    let msgs = mem.read().expect("lock").to_context_vec();
+    let mem = agent_oxide::Memory::new();
+    let patch = hooks[0]
+        .context_patch(&mem)
+        .await
+        .expect("valid edit")
+        .expect("notes");
+    let msgs = mem
+        .patched(&patch)
+        .expect("current snapshot")
+        .to_context_vec();
     let injected = msgs
         .iter()
         .find(|m| m.content.starts_with("[CONTEXT:notes]"))

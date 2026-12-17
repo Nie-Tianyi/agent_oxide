@@ -1,18 +1,31 @@
 //! # Memory — Conversation History
 //!
-//! Stores the agent's conversation history as a plain message buffer.
-//! Compaction and other policy concerns live in downstream crates (see
-//! the `hooks` crate for built-in compaction strategies).
+//! Holds the active message revisions and usage. A single engine publishes
+//! confirmed state. Readers clone an immutable snapshot without retaining
+//! lock guards. The session store owns earlier revisions.
 
-use std::sync::{Arc, RwLock};
+use super::patch::MessageRef;
+use crate::events::{MessageId, SessionId};
+use std::sync::{
+    Arc, RwLock, RwLockWriteGuard,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::provider::{Message, Usage};
 
 // ── Memory ────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, Default)]
+/// An owned working context. Editing a detached copy cannot mutate a running agent.
+#[derive(Clone, Debug)]
 pub struct Memory {
-    pub messages: Vec<Message>,
+    /// Active provider bodies in request order.
+    pub(super) messages: Vec<Message>,
+    /// One revision reference for each active body.
+    pub(super) references: Vec<MessageRef>,
+    /// Identity of this working context.
+    pub(super) context_id: SessionId,
+    /// Increases once per accepted append, group or patch.
+    pub(super) version: u64,
     /// Token usage from the most recent LLM response.
     /// `None` until the first LLM call completes.
     pub last_usage: Option<Usage>,
@@ -21,7 +34,81 @@ pub struct Memory {
     pub usage_history: Vec<Usage>,
 }
 
-pub type SharedMemory = Arc<RwLock<Memory>>;
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+            references: Vec::new(),
+            context_id: SessionId::fresh(),
+            version: 0,
+            last_usage: None,
+            usage_history: Vec::new(),
+        }
+    }
+}
+
+/// Read-only handle. Snapshots can outlive a callback without holding a lock.
+/// Only one engine may ever claim a handle, including via cloned builders.
+#[derive(Clone, Debug, Default)]
+pub struct SharedMemory {
+    /// Copy on write when an observer retains a previous snapshot.
+    inner: Arc<RwLock<Arc<Memory>>>,
+    /// Prevent attaching a clone to another engine as writable initial state.
+    claimed: Arc<AtomicBool>,
+}
+impl From<Memory> for SharedMemory {
+    fn from(memory: Memory) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Arc::new(memory))),
+            claimed: Arc::default(),
+        }
+    }
+}
+impl SharedMemory {
+    /// Take a consistent immutable snapshot. Reports a poisoned writer.
+    pub fn read(&self) -> Result<Arc<Memory>, super::ContextError> {
+        self.inner
+            .read()
+            .map(|m| m.clone())
+            .map_err(|_| super::ContextError::Invalid("poisoned context"))
+    }
+    /// Reserve the sole writer during construction.
+    pub(crate) fn claim(&self) -> Result<(), super::ContextError> {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| super::ContextError::Invalid("context already owned"))
+    }
+    /// Swap a fully validated state without copying the departing snapshot.
+    pub(in crate::core) fn publish(&self, candidate: Memory) -> Result<(), super::ContextError> {
+        *self
+            .inner
+            .write()
+            .map_err(|_| super::ContextError::Invalid("poisoned context"))? = Arc::new(candidate);
+        Ok(())
+    }
+    /// Acquire the engine's internal publication guard. Never await while held.
+    pub(crate) fn write(&self) -> Result<Publication<'_>, super::ContextError> {
+        self.inner
+            .write()
+            .map(Publication)
+            .map_err(|_| super::ContextError::Invalid("poisoned context"))
+    }
+}
+
+/// Exclusive internal publication guard.
+pub(crate) struct Publication<'a>(RwLockWriteGuard<'a, Arc<Memory>>);
+impl std::ops::Deref for Publication<'_> {
+    type Target = Memory;
+    fn deref(&self) -> &Memory {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Publication<'_> {
+    fn deref_mut(&mut self) -> &mut Memory {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 /// Queue for user hints injected during an active agent run.
 ///
@@ -30,7 +117,69 @@ pub type SharedMemory = Arc<RwLock<Memory>>;
 /// constraint: an assistant message with `tool_calls` must be
 /// immediately followed by tool-result messages for every
 /// `tool_call_id`.  No other role message may appear between them.
-pub type PendingHints = Arc<std::sync::Mutex<Vec<Message>>>;
+#[derive(Clone, Debug, Default)]
+pub struct PendingHints(Arc<std::sync::Mutex<HintQueue>>);
+
+/// Only the engine may bind or switch a queue.
+#[derive(Debug, Default)]
+struct HintQueue {
+    /// Destination of the next drain.
+    owner: Option<SessionId>,
+    /// Ordered plain user text, never unpaired tool results.
+    messages: Vec<Message>,
+}
+
+impl PendingHints {
+    /// Surface poisoning without exposing a mutable queue.
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, HintQueue>, super::ContextError> {
+        self.0
+            .lock()
+            .map_err(|_| super::ContextError::Invalid("hint queue poisoned"))
+    }
+
+    /// Queue a user hint only if its originating session is still current.
+    pub fn push(
+        &self,
+        session: &SessionId,
+        text: impl Into<String>,
+    ) -> Result<(), super::ContextError> {
+        let mut queue = self.lock()?;
+        if queue.owner.as_ref() != Some(session) {
+            return Err(super::ContextError::Stale);
+        }
+        queue.messages.push(Message::new(crate::Role::User, text));
+        Ok(())
+    }
+
+    /// Inspect a copy of queued hints without holding a lock.
+    pub fn snapshot(&self) -> Result<Vec<Message>, super::ContextError> {
+        Ok(self.lock()?.messages.clone())
+    }
+
+    /// Bind once, or discard hints belonging to the departing context.
+    pub(crate) fn bind(
+        &self,
+        previous: Option<&SessionId>,
+        next: SessionId,
+    ) -> Result<(), super::ContextError> {
+        let mut queue = self.lock()?;
+        if queue.owner.as_ref() != previous {
+            return Err(super::ContextError::Stale);
+        }
+        queue.owner = Some(next);
+        queue.messages.clear();
+        Ok(())
+    }
+
+    /// Take pending input at a safe boundary after all tool results.
+    pub(crate) fn drain(&self, owner: &SessionId) -> Result<Vec<Message>, super::ContextError> {
+        let mut queue = self.lock()?;
+        if queue.owner.as_ref() != Some(owner) {
+            return Err(super::ContextError::Stale);
+        }
+        Ok(std::mem::take(&mut queue.messages))
+    }
+}
 
 // ── Builder ───────────────────────────────────────────────────────────────────
 
@@ -90,6 +239,10 @@ impl Memory {
 impl From<Vec<Message>> for Memory {
     fn from(messages: Vec<Message>) -> Self {
         Self {
+            references: messages
+                .iter()
+                .map(|_| MessageRef::original(MessageId::fresh()))
+                .collect(),
             messages,
             ..Self::default()
         }
@@ -106,7 +259,23 @@ impl Memory {
             message_count = self.messages.len() + 1,
             "message pushed to memory",
         );
+        self.push_with_id(MessageId::fresh(), message);
+    }
+
+    /// Bind the initial context without manufacturing new IDs during recovery.
+    pub(crate) fn seed(id: SessionId, initial: &[crate::events::RecordedMessage]) -> Self {
+        Self {
+            context_id: id,
+            messages: initial.iter().map(|m| (*m.body).clone()).collect(),
+            references: initial.iter().map(|m| MessageRef::original(m.id)).collect(),
+            ..Self::default()
+        }
+    }
+    /// Use the identity from the confirmed input or response.
+    pub(crate) fn push_with_id(&mut self, id: MessageId, message: Message) {
+        self.references.push(MessageRef::original(id));
         self.messages.push(message);
+        self.version += 1;
     }
 
     /// Apply a confirmed response's accounting once during execution or replay.
@@ -117,9 +286,16 @@ impl Memory {
     }
 
     /// Append a validated, fully paired provider group under one caller-held guard.
-    pub(crate) fn append_tool_group(&mut self, assistant: Message, results: Vec<Message>) {
-        self.push(assistant);
-        self.messages.extend(results);
+    pub(crate) fn append_tool_group(
+        &mut self,
+        assistant: (MessageId, Message),
+        results: Vec<(MessageId, Message)>,
+    ) {
+        self.push_with_id(assistant.0, assistant.1);
+        for (id, result) in results {
+            self.references.push(MessageRef::original(id));
+            self.messages.push(result);
+        }
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -205,7 +381,7 @@ mod tests {
 
     #[test]
     fn test_shared_memory_write_read() {
-        let mem: SharedMemory = Arc::new(RwLock::new(Memory::new()));
+        let mem: SharedMemory = crate::SharedMemory::default();
         {
             let mut w = mem.write().expect("memory lock poisoned");
             w.push(user_msg("hello"));

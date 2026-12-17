@@ -138,10 +138,11 @@ Every feature is a module of `agent_oxide`:
 | ------ | ---- |
 | `provider` | `LLMClient` trait and shared types (`Message`, `ToolCall`, …) |
 | `deepseek` | DeepSeek API client |
-| `memory` | Conversation memory buffer |
+| `memory` | Read-only context snapshots, revisions and validated edits |
 | `tools` | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
 | `events` | Run identities, execution facts, observers and commit receipts |
 | `in_ram` | Process-local session history and exclusive writers |
+| `jsonl` | Durable per-session batch log |
 | `engine` | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 | `util` | Shared utilities (`iso8601_now`) |
 | `agent_kit` | NOOA — NVIDIA OO Agents-style ergonomics (`#[derive(Agent)]`) |
@@ -218,12 +219,47 @@ marker publishes the assistant and paired results in request order. Reopening
 repairs a missing marker if every result exists. `StoreError::Pending`
 identifies unresolved calls. Never retry tools automatically on recovery.
 
-Until context edits are tracked, avoid direct Memory writes, compaction and
-hooks that rewrite messages on this path.
+### Versioned context edits
+
+`agent.memory().read()?` returns an immutable snapshot. Its `messages()` and
+`references()` have the same order. Each reference pairs a stable message ID
+with a revision. A snapshot remains valid across awaits without holding a lock.
+A shared handle may be attached to one engine. Give hooks and subagents
+`session.shared_memory()` when assembling a session-backed agent.
+
+Propose changes in `AgentHook::context_patch`. Each hook sees the preceding
+hook's confirmed changes. The engine validates the session ID, version,
+references and complete tool groups before writing a delta. Failed writes
+stop dispatch. Stale proposals are discarded. A request records the version
+actually used. An unchanged marked block produces no event.
+
+```rust
+use agent_oxide::{AgentError, AgentHook, Memory, memory::ContextPatch};
+
+struct WorkspacePrompt;
+
+#[agent_oxide::async_trait]
+impl AgentHook for WorkspacePrompt {
+    async fn context_patch(&self, snapshot: &Memory)
+        -> Result<Option<ContextPatch>, AgentError>
+    {
+        Ok(snapshot.system_patch(
+            "workspace", "[WORKSPACE]", vec!["[WORKSPACE] Use Rust 2024.".into()],
+        )?)
+    }
+}
+```
+
+For idle application actions use `agent.apply_patch(patch).await?`.
+`agent.clear_context().await?` retires active references and keeps the
+history. Creating a new session allocates a different UUID. Use
+`PendingHints::push` with the originating session ID to queue user text.
+Agent Kit accepts a prepared session through `BuildConfig::session`. Seed
+the blueprint prompt when creating it. Restored sessions own their prompt.
 
 ### JSONL sessions
 
-For integration testing, replace the store in the example above with
+To keep sessions across restarts, replace the store in the example above with
 `Arc::new(agent_oxide::jsonl::JsonlStore::default())`. Each session has one
 `.agent/sessions/<uuid>.jsonl` file. Use `JsonlStore::new(directory)` for
 a custom directory. Save the UUID and use `Session::open` with a fresh store
@@ -239,7 +275,7 @@ and a 16 MiB limit including the newline. `with_max_batch_bytes` can lower it.
 If confirmation is lost, retry the identical batch with its original ID.
 A writer reopening a valid prefix saves any unterminated final fragment to a
 unique `.partial` file before truncation. A corrupt complete frame stops
-recovery. Preserve the file for diagnosis. No snapshot hook is needed.
+recovery. Preserve the file for diagnosis.
 
 For cooperative cancellation, pass a boolean watch receiver to
 `EngineContextBuilder::cancellation`. Signal true, suspend outstanding approvals
@@ -293,11 +329,10 @@ impl EchoTool {
   classification (`ShellFilter`), quota orchestration (`SandboxHook`),
   environment sanitization, and a process watchdog — the execution
   layers ship wired as the in-library `ShellTool` / `ShellRunner`.
-- **Compaction** — two-tier memory management: micro-compaction clears
-  stale tool outputs in place; macro-compaction summarises old messages
-  via a cheap model when token usage exceeds a threshold.
-- **Persistence** — conversations auto-save as JSON + Markdown, with
-  LLM-generated thread titles.
+- **Compaction** retains original tool outputs and summaries in session
+  history while updating the active context through versioned patches.
+- **Persistence** records confirmed batches through an attached session.
+  Choose `InRAMStore` or `JsonlStore` when creating or reopening it.
 - **Skills** — `.md` files with YAML frontmatter discovered at startup;
   `SkillTool` lets the LLM load one by name, `SkillHook` injects active
   skills as System messages.
@@ -323,7 +358,7 @@ agent_oxide/
 │   │   ├── util/           # Shared utilities (iso8601_now)
 │   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent, ResponseRouter
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
-│   │   ├── persistence/    # Session, storage contracts, replay and legacy snapshots
+│   │   ├── persistence/    # Session, writer contracts and replay
 │   │   ├── in_ram/         # InRAMStore, the process-local reference backend
 │   │   ├── jsonl/          # JsonlStore, locked append-only session files
 │   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
@@ -397,7 +432,7 @@ JSON Schema is lazily generated from `ArgsType` via `schemars`.
 > as a **direct** dependency (standard proc-macro behaviour, like
 > serde/tokio).
 
-#### `AgentHook` trait — 11 lifecycle callbacks
+#### `AgentHook` trait — 12 lifecycle callbacks
 
 All have default no-ops. Naming convention:
 
@@ -407,7 +442,7 @@ All have default no-ops. Naming convention:
 | `before_<action>` | Can intervene — return `Err` to block |
 | `after_<action>` | Observe result — cannot intervene |
 
-Callbacks (all receive `session_id: &str`):
+Lifecycle notifications and tool callbacks receive a session ID.
 
 - `on_run_start(&str, user_input: &str, memory: &SharedMemory)`
 - `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
@@ -421,7 +456,9 @@ Callbacks (all receive `session_id: &str`):
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
-The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
+After each `on_llm_start`, the engine awaits that hook's
+`context_patch(&Memory) -> Result<Option<ContextPatch>, AgentError>`.
+Run start, model start and run finish notifications are also awaited.
 The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
 
 #### `AgentEvent` stream
@@ -457,14 +494,12 @@ user-invoked tool calls.
 
 #### Two-tier compaction (compact crate)
 
-1. **MicroCompact** — `on_llm_start()` clears old tool outputs from
-   high-volume tools (`read`, `shell`, `grep`, `glob`, `edit`, `write`, `ls`)
-   in-place, keeping the most recent N intact (default 10).
-2. **MacroCompact** — `on_llm_start()` checks `prompt_tokens` from the last
-   `Usage` against a token threshold (default 1,000,000 tokens); when over,
-   snapshots old non-System messages (keeping last N), calls a compact model
-   for summarisation using `.await`, inserts summary as System
-   message.
+1. **MicroCompact** replaces eligible old results with new placeholder
+   revisions. It keeps the 15 most recent eligible results by default.
+2. **MacroCompact** summarizes older history above the token threshold.
+   It expands the retained suffix to keep whole tool groups together.
+   Empty or failed summaries leave the context intact. Replay uses saved
+   summaries and never calls a model.
 
 Key constants in `src/extensions/compact/mod.rs`: `DEFAULT_COMPACT_TOKEN_LIMIT`,
 `DEFAULT_COMPACT_CHAR_LIMIT`, `DEFAULT_KEEP_LAST_N`, `DEFAULT_KEEP_RECENT_TOOL_OUTPUTS`.
@@ -510,10 +545,9 @@ prompt.
 
 #### Persistence
 
-`PersistenceConfig` (defaults: `.agent/threads`, `.agent/current` under the
-workspace root) drives thread save/load. `PersistenceHook` auto-saves after
-each run; thread names are LLM-generated from the first user query via a
-flash model, with a filesystem-safe sanitizer.
+See [JSONL sessions](#jsonl-sessions) for storage and recovery. The
+[full-stack example](examples/full_stack_agent.rs) seeds a session once,
+registers compaction hooks and awaits writer shutdown.
 
 #### Agent Kit (NVIDIA OO Agents style)
 

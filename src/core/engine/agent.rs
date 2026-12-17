@@ -34,6 +34,9 @@ use super::hooks::AgentHook;
 /// trace to the root cause via [`std::error::Error::source`].
 #[derive(Debug, Error)]
 pub enum AgentError {
+    /// A proposed edit or an ownership check failed.
+    #[error(transparent)]
+    Context(#[from] crate::memory::ContextError),
     /// An application requested a cooperative stop.
     #[error("run cancelled")]
     Cancelled,
@@ -299,6 +302,8 @@ pub enum AgentEvent {
 
 pub struct Agent<C: LLMClient> {
     ctx: EngineContext<C>,
+    /// A single owner sequences context changes, including non-persistent runs.
+    active: tokio::sync::Mutex<()>,
 }
 
 impl<C: LLMClient> Agent<C> {
@@ -307,7 +312,10 @@ impl<C: LLMClient> Agent<C> {
     /// This is the **advanced** entry point.  Most users should prefer
     /// [`Agent::builder`] which provides a fluent API with sensible defaults.
     pub fn new(ctx: EngineContext<C>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            active: Default::default(),
+        }
     }
 
     /// Create an [`AgentBuilder`] with the two **required** dependencies.
@@ -378,6 +386,18 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
+        let Ok(_active) = self.active.try_lock() else {
+            let error = AgentError::Session(crate::persistence::StoreError::Busy(
+                self.session_id().clone(),
+            ));
+            if let Some(tx) = tx {
+                let _ = tx.send(AgentEvent::RunFailed {
+                    error: error.to_string(),
+                });
+                let _ = tx.send(AgentEvent::Done);
+            }
+            return Err(error);
+        };
         // Keep identity local to the invocation even if futures interleave.
         let run_id = RunId::fresh();
         if let Some(session) = &self.ctx.session
@@ -419,10 +439,11 @@ impl<C: LLMClient> Agent<C> {
             return Err(crate::persistence::StoreError::Invalid("no session attached").into());
         }
         {
-            let mut hints = self.ctx.pending_hints.lock().map_err(memory_poisoned)?;
             let mut memory = self.lock_memory()?;
+            self.ctx
+                .pending_hints
+                .bind(Some(self.session_id()), next.id())?;
             *memory = std::mem::take(&mut next.memory);
-            hints.clear();
         }
         self.ctx.session_id = next.id();
         self.ctx.delivery.recorders = vec![next.recorder()];
@@ -490,6 +511,7 @@ impl<C: LLMClient> Agent<C> {
         self.ctx.max_steps
     }
 
+    /// Read the active context without taking ownership of its writer.
     pub fn memory(&self) -> &SharedMemory {
         &self.ctx.memory
     }
@@ -497,27 +519,69 @@ impl<C: LLMClient> Agent<C> {
 
 // ── Shared Loop Helpers ────────────────────────────────────────────────────────
 //
-/// Map a poisoned memory lock to a run-level error instead of panicking
-/// the whole run.
-fn memory_poisoned<T>(_: std::sync::PoisonError<T>) -> AgentError {
-    AgentError::Memory("memory lock poisoned".into())
-}
-
 impl<C: LLMClient> Agent<C> {
     /// Lock conversation memory for writing, mapping poisoning to
     /// [`AgentError::Memory`].
-    fn lock_memory(
-        &self,
-    ) -> Result<std::sync::RwLockWriteGuard<'_, crate::memory::Memory>, AgentError> {
-        self.ctx.memory.write().map_err(memory_poisoned)
+    fn lock_memory(&self) -> Result<crate::memory::Publication<'_>, AgentError> {
+        Ok(self.ctx.memory.write()?)
     }
 
-    /// Lock conversation memory for reading, mapping poisoning to
-    /// [`AgentError::Memory`].
-    fn lock_memory_read(
+    /// Clear the active context without deleting history or changing the UUID.
+    /// Usage remains cumulative. The next run can re-seed dynamic system messages.
+    pub async fn clear_context(&mut self) -> Result<(), AgentError> {
+        let snapshot = self.memory().read()?;
+        if !snapshot.is_empty() {
+            let patch = snapshot.patch("clear", vec![crate::memory::ContextOperation::Clear])?;
+            self.apply_patch(patch).await?;
+        }
+        self.ctx.pending_hints.drain(self.session_id())?;
+        Ok(())
+    }
+
+    /// Apply an idle application edit such as a skill, clear or user action.
+    /// A stale snapshot or failed commit leaves the active context intact.
+    pub async fn apply_patch(
+        &mut self,
+        patch: crate::memory::ContextPatch,
+    ) -> Result<(), AgentError> {
+        if let Some(session) = &self.ctx.session {
+            session.enter()?;
+        }
+        let outcome = self.commit_patch(RunId::fresh(), patch).await;
+        if let Some(session) = &self.ctx.session
+            && !matches!(outcome, Err(AgentError::Record(_)))
+        {
+            session.leave();
+        }
+        outcome
+    }
+
+    /// Validate before I/O and publish under the same exclusive run ownership.
+    async fn commit_patch(
         &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, crate::memory::Memory>, AgentError> {
-        self.ctx.memory.read().map_err(memory_poisoned)
+        run: RunId,
+        patch: crate::memory::ContextPatch,
+    ) -> Result<(), AgentError> {
+        let (patch, candidate) = self.memory().read()?.prepare_edit(patch)?;
+        let confirmed = if self.ctx.delivery.enabled() {
+            Some(
+                self.ctx
+                    .delivery
+                    .confirm(
+                        self.session_id(),
+                        run,
+                        EventKind::ContextEdited(std::sync::Arc::new(patch)),
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.memory().publish(candidate)?;
+        if let Some(event) = confirmed {
+            self.ctx.delivery.observe(&event);
+        }
+        Ok(())
     }
 
     /// Begin a run: notify hooks, emit RunStarted, push user message.
@@ -557,15 +621,40 @@ impl<C: LLMClient> Agent<C> {
 
     /// Run step-level hooks (on_step_start + on_llm_start) and return the
     /// context vector for the LLM call.
-    async fn prepare_llm_call(&self, steps: usize) -> Result<Vec<Message>, AgentError> {
+    async fn prepare_llm_call(
+        &self,
+        run_id: RunId,
+        steps: usize,
+    ) -> Result<Vec<Message>, AgentError> {
         for hook in &self.ctx.hooks {
             hook.on_step_start(self.session_id().as_str(), steps, self.ctx.max_steps);
         }
         for hook in &self.ctx.hooks {
             hook.on_llm_start(self.session_id().as_str(), &self.ctx.memory)
                 .await;
+            let snapshot = self.memory().read()?;
+            // A proposal may wait on a summary model. Cancellation can drop
+            // that work safely until the first submission to the recorder.
+            let proposal = hook.context_patch(&snapshot);
+            let edit = if let Some(mut stop) = self.ctx.cancellation.clone() {
+                tokio::select! {
+                    biased;
+                    Ok(_) = stop.wait_for(|requested|*requested)=>return Err(AgentError::Cancelled),
+                    result=proposal=>result?,
+                }
+            } else {
+                proposal.await?
+            };
+            if let Some(patch) = edit {
+                match self.commit_patch(run_id, patch).await {
+                    Err(AgentError::Context(crate::memory::ContextError::Stale)) => {
+                        tracing::warn!("discarded stale context edit")
+                    }
+                    result => result?,
+                }
+            }
         }
-        Ok(self.lock_memory_read()?.to_context_vec())
+        Ok(self.memory().read()?.to_context_vec())
     }
 
     /// Await finish hooks before confirming the terminal fact and reporting to UI.
@@ -656,7 +745,17 @@ impl<C: LLMClient> Agent<C> {
         } else {
             None
         };
-        self.lock_memory()?.push(message);
+        if let Some(crate::events::EngineEvent {
+            kind: EventKind::Input {
+                message: recorded, ..
+            },
+            ..
+        }) = &confirmed
+        {
+            self.lock_memory()?.push_with_id(recorded.id, message);
+        } else {
+            self.lock_memory()?.push(message);
+        }
         if let Some(event) = confirmed {
             self.ctx.delivery.observe(&event)
         }
@@ -665,7 +764,7 @@ impl<C: LLMClient> Agent<C> {
 
     /// Move hints out of the queue before awaiting a commit. Preserve arrival order.
     async fn drain_pending_hints(&self, run_id: RunId) -> Result<(), AgentError> {
-        let pending = std::mem::take(&mut *self.ctx.pending_hints.lock().map_err(memory_poisoned)?);
+        let pending = self.ctx.pending_hints.drain(self.session_id())?;
         for message in pending {
             self.accept_input(run_id, message, true).await?;
         }
@@ -680,7 +779,8 @@ impl<C: LLMClient> Agent<C> {
         request: Option<MessageId>,
         status: ToolStatus,
         message: &Message,
-    ) -> Result<(), AgentError> {
+    ) -> Result<MessageId, AgentError> {
+        let id = MessageId::fresh();
         if let Some(request) = request {
             self.ctx
                 .delivery
@@ -690,11 +790,103 @@ impl<C: LLMClient> Agent<C> {
                     EventKind::ToolResult {
                         request,
                         status,
-                        message: RecordedMessage::new(message.clone()),
+                        message: RecordedMessage {
+                            id,
+                            body: std::sync::Arc::new(message.clone()),
+                        },
                     },
                 )
                 .await?;
         }
+        Ok(id)
+    }
+
+    /// Record a user-authorized application tool at an idle boundary.
+    /// The caller performs policy checks before calling. The operation is polled
+    /// only after its intent is confirmed. An interrupted operation requires
+    /// recovery, so the caller must drain this future before switching sessions.
+    pub async fn run_user_tool(
+        &mut self,
+        call: crate::provider::ToolCall,
+        operation: impl std::future::Future<Output = Result<String, String>> + Send,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        if call.id.is_empty() || call.function.name.is_empty() {
+            return Err(crate::memory::ContextError::Invalid("missing tool identity").into());
+        }
+        if let Some(session) = &self.ctx.session {
+            session.enter()?;
+        }
+        let run = RunId::fresh();
+        let delivery = &self.ctx.delivery;
+        let session = self.session_id();
+        let id = call.id.clone();
+        let name = call.function.name.clone();
+        let arguments = call.function.arguments.clone();
+        let request = RecordedMessage::new(Message::assistant_with_tools("", vec![call]));
+        if delivery.enabled() {
+            delivery
+                .publish(session, run, EventKind::RunStarted)
+                .await?;
+            delivery
+                .publish(session, run, EventKind::UserToolRequested(request.clone()))
+                .await?;
+            delivery
+                .publish(
+                    session,
+                    run,
+                    EventKind::ToolIntent {
+                        request: request.id,
+                        call_id: id.clone(),
+                    },
+                )
+                .await?;
+        }
+        let _ = events.send(AgentEvent::ToolCall {
+            id: id.clone(),
+            name: name.clone(),
+            arguments,
+            origin: CallOrigin::User,
+        });
+        let result = operation.await;
+        let (status, output) = match &result {
+            Ok(output) => (ToolStatus::Succeeded, output),
+            Err(error) => (ToolStatus::Failed, error),
+        };
+        let body = Message::tool_result(&id, output);
+        let key = self
+            .save_result(run, delivery.enabled().then_some(request.id), status, &body)
+            .await?;
+        let confirmed = if delivery.enabled() {
+            Some(
+                delivery
+                    .confirm(session, run, EventKind::ToolGroupCommitted(request.id))
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.lock_memory()?
+            .append_tool_group((request.id, (*request.body).clone()), vec![(key, body)]);
+        if let Some(event) = confirmed {
+            delivery.observe(&event);
+            delivery
+                .publish(
+                    session,
+                    run,
+                    EventKind::RunFinished {
+                        succeeded: result.is_ok(),
+                    },
+                )
+                .await?;
+        }
+        if let Some(session) = &self.ctx.session {
+            session.leave();
+        }
+        let _ = events.send(match result {
+            Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
+            Err(error) => AgentEvent::ToolFailure { id, name, error },
+        });
         Ok(())
     }
 
@@ -727,9 +919,10 @@ impl<C: LLMClient> Agent<C> {
             'approval: for (index, call) in calls.iter().enumerate() {
                 if self.stopping() {
                     let message = Message::tool_result(&call.id, "Cancelled before approval");
-                    self.save_result(run_id, request, ToolStatus::Rejected, &message)
+                    let id = self
+                        .save_result(run_id, request, ToolStatus::Rejected, &message)
                         .await?;
-                    ordered[index] = Some(message);
+                    ordered[index] = Some((id, message));
                     if let Some(sender) = tx {
                         let _ = sender.send(AgentEvent::ToolRejected {
                             id: call.id.clone(),
@@ -747,9 +940,10 @@ impl<C: LLMClient> Agent<C> {
                         }
                         let message =
                             Message::tool_result(&call.id, format!("Tool rejected: {reason}"));
-                        self.save_result(run_id, request, ToolStatus::Rejected, &message)
+                        let id = self
+                            .save_result(run_id, request, ToolStatus::Rejected, &message)
                             .await?;
-                        ordered[index] = Some(message);
+                        ordered[index] = Some((id, message));
                         if let Some(sender) = tx {
                             let _ = sender.send(AgentEvent::ToolRejected {
                                 id: call.id.clone(),
@@ -808,9 +1002,10 @@ impl<C: LLMClient> Agent<C> {
             for index in ready.drain(..) {
                 let call = &calls[index];
                 let message = Message::tool_result(&call.id, "Cancelled before dispatch");
-                self.save_result(run_id, request, ToolStatus::Failed, &message)
+                let id = self
+                    .save_result(run_id, request, ToolStatus::Failed, &message)
                     .await?;
-                ordered[index] = Some(message);
+                ordered[index] = Some((id, message));
                 if let Some(sender) = tx {
                     let _ = sender.send(AgentEvent::ToolFailure {
                         id: call.id.clone(),
@@ -868,11 +1063,13 @@ impl<C: LLMClient> Agent<C> {
                 Err(error) => (ToolStatus::Failed, error),
             };
             let message = Message::tool_result(&call.id, content);
-            if let Err(error) = self.save_result(run_id, request, status, &message).await {
-                failure = Some(error);
-                continue;
+            match self.save_result(run_id, request, status, &message).await {
+                Ok(id) => ordered[index] = Some((id, message)),
+                Err(error) => {
+                    failure = Some(error);
+                    continue;
+                }
             }
-            ordered[index] = Some(message);
             if let Some(sender) = tx {
                 let id = call.id.clone();
                 let name = call.function.name.clone();
@@ -905,8 +1102,10 @@ impl<C: LLMClient> Agent<C> {
         } else {
             None
         };
-        self.lock_memory()?
-            .append_tool_group(assistant.clone(), messages);
+        self.lock_memory()?.append_tool_group(
+            (request.unwrap_or_else(MessageId::fresh), assistant.clone()),
+            messages,
+        );
         if let Some(event) = confirmed {
             self.ctx.delivery.observe(&event)
         }
@@ -960,7 +1159,7 @@ impl<C: LLMClient> Agent<C> {
                     .await?;
             }
             self.drain_pending_hints(run_id).await?;
-            let messages = self.prepare_llm_call(step.get()).await?;
+            let messages = self.prepare_llm_call(run_id, step.get()).await?;
             if self.ctx.delivery.enabled() {
                 self.ctx
                     .delivery
@@ -971,6 +1170,7 @@ impl<C: LLMClient> Agent<C> {
                             step: step.get(),
                             model: self.ctx.model.clone(),
                             context_len: messages.len(),
+                            context_version: Some(self.memory().read()?.version()),
                             streaming: self.ctx.streaming,
                         },
                     )
@@ -1162,7 +1362,11 @@ impl<C: LLMClient> Agent<C> {
             let mut memory = self.lock_memory()?;
             memory.accept_usage(usage);
             if !matches!(action, CompletionAction::ExecuteTools) {
-                memory.push(msg.clone())
+                if let Some((id, _)) = &confirmed {
+                    memory.push_with_id(*id, msg.clone())
+                } else {
+                    memory.push(msg.clone())
+                }
             }
         }
         let request_id = confirmed.map(|(id, event)| {
@@ -1815,7 +2019,7 @@ mod tests {
     /// Records whether memory was write-locked while `on_run_finish`
     /// hooks were notified.
     ///
-    /// Real hooks (ObservabilityHook, PersistenceHook) take
+    /// Observers (ObservabilityHook) take
     /// `memory.read()` in `on_run_finish` — if the engine still holds
     /// its write guard when calling `finish_run`, that read blocks the
     /// agent task forever (self-deadlock) and every save path behind
@@ -1833,7 +2037,7 @@ mod tests {
             _outcome: &RunOutcome,
             memory: &SharedMemory,
         ) {
-            if memory.try_read().is_err() {
+            if memory.read().is_err() {
                 self.write_locked.store(true, Ordering::SeqCst);
             }
         }
@@ -1843,12 +2047,15 @@ mod tests {
 
     /// One chunk sequence per model step.
     struct ScriptedStreamClient {
+        /// Capture exact provider inputs independently of the session recorder.
+        requests: Arc<Mutex<Vec<Vec<Message>>>>,
         steps: Mutex<VecDeque<Script>>,
     }
 
     impl ScriptedStreamClient {
         fn new<const N: usize>(steps: [Script; N]) -> Self {
             Self {
+                requests: Default::default(),
                 steps: Mutex::new(steps.into()),
             }
         }
@@ -1857,9 +2064,10 @@ mod tests {
     impl LLMClient for ScriptedStreamClient {
         async fn generate(
             &self,
-            _req: CompletionRequest,
+            req: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
             // Single-chunk fixtures can exercise the same step in either mode.
+            self.requests.lock().unwrap().push(req.messages);
             let mut chunks = self
                 .steps
                 .lock()
@@ -1889,11 +2097,12 @@ mod tests {
 
         async fn stream(
             &self,
-            _req: CompletionRequest,
+            req: CompletionRequest,
         ) -> Result<
             futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
             ProviderError,
         > {
+            self.requests.lock().unwrap().push(req.messages);
             let chunks = self
                 .steps
                 .lock()
@@ -1982,9 +2191,6 @@ mod tests {
 
     #[tokio::test]
     async fn failures_never_commit_or_execute() {
-        use crate::persistence::{PersistenceConfig, load_conversation, save_conversation};
-        let dir = tempfile::tempdir().unwrap();
-        let config = PersistenceConfig::default();
         let text = |reason| delta(serde_json::json!({"content":"partial"}), reason);
         let batch = |id: &str, name: &str, args: &str, reason| {
             let mut chunk = tool_chunk(Some(reason));
@@ -2105,10 +2311,7 @@ mod tests {
                 assert_eq!(lifecycle, ["started", "failed", "done"]);
                 let memory = agent.memory().read().unwrap();
                 assert!(memory.usage_history.is_empty() && memory.last_usage.is_none());
-                assert!(!memory.messages.iter().any(|m| m.role == Role::Assistant));
-                save_conversation("failed", dir.path(), &memory, &config).unwrap();
-                let restored = load_conversation("failed", dir.path(), &config).unwrap();
-                assert!(!restored.messages.iter().any(|m| m.role == Role::Assistant));
+                assert!(!memory.messages().iter().any(|m| m.role == Role::Assistant));
             }
         }
     }
@@ -2141,7 +2344,7 @@ mod tests {
                 ))
             ));
             assert_eq!(
-                agent.memory().read().unwrap().messages,
+                agent.memory().read().unwrap().messages(),
                 [Message::new(Role::User, "hi")]
             );
             agent.close().await.unwrap();
@@ -2149,7 +2352,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                history.restore_memory().unwrap().messages,
+                history.restore_memory().unwrap().messages(),
                 [Message::new(Role::User, "hi")]
             );
             assert!(
@@ -2193,8 +2396,8 @@ mod tests {
             assert_eq!(agent.run("hi").await.unwrap(), "done");
             assert!(executed.load(Ordering::SeqCst));
             let memory = agent.memory().read().unwrap();
-            assert!(memory.messages.iter().any(|m| m.content == "prefix"));
-            assert!(memory.messages.iter().any(|m| m.role == Role::Tool));
+            assert!(memory.messages().iter().any(|m| m.content == "prefix"));
+            assert!(memory.messages().iter().any(|m| m.role == Role::Tool));
             assert_eq!(memory.last_usage.as_ref().unwrap().total_tokens, 3);
         }
     }
@@ -2236,11 +2439,11 @@ mod tests {
             if self.first {
                 tokio::task::yield_now().await;
                 memory
-                    .try_write()
+                    .write()
                     .unwrap()
                     .push(Message::new(Role::System, "seed"));
             }
-            assert_eq!(memory.try_read().unwrap().messages.len(), 1);
+            assert_eq!(memory.read().unwrap().messages().len(), 1);
             self.log
                 .lock()
                 .unwrap()
@@ -2248,7 +2451,7 @@ mod tests {
         }
 
         async fn on_llm_start(&self, _: &str, memory: &SharedMemory) {
-            assert_eq!(memory.try_read().unwrap().messages.len(), 2);
+            assert_eq!(memory.read().unwrap().messages().len(), 2);
             if self.first {
                 tokio::task::yield_now().await;
             }
@@ -2259,7 +2462,7 @@ mod tests {
         }
 
         async fn on_run_finish(&self, _: &str, outcome: &RunOutcome, memory: &SharedMemory) {
-            assert!(memory.try_write().is_ok());
+            assert!(memory.read().is_ok());
             if self.first {
                 tokio::task::yield_now().await;
             }
@@ -2452,11 +2655,10 @@ mod tests {
     async fn hints_follow_all_tool_results_and_step_limit_is_inclusive() {
         struct Hints(crate::memory::PendingHints);
         impl AgentHook for Hints {
-            fn after_tool_call(&self, _: &str, _: &ToolCall, _: &str) {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .extend(["first", "second"].map(|s| Message::new(Role::User, s)));
+            fn after_tool_call(&self, session: &str, _: &ToolCall, _: &str) {
+                for text in ["first", "second"] {
+                    self.0.push(&session.parse().unwrap(), text).unwrap();
+                }
             }
         }
         let mut reference = None;
@@ -2495,7 +2697,7 @@ mod tests {
                 assert_eq!(executed.load(Ordering::SeqCst), limit > 0);
                 assert_eq!(agent.ctx.llm.steps.lock().unwrap().len(), 2 - limit);
                 if limit == 2 {
-                    assert!(agent.ctx.pending_hints.lock().unwrap().is_empty());
+                    assert!(agent.ctx.pending_hints.snapshot().unwrap().is_empty());
                 }
                 agent.close().await.unwrap();
                 if limit < 2 {
@@ -2505,18 +2707,18 @@ mod tests {
                 }
                 assert_eq!(result.unwrap(), "done");
                 assert_eq!(
-                    mem.messages
+                    mem.messages()
                         .iter()
                         .map(|m| m.content.as_str())
                         .collect::<Vec<_>>(),
                     ["hi", "", "ok", "first", "second", "done"]
                 );
-                assert_eq!(mem.messages[2].role, Role::Tool);
+                assert_eq!(mem.messages()[2].role, Role::Tool);
 
                 if let Some(previous) = reference.as_ref() {
-                    assert_eq!(previous, &mem.messages);
+                    assert_eq!(previous, mem.messages());
                 }
-                reference = Some(mem.messages.clone());
+                reference = Some(mem.messages().to_vec());
             }
         }
     }
@@ -2753,7 +2955,7 @@ mod tests {
             .map(|(id, status)| (id.to_owned(), status))
         );
         let memory = agent.memory().read().unwrap().clone();
-        let results = &memory.messages[2..8];
+        let results = &memory.messages()[2..8];
         assert_eq!(
             results
                 .iter()
@@ -2766,7 +2968,10 @@ mod tests {
 
         agent.close().await.unwrap();
         let history = load_trajectory(store.as_ref(), id.clone()).await.unwrap();
-        assert_eq!(history.restore_memory().unwrap().messages, memory.messages);
+        assert_eq!(
+            history.restore_memory().unwrap().messages(),
+            memory.messages()
+        );
         let result_ids = history
             .events()
             .filter_map(|(_, event)| match &event.kind {
@@ -2809,7 +3014,7 @@ mod tests {
                     );
                 } else {
                     let session = reopened.unwrap();
-                    assert_eq!(session.memory().messages(), &memory.messages[..8]);
+                    assert_eq!(session.memory().messages(), &memory.messages()[..8]);
                     session.close().await.unwrap();
                     let repaired = load_trajectory(interrupted.as_ref(), id.clone())
                         .await
@@ -2822,6 +3027,107 @@ mod tests {
     }
 
     /// Both provider modes restore system input, length continuations and usage.
+    /// Three tool steps in one run exercise repeated summary replacement.
+    /// Compare provider inputs against the replay prefix at every request.
+    #[tokio::test]
+    async fn cold_replay_preserves_original_tools_and_every_compacted_request() {
+        use crate::{
+            compact::{MacroCompactHook, MicroCompactHook},
+            jsonl::JsonlStore,
+            persistence::{Session, load_trajectory},
+        };
+        for compact in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = || Arc::new(JsonlStore::new(directory.path()));
+            let session =
+                Session::create_with_messages(store(), vec![Message::new(Role::System, "seed")])
+                    .await
+                    .unwrap();
+            let id = session.id();
+            let tool_step = || vec![Ok(tool_chunk(Some("tool_calls"))), Ok(usage_only())];
+            let client = ScriptedStreamClient::new([
+                tool_step(),
+                tool_step(),
+                tool_step(),
+                final_answer_chunks("done"),
+            ]);
+            let requests = client.requests.clone();
+            let mut builder = Agent::builder(client, "m")
+                .session(session)
+                .tool(RecordingTool(Default::default()));
+            if compact {
+                let summaries = ScriptedClient {
+                    responses: Mutex::new(["first", "second", "third"].map(plain_response).into()),
+                };
+                builder = builder
+                    .hook(MicroCompactHook::new(0, ["echo".to_owned()].into()))
+                    .hook(MacroCompactHook::new("cheap".into(), 1, 1, summaries));
+            }
+            let agent = builder.build().unwrap();
+            assert_eq!(agent.run("input").await.unwrap(), "done");
+            let before = agent.memory().read().unwrap();
+            agent.close().await.unwrap();
+            let history = load_trajectory(store().as_ref(), id.clone()).await.unwrap();
+            let mut original = 0;
+            let mut edits = Vec::new();
+            let mut dispatch = 0;
+            for (seq, event) in history.events() {
+                match &event.kind {
+                    EventKind::ToolResult { message, .. } => {
+                        assert_eq!(message.body.content, "ok");
+                        original += 1;
+                    }
+                    EventKind::ContextEdited(patch) => edits.push(patch.origin()),
+                    EventKind::LlmRequested {
+                        context_version, ..
+                    } => {
+                        let batches = history
+                            .batches
+                            .iter()
+                            .take_while(|batch| batch.receipt().last.0.get() < seq)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let through = batches.last().unwrap().receipt().last;
+                        let prefix = crate::persistence::Trajectory { through, batches }
+                            .restore_memory()
+                            .unwrap();
+                        assert_eq!(Some(prefix.version()), *context_version);
+                        assert_eq!(prefix.messages(), requests.lock().unwrap()[dispatch]);
+                        dispatch += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((original, dispatch), (3, 4));
+            if compact {
+                assert_eq!(edits, ["micro_compact", "macro_compact"].repeat(3));
+                assert!(
+                    before
+                        .messages()
+                        .iter()
+                        .any(|msg| msg.content.contains("third"))
+                );
+            } else {
+                assert!(edits.is_empty());
+            }
+            let session = Session::open(store(), id).await.unwrap();
+            assert_eq!(before.references(), session.memory().references());
+            assert_eq!(before.version(), session.memory().version());
+            let client = ScriptedStreamClient::new([final_answer_chunks("again")]);
+            let next = client.requests.clone();
+            let resumed = Agent::builder(client, "m")
+                .session(session)
+                .build()
+                .unwrap();
+            resumed.run("next").await.unwrap();
+            let mut expected = before.to_context_vec();
+            expected.push(Message::new(Role::User, "next"));
+            assert_eq!(next.lock().unwrap()[0], expected);
+            resumed.close().await.unwrap();
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn jsonl_replays_a_tool_group_after_cold_open() {
         use crate::{jsonl::JsonlStore, persistence::Session};
@@ -2918,7 +3224,7 @@ mod tests {
             let restored = restore_memory(store.as_ref(), id).await.unwrap();
             assert_eq!(
                 restored
-                    .messages
+                    .messages()
                     .iter()
                     .map(|message| message.content.as_str())
                     .collect::<Vec<_>>(),
@@ -2993,6 +3299,53 @@ mod tests {
         /// A fresh script supports two runs on the same agent.
         fn client() -> ScriptedStreamClient {
             ScriptedStreamClient::new([final_answer_chunks("ok"), final_answer_chunks("ok")])
+        }
+
+        /// Fault injection on the edit itself must prevent provider dispatch,
+        /// observer publication and replacement of the accepted user input.
+        #[tokio::test]
+        async fn unconfirmed_patch_is_invisible_to_memory_observers_and_provider() {
+            struct Inject;
+            #[crate::async_trait]
+            impl AgentHook for Inject {
+                async fn context_patch(
+                    &self,
+                    snapshot: &crate::Memory,
+                ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+                    Ok(snapshot.system_patch("test", "[test]", vec!["[test] seed".into()])?)
+                }
+            }
+            let log = Log::default();
+            let model = client();
+            let requests = model.requests.clone();
+            let agent = Agent::builder(model, "m")
+                .hook(Inject)
+                .recorder(Arc::new(Writer {
+                    log: log.clone(),
+                    fail_at: 4,
+                }))
+                .observer(Arc::new(Observer {
+                    name: "observer",
+                    log: log.clone(),
+                }))
+                .build()
+                .unwrap();
+            assert!(matches!(
+                agent.run("input").await,
+                Err(AgentError::Record(_))
+            ));
+            assert_eq!(
+                agent.memory().read().unwrap().messages(),
+                [Message::new(Role::User, "input")]
+            );
+            assert!(requests.lock().unwrap().is_empty());
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(name, event)| *name == "observer"
+                        && matches!(event.kind, EventKind::ContextEdited(_)))
+            );
         }
 
         /// Compare both APIs and all observer/recorder combinations.

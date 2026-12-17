@@ -31,7 +31,7 @@ pub struct EngineContext<C: LLMClient> {
     /// LLM provider implementation.
     pub llm: C,
     /// Shared conversation memory.
-    pub memory: SharedMemory,
+    pub(crate) memory: SharedMemory,
     /// Tool registry (shared ownership).
     pub tools: Arc<ToolRegistry>,
     /// Lifecycle hooks (optional).
@@ -46,10 +46,15 @@ pub struct EngineContext<C: LLMClient> {
     pub streaming: bool,
     /// Queue for user hints injected during active runs.
     /// Drained at the start of each ReAct loop iteration.
-    pub pending_hints: PendingHints,
+    pub(crate) pending_hints: PendingHints,
 }
 
 impl<C: LLMClient> EngineContext<C> {
+    /// Read-only context handle for observers and UI components.
+    pub fn memory(&self) -> &SharedMemory {
+        &self.memory
+    }
+
     /// Build from a restored session instead of accepting unrelated initial memory.
     pub fn from_session(
         llm: C,
@@ -196,16 +201,28 @@ impl<C: LLMClient> EngineContextBuilder<C> {
                 return Err(AgentError::DuplicateRecorder);
             }
             self.inner.session_id = session.id();
-            self.inner.memory =
-                Arc::new(std::sync::RwLock::new(std::mem::take(&mut session.memory)));
+            self.inner.memory = session.shared_memory();
+            self.inner
+                .memory
+                .publish(std::mem::take(&mut session.memory))?;
             self.inner.delivery.recorders.push(session.recorder());
         }
         if self.inner.delivery.recorders.len() > 1 {
             return Err(AgentError::DuplicateRecorder);
         }
-        if self.inner.memory.is_poisoned() {
-            return Err(AgentError::Memory("memory lock poisoned".into()));
+        if self.inner.session.is_none() {
+            self.inner.memory.claim()?;
+            self.inner.session_id = self
+                .inner
+                .memory
+                .read()
+                .map_err(|_| AgentError::Memory("memory lock poisoned".into()))?
+                .context_id()
+                .clone();
         }
+        self.inner
+            .pending_hints
+            .bind(None, self.inner.session_id.clone())?;
         Ok(self.inner)
     }
 }

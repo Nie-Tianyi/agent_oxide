@@ -29,6 +29,9 @@ enum FactV1 {
     },
     /// Model request descriptor.
     LlmRequested {
+        /// Committed context at dispatch. Absent in early v1 recordings.
+        #[serde(default)]
+        context_version: Option<u64>,
         step: usize,
         model: String,
         context_len: usize,
@@ -55,6 +58,10 @@ enum FactV1 {
     ToolGroupCommitted(MessageId),
     /// Confirmed cooperative cancellation.
     RunCancelled,
+    /// Ordered context delta confirmed before publication.
+    ContextEdited(Arc<crate::memory::ContextPatch>),
+    /// A direct application invocation, paired with the usual intent and result.
+    UserToolRequested(RecordedMessage),
     /// Run terminal.
     RunFinished { succeeded: bool },
 }

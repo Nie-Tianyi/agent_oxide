@@ -26,6 +26,8 @@ pub struct BuildConfig {
     /// Shared memory override — auto-created (with the system prompt
     /// seeded) when `None`.
     pub memory: Option<SharedMemory>,
+    /// A prepared session supplies its own system seed and restored context.
+    pub session: Option<crate::persistence::Session>,
     /// Extra lifecycle hooks appended after the derive-generated ones.
     pub extra_hooks: Vec<Box<dyn AgentHook>>,
     /// Queue for user hints injected during active runs.
@@ -38,6 +40,7 @@ impl std::fmt::Debug for BuildConfig {
             .field("max_steps", &self.max_steps)
             .field("max_retries", &self.max_retries)
             .field("streaming", &self.streaming)
+            .field("session", &self.session.is_some())
             .field("memory", &self.memory.is_some())
             .field("extra_hooks", &self.extra_hooks.len())
             .field("pending_hints", &self.pending_hints.is_some())
@@ -52,6 +55,7 @@ impl Default for BuildConfig {
             max_retries: crate::engine::DEFAULT_MAX_RETRIES,
             streaming: crate::engine::DEFAULT_STREAMING,
             memory: None,
+            session: None,
             extra_hooks: Vec::new(),
             pending_hints: None,
         }
@@ -76,6 +80,13 @@ impl BuildConfig {
 
     pub fn memory(mut self, memory: SharedMemory) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    /// Attach a session seeded with the blueprint prompt at creation time.
+    /// The derived prompt is never injected again on recovery.
+    pub fn session(mut self, session: crate::persistence::Session) -> Self {
+        self.session = Some(session);
         self
     }
 
@@ -132,27 +143,30 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
     }
 
     pub fn build(self) -> Result<Agent<C>, AgentError> {
-        let memory = self.config.memory.unwrap_or_else(|| {
-            let mem: SharedMemory = Arc::new(std::sync::RwLock::new(Memory::new()));
-            if let Some(prompt) = &self.system_prompt {
-                // This lock was created two lines above — it cannot be
-                // poisoned, so expect() is an invariant check, not a
-                // runtime panic path.
-                let mut w = mem
-                    .write()
-                    .expect("freshly created memory lock cannot be poisoned");
-                w.push(Message::new(Role::System, prompt.clone()));
+        let context = if let Some(session) = self.config.session {
+            if self.config.memory.is_some() {
+                return Err(crate::persistence::StoreError::Invalid(
+                    "session already owns its initial context",
+                )
+                .into());
             }
-            mem
-        });
+            EngineContext::from_session(self.client, session, Arc::new(self.tools), self.model)
+        } else {
+            let memory = self.config.memory.unwrap_or_else(|| {
+                let mut mem = Memory::new();
+                if let Some(prompt) = self.system_prompt {
+                    mem.push(Message::new(Role::System, prompt));
+                }
+                mem.into()
+            });
 
-        let hooks: Vec<Box<dyn AgentHook>> = self.config.extra_hooks;
-        let mut builder =
             EngineContext::builder(self.client, memory, Arc::new(self.tools), self.model)
-                .hooks(hooks)
-                .max_steps(self.config.max_steps)
-                .max_retries(self.config.max_retries)
-                .streaming(self.config.streaming);
+        };
+        let mut builder = context
+            .hooks(self.config.extra_hooks)
+            .max_steps(self.config.max_steps)
+            .max_retries(self.config.max_retries)
+            .streaming(self.config.streaming);
         if let Some(hints) = self.config.pending_hints {
             builder = builder.pending_hints(hints);
         }

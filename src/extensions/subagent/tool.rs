@@ -158,7 +158,7 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
         let llm = self.llm.clone();
         let config = self.config.clone();
         let subagent_tools = Arc::clone(&self.subagent_tools);
-        let parent_memory = Arc::clone(&self.parent_memory);
+        let parent_memory = self.parent_memory.clone();
         let trace_store = self.trace_store.clone();
         let run = SubagentRun {
             child_store: Arc::default(),
@@ -377,7 +377,7 @@ fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) 
             );
             // Skip inheritance entirely — the subagent runs on a fresh
             // memory seeded with its system prompt.
-            return Arc::new(std::sync::RwLock::new(memory));
+            return memory.into();
         };
         // Collect all non-System messages, then take the last `n`.
         let all_non_system: Vec<&Message> = parent
@@ -391,7 +391,7 @@ fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) 
         }
     }
 
-    Arc::new(std::sync::RwLock::new(memory))
+    memory.into()
 }
 
 // ── Event forwarding ─────────────────────────────────────────────────────────
@@ -517,10 +517,9 @@ mod tests {
     // ── Dynamic definitions ────────────────────────────────────────────────────
 
     use crate::extensions::subagent::def::SubagentDef;
-    use crate::memory::Memory;
+
     use crate::provider::{CompletionRequest, CompletionResponse, ProviderError, StreamChunk};
     use futures_util::stream::BoxStream;
-    use std::sync::RwLock;
 
     /// Mock LLM client — never called by these tests.
     #[derive(Clone)]
@@ -562,7 +561,7 @@ mod tests {
     }
 
     fn parent_memory() -> SharedMemory {
-        Arc::new(RwLock::new(Memory::new()))
+        crate::SharedMemory::default()
     }
 
     fn parent_registry(names: &[&'static str]) -> ToolRegistry {

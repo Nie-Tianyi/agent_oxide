@@ -2,7 +2,7 @@
 //!
 //! Attach a [Session] to record engine-managed messages. Keep the store alive
 //! across agent shutdown. Close the agent before reopening its session.
-//! The separate snapshot hook continues to serve legacy JSON and Markdown.
+//! Versioned edits retain original bodies for inspection after compaction.
 //!
 //! ```no_run
 //! use agent_oxide::{Agent,LLMClient,Message,Role,in_ram::InRAMStore};
@@ -27,16 +27,6 @@
 //!     Ok(())
 //! }
 //! ```
-
-pub mod hook;
-mod store;
-
-pub use hook::PersistenceHook;
-pub use store::{
-    PersistenceConfig, ThreadInfo, default_thread_name, list_threads, load_conversation,
-    read_current_thread_name, sanitize_filename, save_conversation, thread_name_from_message,
-    write_current_thread_name,
-};
 
 mod contract;
 mod replay;

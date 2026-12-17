@@ -41,7 +41,7 @@ agent_oxide/
 │   │   ├── util/           # Shared workspace utilities (iso8601_now)
 │   │   ├── engine/         # Agent (ReAct loop), AgentHook trait, AgentEvent
 │   │   ├── events/         # Session and run IDs, observers, recorder contracts
-│   │   ├── persistence/    # Conversation snapshots and PersistenceHook
+│   │   ├── persistence/    # Confirmed session batches and replay
 │   │   └── observability/  # TraceEvent, TraceStore and RunMetrics
 │   └── extensions/         # optional capabilities layered on the engine
 │       ├── compact/        # MicroCompactHook, MacroCompactHook
@@ -94,7 +94,7 @@ provider ───────────────────────�
 | `agent-oxide-macros` | `#[tool]` | Proc macro codegen | `agent_oxide-macros/src/tool.rs` |
 | `memory` | `Memory`, `SharedMemory` | Conversation buffer | `src/core/memory/buffer.rs` |
 | `persistence` | `PersistenceConfig` | Thread storage layout | `src/core/persistence/store.rs` |
-| `persistence` | `PersistenceHook` | Auto-save after each run | `src/core/persistence/hook.rs` |
+| `persistence` | `Session` | Ordered writer and replay | `src/core/persistence/session.rs` |
 | `compact` | `MicroCompactHook` | Tool-output clearing | `src/extensions/compact/mod.rs` |
 | `compact` | `MacroCompactHook<C>` | LLM summarisation | `src/extensions/compact/mod.rs` |
 | `engine` | `Agent` | ReAct loop runner | `src/core/engine/agent.rs` |
@@ -827,7 +827,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         provider::Role::System,
         "You are an expert Rust developer...",
     ));
-    let memory: SharedMemory = Arc::new(std::sync::RwLock::new(memory));
+    let memory: SharedMemory = memory.into();
 
     // ── 2. Build tool registry ─────────────────────────────────────────
     let mut registry = ToolRegistry::new();
@@ -901,97 +901,25 @@ The two APIs are interchangeable — choose `Agent::builder()` for simplicity,
 
 ## 6. Memory & Two-Tier Compaction
 
-### Memory Internals
+### Working context and history
 
-```rust
-// src/core/memory/buffer.rs
-pub struct Memory {
-    pub messages: Vec<Message>,
-    pub last_usage: Option<Usage>,
-}
+The engine owns publication. `SharedMemory::read` clones an immutable
+snapshot while holding a short read lock. Keep the snapshot across async
+work and use `messages()`, `references()` and `version()` to inspect it.
+The provider still receives ordinary messages. Preloaded messages retain
+the IDs written by `Session::create_with_messages`.
 
-pub type SharedMemory = Arc<RwLock<Memory>>;
+The engine calls each hook's `context_patch` after its model-start notification.
+A patch identifies the session and predecessor version. The engine checks the
+ordered operations and the resulting tool pairs, confirms the event through
+the recorder, publishes the new snapshot and then invokes observers. The
+replayer uses the same projection. See the [hook example](../README.md#versioned-context-edits).
 
-impl Memory {
-    pub fn push(&mut self, message: Message) { ... }
-    pub fn messages(&self) -> &[Message] { ... }
-    pub fn to_context_vec(&self) -> Vec<Message> { ... }
-    pub fn total_chars(&self) -> usize {
-        self.messages.iter().map(|m| m.content.len()).sum()
-    }
-}
-```
-
-`SharedMemory` is an `Arc<RwLock<Memory>>` — multiple components can read/write:
-- **Agent**: pushes user messages, LLM responses, tool results
-- **Hooks**: modifies memory in-place (compaction)
-- **Subagent**: reads parent memory for context inheritance
-
-### MicroCompaction — High-Volume Tool Output Clearing
-
-**Problem:** Tools like `read`, `grep`, `shell`, `glob`, `edit`, `write`, `ls`
-can produce large outputs.  Over many steps, the conversation context grows
-rapidly, exhausting the LLM's context window.
-
-**Solution:** `MicroCompactHook` in `on_llm_start()` scans all messages.
-For high-volume tool results (identified via `tool_call_id` → tool-name
-mapping), it replaces the content in-place with a contextual placeholder
-(e.g. `[Cleared: read src/fs.rs:10-59]`, parsed from the tool-call
-arguments; falls back to `[Old tool result content cleared]` when
-unparseable) — the messages remain in the conversation (tool call ID
-pairing is preserved), but the content is pruned.
-
-```rust
-// src/extensions/compact/mod.rs
-pub struct MicroCompactHook {
-    high_volume_tools: Vec<String>,
-    keep_most_recent: usize,
-}
-
-impl Default for MicroCompactHook {
-    fn default() -> Self {
-        Self {
-            high_volume_tools: vec![
-                "read".into(), "grep".into(), "shell".into(), "glob".into(),
-                "edit".into(), "write".into(), "ls".into(),
-            ],
-            keep_most_recent: 5,
-        }
-    }
-}
-
-#[agent_oxide::async_trait]
-impl AgentHook for MicroCompactHook {
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let mut mem = memory.write().unwrap();
-        let total_msgs = mem.messages.len();
-        let keep = self.keep_most_recent.min(total_msgs);
-
-        for i in 0..(total_msgs - keep) {
-            let msg = &mut mem.messages[i];
-            if msg.role == Role::Tool {
-                if let Some(name) = &msg.name {
-                    if self.high_volume_tools.contains(name) {
-                        msg.content = "[Old tool result content cleared]".into();
-                    }
-                }
-            }
-        }
-    }
-}
-```
-
-**Configuration:**
-```toml
-# Not configurable via CLI — edit in code or use defaults.
-# The default keeps the most recent 5 tool results intact.
-```
-
-### MacroCompaction — LLM Summarisation
-
-When the last prompt exceeds the configured token threshold, `MacroCompactHook` snapshots older non-system messages and the previous summary under one read lock. It releases the lock before calling `self.client.generate(request).await`.
-
-On success, the hook checks the prefix and previous summary again under a write lock before replacing them. A failed request, an empty result or a stale snapshot leaves history intact. The engine awaits this hook before preparing the model request. See the [implementation](../src/extensions/compact/mod.rs).
+Micro compaction replaces a tool result with a new revision. Macro compaction
+keeps complete tool groups at the suffix boundary, removes old references
+and inserts a summary in one edit. Earlier summaries and original tool
+outputs remain in the trajectory. A failed summary or stale proposal cannot
+change the context. A storage failure stops the run before provider dispatch.
 
 ---
 
@@ -1555,72 +1483,18 @@ task if it runs past `timeout_secs`.
 
 ## 11. Conversation Persistence
 
-### API
+### Session lifecycle
 
-```rust
-use agent_oxide::memory::{save_conversation, load_conversation, list_threads};
-use std::path::Path;
+Create a session on `InRAMStore` or `JsonlStore`, then attach it to exactly
+one agent. Use `Session::create_with_messages` to seed a system prompt.
+`Agent::flush` is a barrier and `Agent::close` releases the writer.
+Open the same UUID to resume. An independent writer receives `Busy` while
+the lease is held. See the [session examples](../README.md#in-memory-sessions)
+for error handling, recovery boundaries and file layout.
 
-// Save current conversation
-let workspace = Path::new("/my/project");
-save_conversation(&memory, workspace, "debug-session").await?;
-
-// List saved threads
-let threads = list_threads(workspace)?;
-for t in threads {
-    println!("{} — {} messages", t.name, t.message_count);
-}
-
-// Load a thread
-let memory = load_conversation(workspace, "debug-session")?;
-```
-
-### File Formats
-
-Two files per thread in `.agent/threads/`:
-
-**`{name}.json`:** Machine-readable, complete message history with all fields.
-
-```json
-[
-  {
-    "role": "system",
-    "content": "You are a helpful assistant...",
-    "tool_calls": null,
-    "tool_call_id": null,
-    "name": null
-  },
-  {
-    "role": "user",
-    "content": "What is Rust?",
-    ...
-  }
-]
-```
-
-**`{name}.md`:** Human-readable markdown for browsing.
-
-```markdown
-# Thread: debug-session
-Saved: 2026-07-13T19:43:49Z
-Messages: 42
-
----
-
-## System
-You are a helpful assistant...
-
-## User
-What is Rust?
-
-## Assistant
-Rust is a systems programming language...
-```
-
-### Auto-Save
-
-In `src/`, conversation is auto-saved after each agent turn.  The
-`sandbox_hook` triggers the save in `on_run_finish`.
+A trajectory contains the original messages, tool results and context
+edits. Its restored memory contains only active revisions and usage.
+Do not automatically retry a pending tool after an interruption.
 
 ---
 
@@ -1654,7 +1528,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
          grep to search for patterns, and code-reviewer for complex \
          investigations.",
     ));
-    let memory: SharedMemory = Arc::new(std::sync::RwLock::new(memory));
+    let memory: SharedMemory = memory.into();
 
     // ── Tool Registry ──────────────────────────────────────────────────
     let mut registry = ToolRegistry::new();
@@ -1829,7 +1703,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | **WorkspaceFs** | Sandboxed filesystem — all paths bound to workspace root. |
 | **ShellFilter** | Command classifier — auto-approve, deny, or prompt. |
 | **ProgressStream** | Returns from tool execution. Visited to get progress / final result. |
-| **SharedMemory** | `Arc<RwLock<Memory>>` — shared, thread-safe conversation buffer. |
+| **SharedMemory** | Read-only handle to versioned context snapshots. |
 | **EngineContext** | Container for all agent dependencies (LLM, Memory, Tools, Hooks). |
 | **Subagent** | A child agent spawned as a tool. Has isolated memory and filtered tools. |
 | **InterveneRequest** | Rendez-vous prompt sent through event channel for user approval. |

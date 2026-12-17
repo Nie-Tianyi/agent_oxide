@@ -5,15 +5,15 @@
 //! appear in the agent's system prompt, re-evaluated before every LLM
 //! call when dynamic.
 //!
-//! Implemented as a standard [`AgentHook`] that writes `[CONTEXT:key]`
-//! System messages via [`crate::util::insert_before_history`] — the same
+//! Implemented as a standard [`AgentHook`] that proposes `[CONTEXT:key]`
+//! System messages via [`crate::Memory::system_patch`] — the same
 //! mechanism the bundled [`SkillHook`](crate::skills::SkillHook) and the
 //! downstream PlanModeHook / ProfileHook / TodoListHook conventions use.
 //! No core changes required.
 
 use crate::engine::AgentHook;
+#[cfg(test)]
 use crate::memory::SharedMemory;
-use crate::provider::{Message, Role};
 
 /// A named block of context injected into the system prompt.
 ///
@@ -67,7 +67,7 @@ impl ContextBlock {
 ///
 /// Blocks are rendered in priority order (lower first) into
 /// `[CONTEXT:key]`-prefixed System messages, placed at the tail of the
-/// System block via `insert_before_history` (prompt-cache friendly).
+/// System block via `Memory::system_patch` (prompt-cache friendly).
 pub struct ContextBlockHook {
     blocks: Vec<ContextBlock>,
 }
@@ -127,26 +127,20 @@ impl Default for ContextBlockHook {
 
 #[crate::async_trait]
 impl AgentHook for ContextBlockHook {
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let Ok(mut mem) = memory.write() else {
-            tracing::error!("memory lock poisoned — context blocks not injected");
-            return;
-        };
-        for block in &self.blocks {
-            let marker = format!("[CONTEXT:{}]", block.key());
-            // Remove-then-reinsert (same pattern as the bundled SkillHook
-            // and the downstream ProfileHook convention).
-            mem.messages.retain(|m| !m.content.starts_with(&marker));
-            if let Some(content) = block.render() {
-                let msg = Message::new(Role::System, format!("{marker}\n{content}"));
-                let idx = mem
-                    .messages
-                    .iter()
-                    .position(|m| m.role != Role::System)
-                    .unwrap_or(mem.messages.len());
-                mem.messages.insert(idx, msg);
-            }
-        }
+    async fn context_patch(
+        &self,
+        mem: &crate::Memory,
+    ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
+        let contents = self
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                block
+                    .render()
+                    .map(|content| format!("[CONTEXT:{}]\n{content}", block.key()))
+            })
+            .collect();
+        Ok(mem.system_patch("agent_kit", "[CONTEXT:", contents)?)
     }
 }
 
@@ -155,10 +149,9 @@ impl AgentHook for ContextBlockHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::Memory;
 
     fn shared_memory() -> SharedMemory {
-        std::sync::Arc::new(std::sync::RwLock::new(Memory::new()))
+        SharedMemory::default()
     }
 
     #[tokio::test]
@@ -167,7 +160,7 @@ mod tests {
             h.add_static("project", 10, "You are working on a Rust project.");
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         let msgs = mem.read().unwrap().to_context_vec();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.starts_with("[CONTEXT:project]"));
@@ -186,9 +179,9 @@ mod tests {
             });
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         value.store(42, std::sync::atomic::Ordering::Relaxed);
-        hook.on_llm_start("s", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         let msgs = mem.read().unwrap().to_context_vec();
         assert_eq!(msgs.len(), 1, "remove-then-reinsert keeps exactly one");
         assert!(
@@ -203,7 +196,7 @@ mod tests {
             h.add_dynamic("maybe", 10, || None);
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert!(mem.read().unwrap().to_context_vec().is_empty());
     }
 
@@ -214,7 +207,7 @@ mod tests {
             h.add_static("early", 10, "E");
         });
         let mem = shared_memory();
-        hook.on_llm_start("s", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         let msgs = mem.read().unwrap().to_context_vec();
         assert!(msgs[0].content.contains("early"));
         assert!(msgs[1].content.contains("late"));

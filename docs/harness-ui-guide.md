@@ -35,28 +35,23 @@ multiple agents cooperate. Everything below is assembled with
 use agent_oxide::prelude::*;
 
 let agent = Agent::builder(client, "deepseek-chat")
-    .system_prompt("You are a coding assistant.")
+    .session(session) // already seeded with the system prompt
     .tool(ReadTool::new(workspace))
     .tool(ShellTool::new())
     .hook(SandboxHook::new(sandbox_config))
-    .hook(PersistenceHook::new(
-        workspace_root,
-        persistence_config,
-        client.clone(), // any LLMClient — not just DeepSeekClient
-        "deepseek-chat".into(),
-    ))
     .max_steps(50)
     .build()?;
 ```
 
-`AgentHook` has 11 callbacks, all default no-ops — sandbox, persistence,
-observability, compaction, and your own extensions are all just hooks:
+Session recording is installed by the builder. Hooks have default
+implementations and can be registered independently.
 
 | Callback | Can intervene? |
 | -------- | -------------- |
 | `on_run_start` / `on_run_finish` | observe |
 | `on_step_start` | observe |
 | `on_llm_start` / `on_llm_retry` / `on_llm_end` / `on_llm_error` | observe |
+| `context_patch` | return a versioned edit or error |
 | `before_tool_call` | **block** — return `Err` to reject the call |
 | `after_tool_call` / `on_tool_failed` / `on_tool_rejected` | observe |
 
@@ -159,64 +154,18 @@ def, &parent_registry, parent_memory, model)` — e.g. `registry.by_name("x")`.
 See `docs/subagent-migration-guide.md` for the definition format, the
 recursion safety contract, and the 0.6.2 → 0.7.0 migration steps.
 
-**Collaboration** — two agents sharing one `SharedMemory` take turns on the
-same conversation; each run appends to the shared history:
-
-```rust,ignore
-use agent_oxide::memory::{Memory, SharedMemory};
-use std::sync::{Arc, RwLock};
-
-let shared: SharedMemory = Arc::new(RwLock::new(Memory::new()));
-
-let researcher = Agent::builder(client.clone(), model)
-    .memory(shared.clone())
-    .system_prompt("You are a researcher. Summarize findings briefly.")
-    .build()?;
-
-let writer = Agent::builder(client, model)
-    .memory(shared.clone())
-    .system_prompt("You are a writer. Turn the research into prose.")
-    .build()?;
-```
+**Collaboration** uses a single writer per session. To hand a conversation
+to another agent, close the owner, reopen by UUID, and pass the restored
+session to the next builder. For parallel child agents, use a read-only
+parent snapshot and a separate working context.
 
 ### 4. A recommended full harness
 
-Register hooks in policy order — the reference app uses: SystemPrompt →
-Observability → Persistence → Skills → PlanMode → Profile → Todo → Compact
-→ Sandbox. A production harness from the bundled extensions:
-
-```rust,ignore
-use agent_oxide::prelude::*;
-
-// Subagents discovered from agents/*.md, wired onto the builder first
-// (the parent registry here is everything registered so far — subagents
-// last, so no child can reach another subagent).
-let agent = register_subagents(
-    Agent::builder(client.clone(), "deepseek-v4-pro")
-        .system_prompt(harness_system_prompt)
-        .tool(SkillTool::new(skill_registry.clone(), active_skills.clone()))
-        .hook(ObservabilityHook::new(trace_store))
-        .hook(PersistenceHook::new(
-            workspace_root,
-            PersistenceConfig::default(),
-            client.clone(),
-            "deepseek-chat".into(),
-        ))
-        .hook(SkillHook::new(active_skills))
-        .hook(MicroCompactHook::default())
-        .hook(MacroCompactHook::default())
-        .hook(SandboxHook::new(SandboxConfig::load(&sandbox_path)))
-        .max_steps(50),
-    client,
-    &SubagentRegistry::discover(&[agents_dir]),
-    &parent_registry, // WITHOUT subagent tools — recursion guard
-    memory.clone(),
-    "deepseek-chat",
-)
-.build()?;
-```
-
-The same agent can then be exposed through any UI — which is Part II.
+See the [full-stack example](../examples/full_stack_agent.rs) for session
+creation, shared read handles, tools, compaction and shutdown. Queue user
+actions against the originating session. Before switching, cooperatively
+stop the run, release approvals and wait for tool results and writer
+confirmation. Refresh the UI after the handoff succeeds.
 
 ## Part II — The UI layer
 

@@ -34,9 +34,9 @@
 //! ```
 
 use crate::events::{EventDelivery, EventObserver, EventRecorder};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-use crate::memory::{Memory, SharedMemory};
+use crate::memory::SharedMemory;
 use crate::provider::{LLMClient, Message, Role};
 use crate::tools::{Tool, ToolRegistry};
 
@@ -55,7 +55,7 @@ use super::hooks::AgentHook;
 ///
 /// | Field | Default |
 /// |-------|---------|
-/// | [`memory`](Self::memory) | Auto-created empty [`Memory`] |
+/// | [`memory`](Self::memory) | Auto-created empty [`crate::Memory`] |
 /// | [`tools`](Self::tool) | Empty registry |
 /// | [`hooks`](Self::hook) | Empty vec |
 /// | [`system_prompt`](Self::system_prompt) | `None` |
@@ -101,14 +101,14 @@ impl<C: LLMClient> AgentBuilder<C> {
 
     /// Provide a shared-memory instance.
     ///
-    /// If not called, a fresh [`Memory`] is created internally in
+    /// If not called, a fresh [`crate::Memory`] is created internally in
     /// [`build`](Self::build).  Use this when you need to share memory
     /// across multiple agents or pre-seed conversation history.
     ///
     /// # Example
     ///
     /// ```ignore
-    /// let mem: SharedMemory = Arc::new(RwLock::new(Memory::new()));
+    /// let mem: SharedMemory = SharedMemory::default();
     /// let agent = Agent::builder(client, "m").memory(mem.clone()).build()?;
     /// ```
     pub fn memory(mut self, memory: SharedMemory) -> Self {
@@ -162,13 +162,8 @@ impl<C: LLMClient> AgentBuilder<C> {
 
     /// Set the system prompt.
     ///
-    /// In [`build`](Self::build) this is pushed as a `Role::System` message
-    /// into memory before any user or assistant messages.  This is
-    /// equivalent to manually calling:
-    ///
-    /// ```ignore
-    /// memory.write().expect("memory lock poisoned").push(Message::new(Role::System, prompt));
-    /// ```
+    /// Appended to the initial context at construction. For a session, seed
+    /// the prompt through [`crate::persistence::Session::create_with_messages`].
     ///
     /// # Example
     ///
@@ -244,9 +239,7 @@ impl<C: LLMClient> AgentBuilder<C> {
             ));
         }
         // Resolve memory and tools without mutating caller-owned history.
-        let memory = self
-            .memory
-            .unwrap_or_else(|| Arc::new(RwLock::new(Memory::new())));
+        let memory = self.memory.unwrap_or_default();
         let mut registry = ToolRegistry::new();
         for tool in self.tools {
             registry.register(tool);
@@ -407,7 +400,7 @@ mod tests {
 
     #[test]
     fn explicit_memory_is_used_instead_of_auto_created() {
-        let mem: SharedMemory = Arc::new(RwLock::new(Memory::new()));
+        let mem: SharedMemory = SharedMemory::default();
         mem.write()
             .expect("memory lock poisoned")
             .push(Message::new(Role::User, "hello"));
@@ -417,7 +410,10 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(std::ptr::eq(Arc::as_ptr(agent.memory()), Arc::as_ptr(&mem)));
+        assert!(Arc::ptr_eq(
+            &agent.memory().read().unwrap(),
+            &mem.read().unwrap()
+        ));
         assert_eq!(
             agent.memory().read().expect("memory lock poisoned").len(),
             1
@@ -426,7 +422,7 @@ mod tests {
 
     #[test]
     fn system_prompt_with_explicit_memory_appends_to_it() {
-        let mem: SharedMemory = Arc::new(RwLock::new(Memory::new()));
+        let mem: SharedMemory = SharedMemory::default();
         mem.write()
             .unwrap()
             .push(Message::new(Role::User, "existing"));

@@ -156,6 +156,8 @@ pub struct Session {
     id: SessionId,
     /// Restored exactly once and transferred into the builder.
     pub(crate) memory: Memory,
+    /// Reserved read-only handle populated when the engine takes ownership.
+    view: crate::SharedMemory,
     /// Only the engine may clone this recorder.
     queue: Arc<Queue>,
     /// Completion of final backend synchronization.
@@ -178,7 +180,8 @@ impl Session {
         tokio::runtime::Handle::try_current()
             .map_err(|_| StoreError::Invalid("Tokio runtime required"))?;
         let id = SessionId::fresh();
-        let initial = messages.iter().cloned().map(RecordedMessage::new).collect();
+        let initial: Arc<[_]> = messages.into_iter().map(RecordedMessage::new).collect();
+        let memory = Memory::seed(id.clone(), &initial);
         let first = RecordBatch::new(
             id.clone(),
             BatchId::fresh(),
@@ -204,7 +207,7 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
-        Self::start(id, writer, Memory::from(messages), first.receipt().last)
+        Self::start(id, writer, memory, first.receipt().last)
     }
     /// Acquire the writer before fixing the replay tail. Repair a complete group
     /// exactly once. Unknown tool outcomes block continuation without reexecution.
@@ -249,12 +252,16 @@ impl Session {
     ) -> Result<Self, StoreError> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| StoreError::Invalid("Tokio runtime required"))?;
+        let view = crate::SharedMemory::default();
+        view.claim()
+            .map_err(|_| StoreError::Invalid("failed to reserve context"))?;
         let (sender, requests) = mpsc::channel(32);
         let tail = Arc::new(AtomicU64::new(sequence.0.get()));
         let task = runtime.spawn(drive(writer, id.clone(), tail.clone(), requests));
         Ok(Self {
             id,
             memory,
+            view,
             queue: Arc::new(Queue { sender, tail }),
             task,
             running: AtomicBool::new(false),
@@ -268,6 +275,12 @@ impl Session {
     pub fn memory(&self) -> &Memory {
         &self.memory
     }
+    /// Obtain a read handle for hooks assembled before engine construction.
+    /// Empty until attached. Use [Self::memory] for the initial snapshot.
+    pub fn shared_memory(&self) -> crate::SharedMemory {
+        self.view.clone()
+    }
+
     /// Update metadata through the same ordered writer.
     pub async fn rename(&self, title: impl Into<String>) -> Result<(), StoreError> {
         self.queue

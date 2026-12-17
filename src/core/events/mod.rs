@@ -137,6 +137,8 @@ pub enum EventKind {
     },
     /// Logical request after hooks and before provider dispatch.
     LlmRequested {
+        /// Committed context at dispatch. Absent in early v1 recordings.
+        context_version: Option<u64>,
         /// One-based logical step.
         step: usize,
         /// Provider model label.
@@ -182,6 +184,10 @@ pub enum EventKind {
     ToolGroupCommitted(MessageId),
     /// Cancellation reached a safe boundary and finish hooks returned.
     RunCancelled,
+    /// Ordered context delta confirmed before publication.
+    ContextEdited(Arc<crate::memory::ContextPatch>),
+    /// A direct application invocation, paired with the usual intent and result.
+    UserToolRequested(RecordedMessage),
     /// Finish hooks returned. The execution outcome excludes commit errors.
     RunFinished {
         /// True when the model loop returned a final answer.

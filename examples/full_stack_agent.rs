@@ -14,7 +14,7 @@
 //! | Tool | `SubagentTool` (one per `agents/*.md`) | `agent_oxide::subagent` |
 //! | Tool | `read` / `ls` *(example-local)* | built here on `WorkspaceFs` (sandbox layer 1) |
 //! | Hook | `ObservabilityHook` | `agent_oxide::observability` |
-//! | Hook | `PersistenceHook` | `agent_oxide::persistence` |
+//! | Store | `Session` | `agent_oxide::persistence` |
 //! | Hook | `SkillHook` | `agent_oxide::skills` |
 //! | Hook | `MicroCompactHook` | `agent_oxide::compact` |
 //! | Hook | `MacroCompactHook` | `agent_oxide::compact` |
@@ -40,14 +40,14 @@
 //!
 //! | # | Phase (time flows down) | Callback | Hook | What it implements |
 //! |---|-------------------------|----------|------|--------------------|
-//! | 1 | Run begins | `on_run_start` | `PersistenceHook` | First query of a fresh thread → LLM-generates a thread title, writes `.agent/current` |
+//! | 1 | Run begins | `on_run_start` | `Session` | Session records a run start |
 //! |   |            | `on_run_start` | `ObservabilityHook` | Resets per-run counters/timers, emits `RunStarted` |
 //! |   |            | `on_run_start` | `MacroCompactHook` | Clears the failed-summarisation retry gate |
 //! |   |            | `on_run_start` | `SandboxHook` | Releases shell-quota slots leaked by a cancelled run |
 //! | 2 | Each ReAct iteration | `on_step_start` | `ObservabilityHook` | Records the 1-indexed step, emits `StepStarted` |
-//! | 3 | Before each LLM call | `on_llm_start` | `MicroCompactHook` | In-place clears stale tool outputs (keeps the most recent 15) |
-//! |   |                     | `on_llm_start` | `MacroCompactHook` | `prompt_tokens` > 1M → summarises old messages via the cheap model (`.await`) |
-//! |   |                     | `on_llm_start` | `SkillHook` | Drains activated skills into `[SKILL]` System messages, before the history |
+//! | 3 | Before each LLM call | `context_patch` | `MicroCompactHook` | In-place clears stale tool outputs (keeps the most recent 15) |
+//! |   |                     | `context_patch` | `MacroCompactHook` | `prompt_tokens` > 1M → summarises old messages via the cheap model (`.await`) |
+//! |   |                     | `context_patch` | `SkillHook` | Drains activated skills into `[SKILL]` System messages, before the history |
 //! |   |                     | `on_llm_start` | `ObservabilityHook` | Starts the LLM-call timer |
 //! | 4 | LLM responds | `on_llm_end` | `ObservabilityHook` | Records call duration + token usage |
 //! |   |              | `on_llm_error` | `ObservabilityHook` | Records retries/backoff and terminal provider errors |
@@ -57,7 +57,7 @@
 //! |   |             | `after_tool_call` | `ObservabilityHook` | Records tool duration + success |
 //! |   |             | `on_tool_failed` | `SandboxHook` + `ObservabilityHook` | Releases quota + audits the failure / counts the error |
 //! |   |             | `on_tool_rejected` | `SandboxHook` + `ObservabilityHook` | Cancels the reserved slot / counts the rejection |
-//! | 7 | Run ends | `on_run_finish` | `PersistenceHook` | Saves the thread as JSON + Markdown |
+//! | 7 | Run ends | `on_run_finish` | `Session` | Confirms the terminal record |
 //! |   |          | `on_run_finish` | `SandboxHook` | Backstop slot release + `__run_finish__` audit entry |
 //! |   |          | `on_run_finish` | `ObservabilityHook` | Emits `RunFinished` with totals; stops streaming |
 //!
@@ -85,7 +85,6 @@ use agent_oxide::compact::{
     DEFAULT_KEEP_RECENT_TOOL_OUTPUTS, MacroCompactHook, MicroCompactHook,
 };
 use agent_oxide::observability::{ObservabilityHook, TraceStore};
-use agent_oxide::persistence::{PersistenceConfig, PersistenceHook};
 use agent_oxide::sandbox::audit_logger::AuditLogger;
 use agent_oxide::sandbox::resource_tracker::ResourceTracker;
 use agent_oxide::sandbox::{SandboxConfig, SandboxHook, ShellFilter, ShellTool, WorkspaceFs};
@@ -93,16 +92,16 @@ use agent_oxide::skills::{ActiveSkills, SkillHook, SkillRegistry, SkillTool};
 use agent_oxide::subagent::{SubagentRegistry, register_subagents};
 use agent_oxide::tools::{Progress, ProgressStream, ToolError};
 use agent_oxide::{
-    Agent, AgentEvent, DeepSeekClient, InterventionResponse, Memory, ResponseRouter, SharedMemory,
+    Agent, AgentEvent, DeepSeekClient, InterventionResponse, Message, ResponseRouter, Role,
     ToolRegistry, tool,
 };
+use agent_oxide::{jsonl::JsonlStore, persistence::Session};
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
 /// Main model.  Any provider works — `DeepSeekClient` is the reference impl.
 const MODEL: &str = "deepseek-chat";
-/// Cheap model for the two LLM-side housekeeping calls: thread titles
-/// (`PersistenceHook`) and macro-compaction summaries (`MacroCompactHook`).
+/// Cheap model for macro-compaction summaries.
 const CHEAP_MODEL: &str = "deepseek-chat";
 
 const SYSTEM_PROMPT: &str = "\
@@ -212,7 +211,7 @@ Created by `examples/full_stack_agent.rs`.
 - `notes.txt` — what the `read` / `ls` tools read
 - `skills/demo-notes.md` — a skill `SkillTool` can activate
 - `agents/workspace-reporter.md` — a subagent definition (`SubagentTool`)
-- `.agent/` — written by `PersistenceHook` (threads) and `SandboxHook` (audit)
+- `.agent/` — written by `Session` (threads) and `SandboxHook` (audit)
 ";
 
 const DEMO_NOTES: &str = "\
@@ -288,13 +287,13 @@ struct FullStack {
 /// Assemble tools + hooks onto one agent, exactly as `docs/harness-ui-guide.md`
 /// prescribes (policy order: Observability → Persistence → Skills → Compact →
 /// Sandbox; subagents registered last).
-fn build_stack(
+async fn build_stack(
     client: DeepSeekClient,
     workspace: &Path,
     event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<FullStack, agent_oxide::AgentError> {
     // ── Shared state ─────────────────────────────────────────────────────
-    let memory: SharedMemory = Arc::new(RwLock::new(Memory::new()));
+
     let sandbox_config = SandboxConfig::default();
     let response_router = Arc::new(ResponseRouter::new());
     let trace_store = Arc::new(TraceStore::new());
@@ -328,15 +327,20 @@ fn build_stack(
     //
     // 1. Observability — first so it observes the terminal callback even when
     //    a later hook (Sandbox) rejects a tool call.
-    let observability = ObservabilityHook::new(trace_store.clone(), memory.clone());
+    // ── System prompt: static text + the discovered-skill list ───────────
+    let mut system_prompt = String::from(SYSTEM_PROMPT);
+    if let Some(section) = skills.system_prompt_section() {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&section);
+    }
 
-    // 2. Persistence — thread titles on run start, JSON + Markdown on finish.
-    let persistence = PersistenceHook::new(
-        workspace.to_path_buf(),
-        PersistenceConfig::default(),
-        client.clone(),
-        CHEAP_MODEL.to_string(),
-    );
+    let session = Session::create_with_messages(
+        Arc::new(JsonlStore::new(workspace.join(".agent/sessions"))),
+        vec![Message::new(Role::System, system_prompt)],
+    )
+    .await?;
+    let memory = session.shared_memory();
+    let observability = ObservabilityHook::new(trace_store.clone(), memory.clone());
 
     // 3. Skills — the reading half of the SkillTool/ActiveSkills/SkillHook trio.
     let skill_hook = SkillHook::new(active_skills.clone());
@@ -369,22 +373,13 @@ fn build_stack(
     // and blocks on the `ResponseRouter` until the app answers.
     sandbox_hook.set_agent_tx(event_tx.clone());
 
-    // ── System prompt: static text + the discovered-skill list ───────────
-    let mut system_prompt = String::from(SYSTEM_PROMPT);
-    if let Some(section) = skills.system_prompt_section() {
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(&section);
-    }
-
     // ── Agent: simple builder, parent tools + all hooks ──────────────────
     let parent_tools: Vec<Arc<dyn agent_oxide::Tool>> =
         tools.iter().map(|(_, t)| t.clone()).collect();
     let mut builder = Agent::builder(client.clone(), MODEL)
-        .memory(memory.clone())
-        .system_prompt(system_prompt)
+        .session(session)
         .tools(parent_tools)
         .hook(observability)
-        .hook(persistence)
         .hook(skill_hook)
         .hook(micro_compact)
         .hook(macro_compact)
@@ -414,7 +409,7 @@ fn build_stack(
 fn print_assembly_report(stack: &FullStack) {
     println!("══ Assembly ══════════════════════════════════════════════════");
     println!("workspace : {}", stack.workspace.display());
-    println!("model     : {MODEL}  (title/compaction model: {CHEAP_MODEL})");
+    println!("model     : {MODEL}  (compaction model: {CHEAP_MODEL})");
     println!();
 
     println!("── Tools registered on the parent ──");
@@ -440,7 +435,6 @@ fn print_assembly_report(stack: &FullStack) {
             "ObservabilityHook",
             "on_run_start/finish, on_step_start, on_llm_start/end/error, before/after_tool_call, on_tool_failed/rejected",
         ),
-        ("PersistenceHook", "on_run_start, on_run_finish"),
         ("SkillHook", "on_llm_start"),
         ("MicroCompactHook", "on_llm_start"),
         ("MacroCompactHook", "on_run_start, on_llm_start"),
@@ -458,13 +452,13 @@ fn print_assembly_report(stack: &FullStack) {
 
     println!("── Chronological phases (see the module docs for the full table) ──");
     for line in [
-        "1  run begins        Persistence(title) · Observability(reset) · MacroCompact(gate) · Sandbox(stale slots)",
+        "1  run begins        Session(open) · Observability(reset) · MacroCompact(gate) · Sandbox(stale slots)",
         "2  per ReAct step    Observability(step counter)",
         "3  before LLM call   MicroCompact(clear) → MacroCompact(summarise) → Skill(inject) → Observability(timer)",
         "4  LLM responds      Observability(duration, tokens, retries)",
         "5  before tool call  Observability(timer) → Sandbox(quota, classify, prompt, audit)",
         "6  tool result       Sandbox(slot commit/release) + Observability(metrics)   [after_tool_call / on_tool_failed / on_tool_rejected]",
-        "7  run ends          Persistence(save) · Sandbox(backstop + audit) · Observability(final metrics)",
+        "7  run ends          Session(confirm) · Sandbox(backstop + audit) · Observability(final metrics)",
     ] {
         println!("  {line}");
     }
@@ -636,17 +630,13 @@ fn print_artifacts(stack: &FullStack) {
         metrics.total_tokens(),
     );
 
-    let threads = stack.workspace.join(".agent").join("threads");
+    let threads = stack.workspace.join(".agent").join("sessions");
     if let Ok(entries) = std::fs::read_dir(&threads) {
         let files: Vec<String> = entries
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        println!(
-            "[PersistenceHook] {} file(s) in {}",
-            files.len(),
-            threads.display()
-        );
+        println!("[Session] {} file(s) in {}", files.len(), threads.display());
         for f in files {
             println!("  - {f}");
         }
@@ -678,14 +668,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The agent-event channel exists before the agent: `SandboxHook` holds a
     // sender so it can emit `InterventionRequired` from inside a sync hook.
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-    let stack = build_stack(client, &workspace, event_tx)?;
+    let stack = build_stack(client, &workspace, event_tx).await?;
     print_assembly_report(&stack);
 
     if api_key.is_none() {
         println!("DEEPSEEK_API not set — assembly audit only (no LLM calls).");
-        audit_without_llm(&stack).await?;
+        let audit = audit_without_llm(&stack).await;
         println!("example finished (set DEEPSEEK_API to run the live round)");
-        return Ok(());
+        stack.agent.close().await?;
+        return audit;
     }
 
     println!("══ Live run ═════════════════════════════════════════════");
@@ -695,14 +686,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let answer = stack
         .agent
         .run_with_events(LIVE_PROMPT, stack.event_tx.clone())
-        .await?;
-    println!("\n[final] {answer}");
+        .await;
 
     // The printer exits on `AgentEvent::Done`; the timeout only guards against
     // an engine path that terminates without it.
     let _ = tokio::time::timeout(Duration::from_secs(5), printer).await;
 
     print_artifacts(&stack);
+    stack.agent.close().await?;
+    println!("\n[final] {}", answer?);
     println!("example finished");
     Ok(())
 }

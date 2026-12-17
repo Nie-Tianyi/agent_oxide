@@ -1,3 +1,6 @@
+//! Ordered notifications and validated edit proposals. The engine owns
+//! publication and propagates failures before the next provider request.
+
 use crate::memory::SharedMemory;
 use crate::provider::{Message, ProviderError, ToolCall};
 
@@ -26,6 +29,7 @@ use super::agent::{AgentError, RunOutcome};
 /// | [`on_run_finish`](Self::on_run_finish) | When the task terminates | Run |
 /// | [`on_step_start`](Self::on_step_start) | Top of each ReAct loop iteration | Step |
 /// | [`on_llm_start`](Self::on_llm_start) | Before building context for LLM | LLM |
+/// | [`context_patch`](Self::context_patch) | Propose a versioned context edit | LLM |
 /// | [`on_llm_retry`](Self::on_llm_retry) | After backoff, before a retry | LLM |
 /// | [`on_llm_end`](Self::on_llm_end) | After LLM response (success) | LLM |
 /// | [`on_llm_error`](Self::on_llm_error) | When an LLM call fails | LLM |
@@ -68,9 +72,17 @@ pub trait AgentHook: Send + Sync {
 
     /// Called before building the context vector for each LLM call.
     ///
-    /// Receives shared memory so the hook can compact or transform
-    /// messages in-place (e.g. tool-output clearing).
+    /// Notification only. Propose changes through [Self::context_patch].
     async fn on_llm_start(&self, _session_id: &str, _memory: &SharedMemory) {}
+
+    /// Propose an edit from this immutable snapshot. The engine confirms it
+    /// before the next hook runs. Errors stop dispatch to the provider.
+    async fn context_patch(
+        &self,
+        _snapshot: &crate::Memory,
+    ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+        Ok(None)
+    }
 
     /// Called after backoff, immediately before a retry request is sent.
     /// The first retry has attempt number 1.

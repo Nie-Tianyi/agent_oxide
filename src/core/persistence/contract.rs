@@ -172,39 +172,12 @@ impl RecordBatch {
 /// Reject preloaded contexts that could submit an orphan result or an
 /// incomplete assistant request. Adjacent groups may reuse provider call IDs.
 fn validate_initial(messages: &[RecordedMessage]) -> Result<(), StoreError> {
-    use std::collections::HashSet;
-    let mut identities = HashSet::new();
-    let mut pending = HashSet::new();
-    let invalid = StoreError::Invalid("invalid initial message identities or tool pairing");
-    for message in messages {
-        if !identities.insert(message.id) {
-            return Err(invalid);
-        }
-        let body = &message.body;
-        if body.role == crate::Role::Tool {
-            if !body
-                .tool_call_id
-                .as_ref()
-                .is_some_and(|id| pending.remove(id))
-            {
-                return Err(invalid);
-            }
-        } else if !pending.is_empty() {
-            return Err(invalid);
-        }
-        for call in body.tool_calls.iter().flatten() {
-            if body.role != crate::Role::Assistant
-                || call.id.is_empty()
-                || !pending.insert(call.id.clone())
-            {
-                return Err(invalid);
-            }
-        }
+    let mut ids = std::collections::HashSet::new();
+    if messages.iter().any(|msg| !ids.insert(msg.id)) {
+        return Err(StoreError::Invalid("duplicate initial identity"));
     }
-    if !pending.is_empty() {
-        return Err(invalid);
-    }
-    Ok(())
+    crate::memory::validate_pairs(messages.iter().map(|msg| msg.body.as_ref()))
+        .map_err(|_| StoreError::Invalid("invalid initial message identities or tool pairing"))
 }
 
 /// Creation and resumption both require exclusive append rights.

@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking** `SharedMemory` now exposes immutable snapshots. Use
+  `Memory::messages()` and `AgentHook::context_patch` for versioned edits.
+  Queue hints with their originating session ID. Agent Kit accepts sessions.
+- Session replay now preserves pre-compaction bodies and records context
+  versions, user tool requests and ordered edits. Exhaustive event matches
+  must handle `ContextEdited` and `UserToolRequested`.
+- **Breaking** Removed `PersistenceHook` and the legacy JSON and Markdown
+  snapshot APIs. Use `Session` with `JsonlStore` for file-backed history.
+  Existing snapshot files are left untouched.
 - Tool outcomes are delivered in completion order. Memory publishes the
   assistant request and all results together in provider request order.
   Duplicate tool IDs within a single request are rejected before dispatch.

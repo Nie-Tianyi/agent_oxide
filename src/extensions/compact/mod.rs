@@ -2,8 +2,8 @@
 //!
 //! Two-tier context compaction:
 //!
-//! - [`MicroCompactHook`] — an [`AgentHook`](crate::engine::AgentHook) that
-//!   clears old tool-output content in-place during `on_llm_start`.
+//! - [`MicroCompactHook`] — an [`AgentHook`] that
+//!   proposes a new revision for each eligible old tool result.
 //!
 //! - [`MacroCompactHook`] — full LLM summarisation: calls a cheap model
 //!   when the token budget is exceeded, draining old non-System messages
@@ -11,7 +11,7 @@
 //!
 //! Other ready-to-use hooks live in their feature module (e.g.
 //! [`SkillHook`](crate::skills::SkillHook) in `skills`).  The shared
-//! injection helper is [`crate::util::insert_before_history`].
+//! injection helper is [`crate::Memory::system_patch`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -21,7 +21,7 @@ use crate::engine::AgentHook;
 use crate::memory::SharedMemory;
 use crate::provider::{CompletionRequest, LLMClient, Message, Role};
 
-use crate::util::insert_before_history;
+use crate::memory::{ContextOperation, ContextPatch};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -30,7 +30,7 @@ use crate::util::insert_before_history;
 pub const COMPACTED_TOOL_OUTPUT_PLACEHOLDER: &str = "[Old tool result content cleared]";
 
 /// Prefix shared by all contextual compaction placeholders — also used to
-/// detect already-compacted tool outputs (see [`format_compact_placeholder`]).
+/// detect already-compacted tool outputs (see `format_compact_placeholder`).
 pub const COMPACTED_TOOL_OUTPUT_PREFIX: &str = "[Cleared: ";
 
 /// Maximum characters kept from a tool-call argument (command / pattern)
@@ -60,7 +60,7 @@ pub const DEFAULT_KEEP_LAST_N: usize = 10;
 /// Used to keep exactly **one** summary in memory: each time a new summary
 /// is generated, the old `[COMPACT_SUMMARY]` message is removed and its
 /// content is merged into the new summary (see
-/// [`MacroCompactHook::on_llm_start`]).  The `/new` handler in the TUI also
+/// [`MacroCompactHook::context_patch`]).  The `/new` handler in the TUI also
 /// discards this message — a cleared conversation has no history worth
 /// summarising.
 pub const COMPACT_SUMMARY_MARKER: &str = "[COMPACT_SUMMARY]";
@@ -87,10 +87,10 @@ impl std::error::Error for CompactError {}
 
 /// Lightweight tool-output compaction hook.
 ///
-/// Implements [`AgentHook`] — in `on_llm_start`, clears old tool-result
-/// content in-place, replacing it with a contextual placeholder describing
+/// Implements [`AgentHook`] — in `context_patch`, clears old tool-result
+/// content by replacing it with a contextual placeholder describing
 /// what was cleared (tool, file path, line range — see
-/// [`format_compact_placeholder`]).  The most recent `keep_recent` outputs
+/// `format_compact_placeholder`).  The most recent `keep_recent` outputs
 /// per compactable tool are preserved.
 pub struct MicroCompactHook {
     /// How many of the most recent tool outputs to preserve.
@@ -110,23 +110,22 @@ impl MicroCompactHook {
 
 #[crate::async_trait]
 impl AgentHook for MicroCompactHook {
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let Ok(mut mem) = memory.write() else {
-            tracing::error!("memory lock poisoned — skipping micro-compaction");
-            return;
-        };
-        let compacted = compact_messages(
-            &mut mem.messages,
+    async fn context_patch(
+        &self,
+        mem: &crate::Memory,
+    ) -> Result<Option<ContextPatch>, crate::AgentError> {
+        let ops = compact_replacements(
+            mem.messages(),
             self.keep_recent,
             &self.compact_eligible_tools,
-        );
-        if compacted > 0 {
-            tracing::debug!(
-                compacted_count = compacted,
-                keep_recent = self.keep_recent,
-                "micro-compaction cleared old tool outputs",
-            );
+        )
+        .into_iter()
+        .map(|(i, body)| ContextOperation::Replace(mem.references()[i], body.into()))
+        .collect::<Vec<_>>();
+        if ops.is_empty() {
+            return Ok(None);
         }
+        Ok(Some(mem.patch("micro_compact", ops)?))
     }
 }
 
@@ -134,9 +133,9 @@ impl AgentHook for MicroCompactHook {
 
 /// Full LLM summarisation hook.
 ///
-/// Implements [`AgentHook`] — in `on_llm_start`, checks whether the
+/// Implements [`AgentHook`] — in `context_patch`, checks whether the
 /// conversation's `prompt_tokens` (from the previous LLM response, stored
-/// on [`Memory::last_usage`]) exceeds `threshold` tokens.  If it does:
+/// on `Memory::last_usage`) exceeds `threshold` tokens.  If it does:
 /// snapshots the messages that would be drained, calls the compact model
 /// for a summary, and **only after a successful summarisation** drains
 /// old non-System messages (keeping the most recent `keep_last_n`) and
@@ -157,7 +156,7 @@ pub struct MacroCompactHook<C: LLMClient> {
     /// LLM client (same provider, different model).
     pub client: C,
     /// Set when a summarisation attempt fails.  The retry gate in
-    /// `on_llm_start` **reads** this flag: after a failure, no further
+    /// `context_patch` **reads** this flag: after a failure, no further
     /// attempt is made until the context grows meaningfully beyond the
     /// size at which it last failed (see `last_failed_tokens`).
     pub compaction_failed: AtomicBool,
@@ -189,13 +188,11 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
         self.last_failed_tokens.store(0, Ordering::Relaxed);
     }
 
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        // ── Trigger check ──────────────────────────────────────────
+    async fn context_patch(
+        &self,
+        mem: &crate::Memory,
+    ) -> Result<Option<ContextPatch>, crate::AgentError> {
         let prompt_tokens = {
-            let Ok(mem) = memory.read() else {
-                tracing::error!("memory lock poisoned — skipping macro-compaction");
-                return;
-            };
             match &mem.last_usage {
                 Some(usage) if usage.prompt_tokens as usize > self.threshold => usage.prompt_tokens,
                 Some(usage) => {
@@ -204,14 +201,14 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                         threshold = self.threshold,
                         "macro-compaction not triggered",
                     );
-                    return;
+                    return Ok(None);
                 }
                 None => {
                     // No usage data yet (first LLM call of the session).
                     // Skip compaction — after this call completes,
                     // `last_usage` will be populated for the next check.
                     tracing::debug!("macro-compaction skipped: no usage data yet");
-                    return;
+                    return Ok(None);
                 }
             }
         };
@@ -231,7 +228,7 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                     retry_at,
                     "macro-compaction skipped: last attempt failed, waiting for context growth"
                 );
-                return;
+                return Ok(None);
             }
         }
 
@@ -241,17 +238,13 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
         // step, only after a successful summarisation.
 
         let (old, previous) = {
-            let Ok(mem) = memory.read() else {
-                tracing::error!("memory lock poisoned — skipping macro-compaction");
-                return;
-            };
-            let old: Vec<_> = compact_prefix(&mem.messages, self.keep_last_n)
+            let old: Vec<_> = compact_prefix(mem.messages(), self.keep_last_n)
                 .cloned()
                 .collect();
-            (old, previous_summary(&mem.messages).cloned())
+            (old, previous_summary(mem.messages()).cloned())
         };
         if old.is_empty() {
-            return;
+            return Ok(None);
         }
         let prev_summary = previous
             .as_ref()
@@ -335,58 +328,47 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                     summary_chars = summary.len(),
                     "macro-compaction summariser succeeded",
                 );
-                if summary.is_empty() {
+                if summary.trim().is_empty() || finish_reason != Some(crate::FinishReason::Stop) {
                     // Degenerate model output — treat as failure: leave
                     // the history untouched and gate the next attempt.
-                    tracing::warn!("macro-compaction produced empty summary — history untouched");
+                    tracing::warn!(
+                        "macro-compaction produced empty or incomplete summary — history untouched"
+                    );
                     self.compaction_failed.store(true, Ordering::Relaxed);
                     self.last_failed_tokens
                         .store(prompt_tokens as usize, Ordering::Relaxed);
-                    return;
+                    return Ok(None);
                 }
 
                 // Success — clear the retry gate.
                 self.compaction_failed.store(false, Ordering::Relaxed);
                 self.last_failed_tokens.store(0, Ordering::Relaxed);
 
-                // ── Commit: drain + insert under ONE lock hold ───────
-                // Only now — after a successful summarisation — does any
-                // history leave memory.  This is the H1 fix: a failed
-                // summarisation no longer destroys drained messages.
-                let Ok(mut mem) = memory.write() else {
-                    tracing::error!(
-                        "memory lock poisoned — compacted summary could not be inserted"
-                    );
-                    return;
-                };
-
-                // A shared memory writer can change the prefix even without changing its length.
-                if !compact_prefix(&mem.messages, self.keep_last_n).eq(old.iter())
-                    || previous_summary(&mem.messages) != previous.as_ref()
-                {
-                    tracing::debug!("history changed during summarisation; skipping stale summary");
-                    return;
+                // Keep the retained suffix and every unrelated system message.
+                let mut remaining = old.len();
+                let mut removed = Vec::new();
+                let mut insert = 0;
+                for (body, key) in mem.messages().iter().zip(mem.references()) {
+                    if body.role == Role::System {
+                        if body.content.starts_with(COMPACT_SUMMARY_MARKER) {
+                            removed.push(*key);
+                        } else {
+                            insert += 1;
+                        }
+                    } else if remaining > 0 {
+                        removed.push(*key);
+                        remaining -= 1;
+                    }
                 }
-                let drained = drain_for_compact(&mut mem.messages, self.keep_last_n);
-                // Remove any stale [COMPACT_SUMMARY] message — replaced by
-                // the merged summary below.  Keeps exactly one summary.
-                mem.messages.retain(|m| {
-                    !(m.role == Role::System && m.content.starts_with(COMPACT_SUMMARY_MARKER))
-                });
-                insert_before_history(
-                    &mut mem.messages,
+                let mut ops = vec![ContextOperation::RemoveMany(removed)];
+                ops.push(ContextOperation::insert(
+                    insert,
                     Message::new(
                         Role::System,
                         format!("{COMPACT_SUMMARY_MARKER}\n\n{summary}"),
                     ),
-                );
-                tracing::info!(
-                    drained = drained.len(),
-                    summary_len = summary.len(),
-                    model = %self.compact_model,
-                    total_messages = mem.messages.len(),
-                    "macro-compaction summary inserted as System message",
-                );
+                ));
+                return Ok(Some(mem.patch("macro_compact", ops)?));
             }
             Err(e) => {
                 // Nothing was drained — the history is fully intact.
@@ -404,74 +386,58 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
                 }
             }
         }
+        Ok(None)
     }
 }
 
 // ── Tool Output Compaction (core algorithm) ───────────────────────────────────
 
-fn compact_messages(
-    messages: &mut [Message],
+/// Resolve IDs within each assistant group. Providers may reuse the same
+/// call ID in another step. Keep only borrowed candidates until the recent
+/// suffix has been excluded, then build small replacement bodies.
+fn compact_replacements(
+    messages: &[Message],
     keep_recent: usize,
     compactable: &HashSet<String>,
-) -> usize {
-    // Pass 1: map each tool-call id to its (tool name, raw arguments JSON).
-    // The arguments let the placeholder tell the agent *what* was cleared.
-    let mut id_to_call: HashMap<String, (String, String)> = HashMap::new();
-    for msg in messages.iter() {
-        if msg.role == Role::Assistant
-            && let Some(ref tool_calls) = msg.tool_calls
-        {
-            for tc in tool_calls {
-                id_to_call.insert(
-                    tc.id.clone(),
-                    (tc.function.name.clone(), tc.function.arguments.clone()),
-                );
+) -> Vec<(usize, Message)> {
+    let mut calls = HashMap::new();
+    let mut eligible = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Tool {
+            calls.clear();
+            for call in message.tool_calls.iter().flatten() {
+                calls.insert(call.id.as_str(), &call.function);
             }
-        }
-    }
-
-    if id_to_call.is_empty() {
-        return 0;
-    }
-
-    let mut compactable_count_from_end = 0usize;
-    let mut should_keep = vec![false; messages.len()];
-
-    for (i, msg) in messages.iter().enumerate().rev() {
-        if msg.role != Role::Tool {
             continue;
         }
-        if is_compacted(msg) {
-            continue;
-        }
-        if let Some(ref tool_call_id) = msg.tool_call_id
-            && let Some((tool_name, _)) = id_to_call.get(tool_call_id)
-            && compactable.contains(tool_name)
-            && compactable_count_from_end < keep_recent
+        if !is_compacted(message)
+            && let Some(id) = message.tool_call_id.as_deref()
+            && let Some(function) = calls.get(id)
+            && compactable.contains(&function.name)
         {
-            should_keep[i] = true;
-            compactable_count_from_end += 1;
+            eligible.push((index, id, *function));
         }
     }
+    eligible.truncate(eligible.len().saturating_sub(keep_recent));
+    eligible
+        .into_iter()
+        .map(|(index, id, function)| {
+            let text = format_compact_placeholder(&function.name, &function.arguments);
+            let mut body = Message::tool_result(id, text);
+            body.name = messages[index].name.clone();
+            (index, body)
+        })
+        .collect()
+}
 
-    let mut compacted = 0usize;
-    for (i, msg) in messages.iter_mut().enumerate() {
-        if msg.role != Role::Tool || should_keep[i] {
-            continue;
-        }
-        if is_compacted(msg) {
-            continue;
-        }
-        if let Some(ref tool_call_id) = msg.tool_call_id
-            && let Some((tool_name, arguments)) = id_to_call.get(tool_call_id)
-            && compactable.contains(tool_name)
-        {
-            msg.content = format_compact_placeholder(tool_name, arguments);
-            compacted += 1;
-        }
+#[cfg(test)]
+fn compact_messages(messages: &mut [Message], keep: usize, tools: &HashSet<String>) -> usize {
+    let replacements = compact_replacements(messages, keep, tools);
+    let count = replacements.len();
+    for (i, m) in replacements {
+        messages[i] = m;
     }
-
-    compacted
+    count
 }
 
 /// Whether a Tool message has already been compacted (either by a
@@ -587,16 +553,27 @@ fn previous_summary(messages: &[Message]) -> Option<&Message> {
         .find(|m| m.role == Role::System && m.content.starts_with(COMPACT_SUMMARY_MARKER))
 }
 
+/// Retain complete assistant/tool groups even when the requested suffix cuts one.
 fn compact_prefix(messages: &[Message], keep: usize) -> impl Iterator<Item = &Message> {
     let history = messages.iter().filter(|m| m.role != Role::System);
-    let count = history.clone().count().saturating_sub(keep);
+    let mut count = history.clone().count().saturating_sub(keep);
+    // If the retained suffix starts with a result, keep its whole group.
+    let mut start = 0;
+    for (i, msg) in history.clone().enumerate() {
+        if msg.role != Role::Tool {
+            start = i;
+        }
+        if i == count {
+            count = start;
+            break;
+        }
+    }
     history.take(count)
 }
 
+#[cfg(test)]
 fn drain_for_compact(messages: &mut Vec<Message>, keep_last_n: usize) -> Vec<Message> {
-    let non_system_count = messages.iter().filter(|m| m.role != Role::System).count();
-    let keep = std::cmp::min(keep_last_n, non_system_count);
-    let to_drain = non_system_count.saturating_sub(keep);
+    let to_drain = compact_prefix(messages, keep_last_n).count();
     if to_drain == 0 {
         return Vec::new();
     }
@@ -663,23 +640,6 @@ mod tests {
 
     // ── compact_messages tests ─────────────────────────────────────────────
 
-    /// Legacy snapshots only retain the current context, including replacements.
-    fn assert_snapshot_loses_original(memory: &crate::memory::Memory, original: &str) {
-        use crate::persistence::{PersistenceConfig, load_conversation, save_conversation};
-        // Isolate the real v1 writer from the developer's workspace.
-        let directory = tempfile::tempdir().unwrap();
-        let config = PersistenceConfig::default();
-        save_conversation("compact", directory.path(), memory, &config).unwrap();
-        let restored = load_conversation("compact", directory.path(), &config).unwrap();
-        assert_eq!(restored.messages(), memory.messages());
-        assert!(
-            restored
-                .messages()
-                .iter()
-                .all(|message| message.content != original)
-        );
-    }
-
     #[test]
     fn test_compact_tool_output_noop_when_no_tools() {
         let mut messages = vec![user_msg("hello"), assistant_msg("hi there")];
@@ -706,7 +666,6 @@ mod tests {
         assert_eq!(messages[2].content, COMPACTED_TOOL_OUTPUT_PLACEHOLDER);
         assert_eq!(messages[5].content, "file contents two");
         assert_eq!(messages[8].content, "file contents three");
-        assert_snapshot_loses_original(&crate::memory::Memory::from(messages), "file contents one");
     }
 
     #[test]
@@ -719,6 +678,20 @@ mod tests {
         ];
         let compacted = compact_messages(&mut messages, 0, &compactable_set(&["shell"]));
         assert_eq!(compacted, 2);
+    }
+
+    /// Call IDs are scoped to a single assistant response.
+    #[test]
+    fn repeated_call_id_uses_each_groups_own_tool_policy() {
+        let messages = [
+            assistant_with_tool_call("same", "read"),
+            tool_msg("same", "large"),
+            assistant_with_tool_call("same", "calculator"),
+            tool_msg("same", "42"),
+        ];
+        let edits = compact_replacements(&messages, 0, &compactable_set(&["read"]));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, 1);
     }
 
     #[test]
@@ -969,7 +942,6 @@ mod tests {
 
     // ── MacroCompactHook token-based threshold tests ──────────────────────
 
-    use crate::memory::Memory;
     use crate::provider::{
         Choice, ChoiceMessage, CompletionRequest, CompletionResponse, FinishReason, LLMClient,
         ProviderError, Usage,
@@ -977,7 +949,7 @@ mod tests {
     use std::sync::Arc;
 
     /// A mock LLM client that panics if called — used to verify that
-    /// `MacroCompactHook::on_llm_start` returns early when `last_usage` is
+    /// `MacroCompactHook::context_patch` returns early when `last_usage` is
     /// `None`, without ever invoking the LLM client.
     struct PanicClient;
 
@@ -1013,11 +985,11 @@ mod tests {
             5,
             PanicClient,
         );
-        let mem: SharedMemory = Arc::new(std::sync::RwLock::new(Memory::new()));
+        let mem: SharedMemory = SharedMemory::default();
         // mem.last_usage is None by default
-        hook.on_llm_start("test-session", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         // Should have returned early — memory is still empty.
-        assert!(mem.read().unwrap().messages.is_empty());
+        assert!(mem.read().unwrap().messages().is_empty());
     }
 
     /// A mock LLM client that records every summarisation prompt it
@@ -1072,15 +1044,13 @@ mod tests {
     /// Build a memory with a core system prompt, `n` user/assistant pairs,
     /// and `last_usage` set well over any test threshold.
     fn make_memory_with_history(n: usize) -> SharedMemory {
-        let mem: SharedMemory = Arc::new(std::sync::RwLock::new(Memory::new()));
+        let mem: SharedMemory = SharedMemory::default();
         {
             let mut m = mem.write().expect("memory lock poisoned");
-            m.messages
-                .push(Message::new(Role::System, "[SYSPROMPT]\n\ncore prompt"));
+            m.push(Message::new(Role::System, "[SYSPROMPT]\n\ncore prompt"));
             for i in 0..n {
-                m.messages
-                    .push(Message::new(Role::User, format!("user message {i}")));
-                m.messages.push(Message::new(
+                m.push(Message::new(Role::User, format!("user message {i}")));
+                m.push(Message::new(
                     Role::Assistant,
                     format!("assistant reply {i}"),
                 ));
@@ -1097,13 +1067,16 @@ mod tests {
     fn summary_count(mem: &SharedMemory) -> usize {
         mem.read()
             .expect("memory lock poisoned")
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.content.starts_with(COMPACT_SUMMARY_MARKER))
             .count()
     }
 
-    async fn assert_stale_summary_discarded(edit: impl FnOnce(&mut Vec<Message>)) {
+    /// Suspend the model, apply another edit to the same context, then
+    /// check that no stale proposal can overwrite any newer revision.
+    #[tokio::test]
+    async fn stale_summary_cannot_replace_edited_appended_or_resummarized_context() {
         let hook = MacroCompactHook::new(
             "test".into(),
             10,
@@ -1113,45 +1086,27 @@ mod tests {
             },
         );
         let mem = make_memory_with_history(6);
-        let mut pending = std::pin::pin!(hook.on_llm_start("test", &mem));
+        let snapshot = mem.read().unwrap();
+        let mut pending = std::pin::pin!(hook.context_patch(&snapshot));
         assert!(futures_util::poll!(&mut pending).is_pending());
-        let expected = {
-            let mut m = mem.try_write().unwrap();
-            edit(&mut m.messages);
-            m.messages.clone()
-        };
-        pending.await;
-        assert_eq!(mem.read().unwrap().messages, expected);
-    }
-
-    #[tokio::test]
-    async fn stale_summary_does_not_replace_edited_history() {
-        assert_stale_summary_discarded(|messages| {
-            messages
-                .iter_mut()
-                .find(|m| m.role != Role::System)
+        let edits = [
+            ContextOperation::Replace(snapshot.references()[1], user_msg("edited").into()),
+            ContextOperation::insert(snapshot.len(), user_msg("new turn")),
+            ContextOperation::insert(1, sys_msg(&format!("{COMPACT_SUMMARY_MARKER} new summary"))),
+        ];
+        let changed = edits.map(|op| {
+            snapshot
+                .patched(&snapshot.patch("concurrent", vec![op]).unwrap())
                 .unwrap()
-                .content
-                .push_str(" edited");
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn stale_summary_does_not_drain_more_history_after_append() {
-        // Appending shifts one previously retained message into the drain range.
-        assert_stale_summary_discarded(|messages| messages.push(user_msg("new turn"))).await;
-    }
-
-    #[tokio::test]
-    async fn stale_summary_does_not_overwrite_concurrent_summary() {
-        assert_stale_summary_discarded(|messages| {
-            messages.insert(
-                1,
-                sys_msg(&format!("{COMPACT_SUMMARY_MARKER}\n\nnew summary")),
-            );
-        })
-        .await;
+        });
+        let summary = pending.await.unwrap().unwrap();
+        for context in changed {
+            assert_eq!(context.context_id(), snapshot.context_id());
+            assert!(matches!(
+                context.patched(&summary),
+                Err(crate::memory::ContextError::Stale)
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1167,7 +1122,7 @@ mod tests {
         );
         let mem = make_memory_with_history(6);
 
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
 
         let m = mem.read().expect("memory lock poisoned");
         assert_eq!(
@@ -1176,7 +1131,7 @@ mod tests {
             "exactly one [COMPACT_SUMMARY] message"
         );
         let summary = m
-            .messages
+            .messages()
             .iter()
             .find(|m| m.content.starts_with(COMPACT_SUMMARY_MARKER))
             .expect("summary present");
@@ -1204,24 +1159,29 @@ mod tests {
         let original = mem
             .read()
             .unwrap()
-            .messages
+            .messages()
             .iter()
             .find(|message| message.role == Role::User)
             .unwrap()
             .content
             .clone();
         // First compaction — no previous summary to merge.
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(summary_count(&mem), 1, "one summary after first compaction");
 
-        assert_snapshot_loses_original(&mem.read().unwrap(), &original);
+        assert!(
+            mem.read()
+                .unwrap()
+                .messages()
+                .iter()
+                .all(|m| m.content != original)
+        );
         // Continue the conversation so there is new material to drain.
         {
             let mut m = mem.write().expect("memory lock poisoned");
             for i in 6..9 {
-                m.messages
-                    .push(Message::new(Role::User, format!("user message {i}")));
-                m.messages.push(Message::new(
+                m.push(Message::new(Role::User, format!("user message {i}")));
+                m.push(Message::new(
                     Role::Assistant,
                     format!("assistant reply {i}"),
                 ));
@@ -1230,7 +1190,7 @@ mod tests {
 
         // Second compaction — old summary must be replaced, not duplicated,
         // and its content must be fed into the new summarisation prompt.
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(
             summary_count(&mem),
             1,
@@ -1284,19 +1244,19 @@ mod tests {
         let mem = make_memory_with_history(6);
 
         // First attempt fails — no summary inserted.
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(summary_count(&mem), 0, "no summary on failure");
 
         // Seed a summary manually, then fail again — it must survive.
         {
             let mut m = mem.write().expect("memory lock poisoned");
-            m.messages.push(Message::new(
+            m.push(Message::new(
                 Role::System,
                 format!("{COMPACT_SUMMARY_MARKER}\n\nvaluable old summary"),
             ));
         }
         hook.on_run_start("test", "", &mem).await;
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(
             summary_count(&mem),
             1,
@@ -1312,19 +1272,21 @@ mod tests {
         let hook: MacroCompactHook<FailingClient> =
             MacroCompactHook::new("test-model".into(), 10, 2, FailingClient);
         let mem = make_memory_with_history(6);
-        let before = mem.read().expect("memory lock poisoned").messages.len();
+        let before = mem.read().expect("memory lock poisoned").messages().len();
 
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
 
         let m = mem.read().expect("memory lock poisoned");
         assert_eq!(
-            m.messages.len(),
+            m.messages().len(),
             before,
             "no message may be lost when the summariser fails"
         );
         assert_eq!(summary_count(&mem), 0, "no summary on failure");
         assert!(
-            m.messages.iter().any(|msg| msg.content == "user message 0"),
+            m.messages()
+                .iter()
+                .any(|msg| msg.content == "user message 0"),
             "the oldest message must survive a failed compaction"
         );
     }
@@ -1376,11 +1338,11 @@ mod tests {
         let mem = make_memory_with_history(6);
 
         // First attempt: gate open → summariser called, fails.
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         // Same context size → gate blocks the retry.
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(
             calls.load(Ordering::Relaxed),
             1,
@@ -1393,7 +1355,7 @@ mod tests {
             completion_tokens: 10,
             total_tokens: 9110,
         });
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(
             calls.load(Ordering::Relaxed),
             2,
@@ -1402,7 +1364,7 @@ mod tests {
 
         // A fresh run resets the gate.
         hook.on_run_start("test", "new input", &mem).await;
-        hook.on_llm_start("test", &mem).await;
+        crate::memory::test_edit(&hook, &mem).await;
         assert_eq!(
             calls.load(Ordering::Relaxed),
             3,

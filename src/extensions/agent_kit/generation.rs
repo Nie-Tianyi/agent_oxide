@@ -188,20 +188,13 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     let registry = Arc::new(tools.cloned().unwrap_or_default());
     let mut attempt = 0;
     loop {
-        let memory: SharedMemory = std::sync::Arc::new(std::sync::RwLock::new(Memory::new()));
+        let memory: SharedMemory =
+            Memory::from(vec![Message::new(Role::System, system_prompt)]).into();
         let ctx = EngineContext::builder(client.clone(), memory, Arc::clone(&registry), model)
             .max_steps(max_iterations)
             .build()
             .map_err(GenerationError::Run)?;
         let agent = Agent::new(ctx);
-
-        // Seed the system prompt before the first user turn.
-        {
-            let mut mem = agent.memory().write().map_err(|_| {
-                GenerationError::Run(AgentError::Memory("memory lock poisoned".into()))
-            })?;
-            mem.push(Message::new(Role::System, system_prompt));
-        }
 
         let prompt = build_prompt::<T>(method_prompt, attempt, None);
         let answer = match agent.run(&prompt).await {

@@ -222,11 +222,11 @@ fn select_defs<'a>(
 mod tests {
     use super::*;
     use crate::engine::Agent;
-    use crate::memory::Memory;
+
     use crate::provider::{CompletionRequest, CompletionResponse, LLMClient};
     use crate::tools::{ProgressStream, Tool, ToolError};
     use serde_json::Value;
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::{Arc, Mutex};
 
     fn def(name: &str, tools: &[&str]) -> SubagentDef {
         SubagentDef {
@@ -441,7 +441,7 @@ mod tests {
 
         let registry = SubagentRegistry::discover(&[tmp.path().to_path_buf()]);
         let parent_registry = registry_with(&["read", "grep"]);
-        let memory = Arc::new(RwLock::new(Memory::new()));
+        let memory = crate::SharedMemory::default();
 
         // Building must succeed: each def is wired as a tool on the
         // parent builder without clobbering existing tools.

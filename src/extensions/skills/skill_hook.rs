@@ -1,24 +1,15 @@
 //! SkillHook — injects active skills as System messages before each LLM call.
 //!
 //! [`SkillTool`](crate::skills::SkillTool) writes activated skills into the
-//! shared [`ActiveSkills`](crate::skills::ActiveSkills) state; this hook
-//! renders them into the conversation on every `on_llm_start` so the LLM
-//! sees the skill's instructions on the very next call.
-//!
-//! Injection is **stateless remove-then-reinsert**: every `[SKILL]`-prefixed
-//! System message is drained first, then the currently active skills are
-//! re-injected (sorted by name).  This is self-healing — duplicates, stale
-//! content, or skills activated while the hook wasn't registered never
-//! accumulate.  It is also the volatile-marker convention shared with
-//! [`MacroCompactHook`](crate::compact::MacroCompactHook) and the
-//! `ContextBlockHook` pattern: content anchored at the tail of the System
-//! block keeps the static system-prompt head byte-identical, preserving the
-//! provider's prompt-cache prefix.
+//! shared [`ActiveSkills`] state. This hook proposes only changed revisions
+//! in deterministic name order. Each saved block carries the skill name
+//! and original instructions so recovery does not reread changed files.
 
 use crate::engine::AgentHook;
+#[cfg(test)]
 use crate::memory::SharedMemory;
+#[cfg(test)]
 use crate::provider::{Message, Role};
-use crate::util::insert_before_history;
 
 use super::ActiveSkills;
 
@@ -43,6 +34,19 @@ pub struct SkillHook {
 }
 
 impl SkillHook {
+    /// Decode a saved block independently of the current skill registry.
+    /// JSON quoting keeps names with embedded whitespace unambiguous.
+    pub fn saved_skill(message: &crate::Message) -> Option<(String, &str)> {
+        if message.role != crate::Role::System {
+            return None;
+        }
+        let (key, content) = message
+            .content
+            .strip_prefix(SKILL_MARKER)?
+            .split_once("\n\n")?;
+        Some((serde_json::from_str(key).ok()?, content))
+    }
+
     /// Create a new skill-injection hook sharing the tool's
     /// [`ActiveSkills`] state.
     pub fn new(active: ActiveSkills) -> Self {
@@ -52,35 +56,27 @@ impl SkillHook {
 
 #[crate::async_trait]
 impl AgentHook for SkillHook {
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        // Snapshot the active set under a read lock; drop it before taking
-        // the memory write lock (never hold two locks at once).
-        let skills = match self.active.read() {
-            Ok(m) => m.clone(),
-            Err(_) => {
-                tracing::error!("active skills lock poisoned — skipping skill injection");
-                return;
-            }
-        };
-
-        let Ok(mut mem) = memory.write() else {
-            tracing::error!("memory lock poisoned — skipping skill injection");
-            return;
-        };
-
-        // Drain our previous injections.
-        mem.messages
-            .retain(|m| !(m.role == Role::System && m.content.starts_with(SKILL_MARKER)));
-
-        // Re-inject the active skills in deterministic order.
-        let mut names: Vec<&String> = skills.keys().collect();
+    async fn context_patch(
+        &self,
+        mem: &crate::Memory,
+    ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
+        let skills = self
+            .active
+            .read()
+            .map_err(|_| crate::AgentError::Memory("active skills poisoned".into()))?;
+        let mut names: Vec<_> = skills.keys().collect();
         names.sort();
-        for name in names {
-            insert_before_history(
-                &mut mem.messages,
-                Message::new(Role::System, format!("{SKILL_MARKER}\n\n{}", skills[name])),
-            );
-        }
+        let contents = names
+            .into_iter()
+            .map(|name| {
+                format!(
+                    "{SKILL_MARKER} {}\n\n{}",
+                    serde_json::Value::String(name.clone()),
+                    skills[name]
+                )
+            })
+            .collect();
+        Ok(mem.system_patch("skills", SKILL_MARKER, contents)?)
     }
 }
 
@@ -106,12 +102,12 @@ mod tests {
         let mut mem = Memory::new();
         mem.push(Message::new(Role::System, static_prompt));
         mem.push(Message::new(Role::User, user_msg));
-        Arc::new(RwLock::new(mem))
+        mem.into()
     }
 
     /// Invoke the hook exactly like the engine does and return the messages.
     async fn inject(hook: &SkillHook, memory: &SharedMemory) -> Vec<Message> {
-        hook.on_llm_start("test-session", memory).await;
+        crate::memory::test_edit(hook, memory).await;
         memory.read().unwrap().messages().to_vec()
     }
 
@@ -139,7 +135,7 @@ mod tests {
         let injected: Vec<&str> = messages
             .iter()
             .filter(|m| m.content.starts_with(SKILL_MARKER))
-            .map(|m| &m.content[SKILL_MARKER.len() + 2..])
+            .map(|m| SkillHook::saved_skill(m).unwrap().1)
             .collect();
         assert_eq!(injected, vec!["First.", "Striped."]);
     }

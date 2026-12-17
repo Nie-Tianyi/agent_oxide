@@ -12,7 +12,7 @@ Design principle: **zero changes to the core engine**. The macro expansion
 compiles down to existing `Tool` trait, `ToolRegistry`, `agent_oxide::engine::Agent`, and
 `AgentHook` calls; `into_agent()` produces a standard `agent_oxide::engine::Agent<C>` that
 can be layered with existing components such as `SandboxHook` and
-`PersistenceHook`.
+a prepared `Session`.
 
 Three runnable, end-to-end examples live in `examples/`
 (`feedback_agent`, `inventory_agent`, `note_taking_agent`).
@@ -265,7 +265,9 @@ Mechanics:
    mount on the engine's `EngineContext`; add the corresponding hooks via
    `BuildConfig` to get the same capabilities.
 
-**Configuring hooks** — via `BuildConfig` (two equivalent styles):
+**Configuring hooks and sessions** via `BuildConfig`. A session and a memory
+override are mutually exclusive. Seed the agent system prompt once when
+creating the session. Call `engine_agent.close().await?` before reopening it.
 
 ```rust
 // Style 1: chained builder.
@@ -273,12 +275,7 @@ let config = agent_oxide::agent_kit::BuildConfig::default()
     .max_steps(50)
     .max_retries(3)
     .hook(SandboxHook::new(...))          // any AgentHook + 'static
-    .hook(PersistenceHook::new(
-        workspace_root,
-        config,
-        client,                           // generic: any LLMClient
-        "deepseek-chat".into(),
-    ))
+    .session(session) // seed the blueprint prompt at session creation
     .streaming(true);
 
 // Style 2: struct literal.

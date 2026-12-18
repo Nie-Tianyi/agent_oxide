@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::engine::{Agent, AgentError, EngineContext};
 use crate::memory::{Memory, SharedMemory};
-use crate::provider::{CompletionRequest, LLMClient, Message, Role};
+use crate::provider::{CompletionRequest, CompletionResponse, LLMClient, Message, Role};
 use crate::tools::ToolRegistry;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -59,33 +59,18 @@ impl Default for Strategy {
     }
 }
 
-/// Errors from [`run_generation`].
-#[derive(Debug)]
+/// Generation failures preserve the engine source for callers inspecting the chain.
+#[derive(Debug, thiserror::Error)]
 pub enum GenerationError {
-    /// The LLM provider call failed.
-    Provider(AgentError),
-    /// The model returned text that failed to parse as `T` after retries.
+    /// The provider failed or did not supply a usable prediction.
+    #[error("provider error: {0}")]
+    Provider(#[source] AgentError),
+    /// Structured output could not be parsed within the retry budget.
+    #[error("could not parse structured output: {0}")]
     Parse(String),
-    /// An agent run (CodeAct) failed.
-    Run(AgentError),
-}
-
-impl std::fmt::Display for GenerationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Provider(e) => write!(f, "provider error: {e}"),
-            Self::Parse(e) => write!(f, "could not parse structured output: {e}"),
-            Self::Run(e) => write!(f, "agent run failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for GenerationError {}
-
-impl From<AgentError> for GenerationError {
-    fn from(e: AgentError) -> Self {
-        Self::Run(e)
-    }
+    /// Context rendering or an agent run failed.
+    #[error("agent run failed: {0}")]
+    Run(#[from] AgentError),
 }
 
 /// Run a generation method.
@@ -133,6 +118,8 @@ pub async fn run_generation<C: LLMClient + Clone + 'static, T: DeserializeOwned 
 
 // ── Predict: single LLM call, no tools ────────────────────────────────────────
 
+/// Request one prediction per attempt. Retry malformed structured answers,
+/// propagating missing choices and missing text before parsing.
 async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + JsonSchema>(
     client: &C,
     model: &str,
@@ -157,13 +144,9 @@ async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
             .await
             .map_err(|e| GenerationError::Provider(AgentError::Provider(e)))?;
 
-        let raw = response
-            .choices
-            .first()
-            .and_then(|c| c.message.content.clone())
-            .unwrap_or_default();
+        let raw = prediction_text(&response).map_err(GenerationError::Provider)?;
 
-        match finish::<T>(&raw) {
+        match finish::<T>(raw) {
             Ok(value) => return Ok(value),
             Err(e) if attempt < max_retries => {
                 attempt += 1;
@@ -172,6 +155,18 @@ async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
             Err(e) => return Err(GenerationError::Parse(e)),
         }
     }
+}
+
+/// Borrow the first prediction verbatim. An absent choice and a choice
+/// without usable text signal distinct provider errors before schema parsing.
+fn prediction_text(response: &CompletionResponse) -> Result<&str, AgentError> {
+    let choice = response.choices.first().ok_or(AgentError::NoChoices)?;
+    choice
+        .message
+        .content
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(AgentError::NoOutput)
 }
 
 // ── CodeAct: full ReAct loop with tools ───────────────────────────────────────
@@ -263,7 +258,7 @@ fn finish<T: DeserializeOwned + JsonSchema>(raw: &str) -> Result<T, String> {
 /// Pretty-printed JSON Schema for `T`.
 pub fn schema_pretty<T: JsonSchema>() -> String {
     let schema = crate::tools::generate_schema::<T>();
-    serde_json::to_string_pretty(&schema).unwrap_or_default()
+    format!("{schema:#}")
 }
 
 /// Extract a JSON value from model output, tolerating markdown code fences
@@ -368,11 +363,35 @@ mod tests {
     /// including the serde and schemars attributes on method arguments.
     mod agent_oxide {}
     use crate::agent_kit::AgentBlueprint;
-    use crate::provider::{CompletionResponse, ProviderError, StreamChunk};
+    use crate::provider::{ProviderError, StreamChunk};
     use crate::tools::{Progress, ToolError};
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Distinguish absent provider data from an intentional, nonempty string.
+    #[test]
+    fn prediction_requires_a_choice_with_text() -> Result<(), Box<dyn std::error::Error>> {
+        let mut response: CompletionResponse = serde_json::from_value(serde_json::json!({
+            "id": "fixture", "object": "completion", "created": 1, "model": "local",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "  ok  "}}]
+        }))?;
+        assert_eq!(prediction_text(&response)?, "  ok  ");
+        for missing in [Some("  ".to_owned()), None] {
+            response.choices[0].message.content = missing;
+            assert!(matches!(
+                prediction_text(&response),
+                Err(AgentError::NoOutput)
+            ));
+        }
+        response.choices.clear();
+        assert!(matches!(
+            prediction_text(&response),
+            Err(AgentError::NoChoices)
+        ));
+        Ok(())
+    }
+
+    /// Count streamed attempts. Any prediction reaching this client is a test failure.
     #[derive(Clone, Default)]
     struct RetryClient(Arc<AtomicUsize>);
     impl LLMClient for RetryClient {
@@ -407,6 +426,174 @@ mod tests {
             .unwrap();
             Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
         }
+    }
+
+    /// A standalone field tool compiled in a scope that shadows the crate name.
+    #[derive(Clone)]
+    #[crate::tool(name = "echo", description = "Return a number", args = Mock)]
+    struct Echo;
+
+    impl Echo {
+        /// Use the decoded argument to distinguish successful adapter dispatch.
+        fn execute_stream(&self, input: Mock) -> Result<crate::ProgressStream, ToolError> {
+            Ok(crate::ProgressStream::done(input.value.to_string()))
+        }
+    }
+
+    /// Empty maps serialize successfully. A tuple key injects a deterministic
+    /// JSON serialization error without a poisoned lock or a network call.
+    type ContextMap = std::collections::BTreeMap<(u8, u8), u8>;
+
+    /// Exercise field registration, method tools and both context modes together.
+    #[derive(Clone, crate::Agent)]
+    struct MixedAgent {
+        /// Predict calls are unreachable on this client, catching early dispatch.
+        client: RetryClient,
+        /// A standalone tool registered before the method adapters.
+        #[tool]
+        echo: Echo,
+        /// Snapshot taken when the hook is created.
+        #[context(static)]
+        fixed: ContextMap,
+        /// A shared map that may change between requests.
+        #[context(dynamic)]
+        live: Arc<std::sync::RwLock<ContextMap>>,
+    }
+
+    #[crate::agent_impl]
+    impl MixedAgent {
+        /// A method tool using a custom public name.
+        #[tool(name = "increment")]
+        fn add_one(&self, value: u8) -> u16 {
+            u16::from(value) + 1
+        }
+
+        /// Predict must validate the whole context before calling the client.
+        #[strategy(predict)]
+        async fn answer(&self) -> String {}
+    }
+
+    /// Pair the field and method adapters with an initially valid context.
+    fn mixed_agent() -> MixedAgent {
+        MixedAgent {
+            client: RetryClient::default(),
+            echo: Echo,
+            fixed: ContextMap::new(),
+            live: Arc::default(),
+        }
+    }
+
+    /// Check the public aggregate methods through the trait, as generic callers do.
+    #[tokio::test]
+    async fn field_and_method_macros_register_and_validate_arguments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let agent = mixed_agent();
+        let mut registry = ToolRegistry::new();
+        AgentBlueprint::blueprint_register_tools(&agent, &mut registry);
+        assert_eq!(agent.blueprint_tool_names(), ["echo", "increment"]);
+        assert_eq!(registry.len(), 2);
+        for (name, expected) in [("echo", "4"), ("increment", "5")] {
+            let tool = registry.get(name).ok_or("missing generated tool")?;
+            let schema = tool.parameter_schema();
+            assert_eq!(schema["properties"]["value"]["type"], "integer");
+            assert_eq!(schema, tool.parameter_schema());
+            assert!(matches!(
+                tool.execute_stream("{}"),
+                Err(ToolError::InvalidArgs(_))
+            ));
+            let mut stream = tool.execute_stream(r#"{"value":4}"#)?;
+            assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == expected));
+        }
+        Ok(())
+    }
+
+    /// Exercise the registry's replacement rule when a method and a field
+    /// publish the same name. The field is registered first.
+    #[derive(Clone, crate::Agent)]
+    struct OverlappingTools {
+        /// Unused by local tool dispatch.
+        client: RetryClient,
+        /// First registration for the echo name.
+        #[tool]
+        echo: Echo,
+    }
+
+    #[crate::agent_impl]
+    impl OverlappingTools {
+        /// Override the field adapter with a distinguishable response.
+        #[tool(name = "echo")]
+        fn override_echo(&self, value: u32) -> u64 {
+            u64::from(value) * 2
+        }
+    }
+
+    /// Verify real dispatch through both macro expansions, including registration order.
+    #[tokio::test]
+    async fn method_tool_replaces_a_field_with_the_same_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let agent = OverlappingTools {
+            client: RetryClient::default(),
+            echo: Echo,
+        };
+        let mut registry = ToolRegistry::new();
+        agent.blueprint_register_tools(&mut registry);
+        assert_eq!(registry.len(), 1);
+        let mut stream = registry
+            .execute_stream("echo", r#"{"value":4}"#)
+            .ok_or("missing overlapping tool")??;
+        assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == "8"));
+        assert_eq!(
+            agent.client.0.load(Ordering::SeqCst),
+            0,
+            "local dispatch must not call the model"
+        );
+        Ok(())
+    }
+
+    /// Static failures reach both generated methods and full runs before dispatch.
+    #[tokio::test]
+    async fn invalid_static_context_stops_generation_and_full_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut agent = mixed_agent();
+        agent.fixed.insert((1, 2), 3);
+        assert!(matches!(agent.answer().await,
+            Err(GenerationError::Run(AgentError::Memory(reason))) if reason.contains("fixed")));
+        let engine = agent.into_agent("fixture")?;
+        assert!(matches!(engine.run("question").await,
+            Err(AgentError::Memory(reason)) if reason.contains("fixed")));
+        Ok(())
+    }
+
+    /// A failed dynamic field cannot produce a partial patch. The same hook
+    /// must render the next valid snapshot without retaining the old error.
+    #[tokio::test]
+    async fn dynamic_serialization_can_recover_before_the_next_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let agent = mixed_agent();
+        let hooks = agent.blueprint_context_hooks();
+        let hook = hooks.first().ok_or("missing context hook")?;
+        let memory = Memory::new();
+        let session_id = memory.context_id().as_str();
+        let expected = "\n[CONTEXT:fixed]\n{}\n[CONTEXT:live]\n{}";
+        assert_eq!(agent.try_agent_context_prompt()?, expected);
+        assert_eq!(agent.agent_context_prompt(), expected);
+        agent
+            .live
+            .write()
+            .map_err(|_| "fixture lock poisoned")?
+            .insert((1, 2), 3);
+        assert!(matches!(agent.answer().await,
+            Err(GenerationError::Run(AgentError::Memory(reason))) if reason.contains("live")));
+        assert!(matches!(hook.before_llm_call(session_id, &memory).await,
+            Err(AgentError::Memory(reason)) if reason.contains("live")));
+        assert!(memory.is_empty());
+        agent
+            .live
+            .write()
+            .map_err(|_| "fixture lock poisoned")?
+            .clear();
+        assert!(hook.before_llm_call(session_id, &memory).await?.is_some());
+        Ok(())
     }
 
     /// Calculate a value.

@@ -57,7 +57,8 @@ struct Sentiment {
 
 // ── Blueprint validation (no LLM required) ───────────────────────────────────
 
-fn validate_blueprint(agent: &FeedbackAgent) {
+/// Check tool registration and execution offline, propagating dispatch errors.
+async fn validate_blueprint(agent: &FeedbackAgent) -> Result<(), Box<dyn std::error::Error>> {
     // 1. System prompt comes from the struct doc comment.
     let system = agent.agent_system_prompt();
     assert!(system.contains("反馈"), "system prompt from doc comment");
@@ -66,8 +67,7 @@ fn validate_blueprint(agent: &FeedbackAgent) {
     //    description = method doc comment).
     let mut registry = agent_oxide::agent_kit::tools::ToolRegistry::new();
     agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(agent, &mut registry);
-    assert!(registry.has("add_note"), "sync method registered as tool");
-    let tool = registry.get("add_note").expect("tool present");
+    let tool = registry.get("add_note").ok_or("missing add_note tool")?;
     assert!(tool.description().contains("补充反馈"));
 
     // 3. JSON Schema is derived from the parameter list.
@@ -76,22 +76,20 @@ fn validate_blueprint(agent: &FeedbackAgent) {
     assert!(schema["properties"]["note"].is_object());
 
     // 4. Tool execution delegates to the user's method.
-    let stream = tool
-        .execute_stream(r#"{"note": "hello"}"#)
-        .expect("execution starts");
-    let mut stream = Box::pin(stream);
-    let first = futures_executor::block_on(futures_util::StreamExt::next(&mut stream));
+    let mut stream = tool.execute_stream(r#"{"note": "hello"}"#)?;
+    let first = futures_util::StreamExt::next(&mut stream).await;
     match first {
         Some(agent_oxide::agent_kit::tools::Progress::Done(out)) => {
             assert!(out.contains("note recorded: hello"));
         }
-        other => panic!("expected Progress::Done, got {other:?}"),
+        _ => return Err("add_note did not return a final result".into()),
     }
 
     // 5. Generation methods were wrapped in Result and carry the strategy.
     //    (Their bodies run the LLM, so they are only exercised live below.)
 
     println!("[ok] blueprint: system prompt, tool registration, args schema, execution");
+    Ok(())
 }
 
 // ── Live LLM calls (DEEPSEEK_API required) ───────────────────────────────────
@@ -126,7 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let agent = FeedbackAgent {
                 client: DeepSeekClient::new("sk-test"),
             };
-            validate_blueprint(&agent);
+            validate_blueprint(&agent).await?;
             println!("example finished (skip live LLM — set DEEPSEEK_API to run it)");
             return Ok(());
         }
@@ -135,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = FeedbackAgent {
         client: DeepSeekClient::new(api_key),
     };
-    validate_blueprint(&agent);
+    validate_blueprint(&agent).await?;
     live_calls(&agent).await?;
 
     // into_agent: assemble a core::engine::Agent for the existing TUI / tooling.

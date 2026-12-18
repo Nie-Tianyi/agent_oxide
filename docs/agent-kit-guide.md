@@ -89,8 +89,9 @@ Applied to a struct, it generates:
 - `agent_client()` → `&C` (reference to the client field)
 - `agent_model()` → `String` (value of the `#[agent(model)]` field, or the vendor default from `agent_oxide::deepseek::DEFAULT_MODEL` = `deepseek-v4-pro`, re-exported as `agent_oxide::agent_kit::DEFAULT_MODEL`)
 - `agent_system_prompt()` → `String` (the struct's doc comment)
-- `agent_context_prompt()` → `String` (rendered `#[context]` fields; empty string if none)
-- `into_agent(model)` / `into_agent_with(model, config)` → `agent_oxide::engine::Agent<C>` (assembly)
+- `try_agent_context_prompt()` → `Result<String, AgentError>` for model input
+- `agent_context_prompt()` → `String` for previews. Fields that fail serialization are omitted with a warning.
+- `into_agent(model)` / `into_agent_with(model, config)` → `Result<agent_oxide::engine::Agent<C>, AgentError>`
 - the single `AgentBlueprint` trait impl (field half: system prompt, `#[tool]` field registration, context hook)
 
 **Field attributes**:
@@ -148,7 +149,7 @@ The macro replaces the body with a call equivalent to
 
 1. **prompt** = method doc + `\n\nArguments:\n- items: {:?}\n- budget: {:?}`
    (parameters must be `Debug`)
-2. **system** = `agent_system_prompt() + agent_context_prompt()` (context blocks inlined)
+2. **system** combines `agent_system_prompt()` and `try_agent_context_prompt()?` before dispatch.
 3. Execute per strategy: `Predict` = single call; `CodeAct` = register all tools
    (field tools + method tools) then run the ReAct loop
 4. Return type `T`: if `DeserializeOwned + JsonSchema`, structured output
@@ -207,8 +208,10 @@ struct NoteTakingAgent {
 #[agent_impl]
 impl NoteTakingAgent {
     /// Add a note.
-    fn add_note(&self, text: String) {
-        self.notes.write().expect("lock").push(text);   // tool writes
+    fn add_note(&self, text: String) -> Result<(), String> {
+        let mut notes = self.notes.write().map_err(|_| "notes lock poisoned")?;
+        notes.push(text);
+        Ok(())
     }
 
     /// Answer the user's question based on the current notes.
@@ -218,13 +221,16 @@ impl NoteTakingAgent {
 
 Mechanics:
 
-- `static`: rendered once when the hook is built; `dynamic`: **clones the field
-  and re-renders before every LLM call** (a cloned `Arc<RwLock<T>>` still points
-  at the same data, so tool writes are visible to the next call).
-- Full agent runs (`into_agent`) inject the block via `ContextBlockHook` as a
-  `[CONTEXT:notes]`-prefixed System message (`insert_before_history`, so the
-  prompt-cache prefix stays intact); generation methods bypass the hook
-  pipeline, so the macro inlines `agent_context_prompt()` into the system.
+- `#[context]` and `#[context(static)]` capture JSON when the hook is built.
+  `#[context(dynamic)]` clones the field and renders it again before each
+  full-agent model call. An `Arc<RwLock<T>>` shares updates across clones.
+- Full runs use `ContextBlockHook` to propose a complete set of marked system
+  messages via `Memory::system_patch`. Generation methods render the context
+  once per invocation via `try_agent_context_prompt()?`.
+- Serialization failure returns `AgentError::Memory` with the field name
+  before any partial patch or provider request. Generation methods wrap
+  this error in `GenerationError::Run`. A dynamic field can recover on a
+  subsequent call. Rebuild the hook to refresh a failed static snapshot.
 - `dynamic` fields must be `Clone`. The typical shape is
   `Arc<RwLock<Vec<T>>>`, which needs serde's `rc` feature (already enabled in
   agent-kit — see §5).
@@ -323,11 +329,13 @@ The macros are pure sugar; everything is callable by hand:
 
 ```rust
 // Predict strategy, no tools.
-let r: Sentiment = agent_oxide::agent_kit::run_generation::<_, Sentiment>(
+let system = format!("{}{}", agent.agent_system_prompt(), agent.try_agent_context_prompt()?);
+let prompt = format!("Classify the sentiment of the text.\n\nArguments:\n- text: {text:?}");
+let sentiment: Sentiment = agent_oxide::agent_kit::run_generation::<_, Sentiment>(
     agent.agent_client(),
     &agent.agent_model(),
-    &format!("{}{}", agent.agent_system_prompt(), agent.agent_context_prompt()),
-    "Classify the sentiment of the text.\n\nArguments:\n- text: {:?}",
+    &system,
+    &prompt,
     None,                                     // no tools
     &agent_oxide::agent_kit::Strategy::Predict { max_retries: 2 },
 ).await?;

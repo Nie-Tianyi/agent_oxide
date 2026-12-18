@@ -260,7 +260,7 @@ async fn build_stack(
     client: DeepSeekClient,
     workspace: &Path,
     event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-) -> Result<FullStack, agent_oxide::AgentError> {
+) -> Result<FullStack, Box<dyn std::error::Error>> {
     // ── Shared state ─────────────────────────────────────────────────────
 
     let sandbox_config = SandboxConfig::default();
@@ -273,10 +273,10 @@ async fn build_stack(
     let active_skills: ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
     let subagents = SubagentRegistry::discover(&[workspace.join("agents")]);
 
-    let fs = Arc::new(
-        WorkspaceFs::new(workspace.to_path_buf(), &sandbox_config.filesystem)
-            .expect("demo workspace is created above, so it exists"),
-    );
+    let fs = Arc::new(WorkspaceFs::new(
+        workspace.to_path_buf(),
+        &sandbox_config.filesystem,
+    )?);
 
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(ReadFileTool { fs: fs.clone() }));

@@ -15,31 +15,62 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use agent_oxide_macros::{Agent, agent_impl};
+//! ```no_run
+//! use agent_oxide::{Agent, DeepSeekClient, agent_impl};
 //!
-//! /// You are an agent specializing in analyzing customer feedback.
+//! /// Analyze customer feedback.
 //! #[derive(Agent)]
 //! struct FeedbackAgent {
 //!     #[agent(client)]
 //!     client: DeepSeekClient,
+//!     /// Included in both direct predictions and full runs.
+//!     #[context(static)]
+//!     language: String,
 //! }
 //!
 //! #[agent_impl]
 //! impl FeedbackAgent {
-//!     /// Analyze customer feedback for sentiment and key topics in one sentence.
-//!     async fn analyze_feedback(&self, text: String) -> String {}
+//!     /// Summarize the sentiment in one sentence.
+//!     #[strategy(predict)]
+//!     async fn analyze(&self, text: String) -> String {}
 //! }
 //!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let agent = FeedbackAgent {
-//!         client: DeepSeekClient::new(api_key),
-//!     }.into_agent("deepseek-v4-pro")?;
-//!     let result = agent.analyze_feedback("Great product, but shipping was slow").await?;
-//!     println!("{result}");
-//!     Ok(())
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let agent = FeedbackAgent {
+//!     client: DeepSeekClient::new(std::env::var("DEEPSEEK_API")?),
+//!     language: "English".into(),
+//! };
+//! let summary = agent.analyze("Great product, slow shipping.".into()).await?;
+//! assert!(!summary.is_empty());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Compile-time diagnostics
+//!
+//! A blueprint requires a client field.
+//!
+//! ```compile_fail
+//! #[derive(agent_oxide::Agent)]
+//! struct MissingClient { topic: String }
+//! ```
+//!
+//! A generation method declares the plain output type. The macro adds the
+//! result wrapper and propagates rendering and model errors.
+//!
+//! ```compile_fail
+//! struct Assistant;
+//! #[agent_oxide::agent_impl]
+//! impl Assistant {
+//!     async fn answer(&self) -> Result<String, String> {}
 //! }
+//! ```
+//!
+//! A standalone tool needs an argument type for deserialization and schema generation.
+//!
+//! ```compile_fail
+//! #[agent_oxide::tool(name = "echo", description = "Echo input")]
+//! struct MissingArguments;
 //! ```
 
 pub mod blueprint;
@@ -76,5 +107,5 @@ pub use serde_json;
 /// Re-exported from [`crate::deepseek::DEFAULT_MODEL`] — vendor-specific
 /// defaults live in the vendor module, not in the generic agent_kit
 /// layer.  Downstream applications should override it via
-/// `#[agent(model = "...")]` or their own configuration.
+/// a `String` field marked `#[agent(model)]` or their own configuration.
 pub use crate::deepseek::DEFAULT_MODEL;

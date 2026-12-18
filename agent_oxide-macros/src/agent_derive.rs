@@ -19,7 +19,7 @@
 //!   system prompt (doc comment), `#[tool]` field registration,
 //!   `#[context(...)]` hooks.
 //!
-//! The `#[agent_impl]` macro implements the *method* half of the same trait.
+//! `#[agent_impl]` supplies inherent methods called by this one trait implementation.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -38,15 +38,22 @@ enum ContextMode {
     Dynamic,
 }
 
+/// Roles read from one named field before client auto-detection.
 struct FieldAttrs {
+    /// This field explicitly supplies the LLM client.
     is_client: bool,
+    /// Use this string as the model for generation methods.
     is_model: bool,
+    /// Register a clone of the field as a tool.
     is_tool: bool,
+    /// Optional name for the blueprint listing.
     tool_name: Option<LitStr>,
+    /// Snapshot or refresh the field when present.
     context_mode: Option<ContextMode>,
 }
 
 impl FieldAttrs {
+    /// Reject malformed helper attributes at their source spans.
     fn parse(field: &Field) -> syn::Result<Self> {
         let mut out = FieldAttrs {
             is_client: false,
@@ -85,7 +92,8 @@ impl FieldAttrs {
                 out.context_mode = Some(match &attr.meta {
                     Meta::Path(_) => ContextMode::Static,
                     Meta::List(l) => {
-                        let ident: Ident = l.parse_args()?;
+                        // The documented static mode is a Rust keyword.
+                        let ident = l.parse_args_with(<Ident as syn::ext::IdentExt>::parse_any)?;
                         match ident.to_string().as_str() {
                             "static" => ContextMode::Static,
                             "dynamic" => ContextMode::Dynamic,
@@ -113,6 +121,7 @@ impl FieldAttrs {
     }
 }
 
+/// Convert syntax and blueprint validation errors to compiler diagnostics.
 pub fn expand(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_impl(input)
@@ -120,6 +129,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Validate the struct before generating its constructors and trait methods.
 fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let doc = crate::util::doc_comment(&input.attrs);
@@ -150,7 +160,10 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut context_fields: Vec<(Ident, ContextMode)> = Vec::new();
 
     for field in fields {
-        let ident = field.ident.as_ref().expect("named field has ident");
+        let ident = field
+            .ident
+            .as_ref()
+            .ok_or_else(|| syn::Error::new_spanned(field, "expected a named field"))?;
         let attrs = FieldAttrs::parse(field)?;
 
         if attrs.is_client {
@@ -211,8 +224,12 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     let (context_inherent, context_trait) = if context_fields.is_empty() {
         (
             quote! {
-                /// Rendered context blocks — empty because this agent
-                /// defines no `#[context(...)]` fields.
+                /// This agent has no fields to serialize.
+                pub fn try_agent_context_prompt(&self) -> Result<String, ::agent_oxide::AgentError> {
+                    Ok(String::new())
+                }
+
+                /// Return an empty preview for an agent with no context fields.
                 pub fn agent_context_prompt(&self) -> String {
                     String::new()
                 }
@@ -226,25 +243,14 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                 let key = LitStr::new(&ident.to_string(), ident.span());
                 match mode {
                     ContextMode::Static => quote! {
-                        __hook.add(::agent_oxide::agent_kit::ContextBlock::static_block(
-                            #key,
-                            10,
-                            ::agent_oxide::agent_kit::serde_json::to_string(&self.#ident).unwrap_or_default(),
+                        __hook.add(::agent_oxide::agent_kit::ContextBlock::static_json(
+                            #key, 10, &self.#ident,
                         ));
                     },
                     ContextMode::Dynamic => quote! {
-                        {
-                            let __snapshot = self.#ident.clone();
-                            __hook.add(::agent_oxide::agent_kit::ContextBlock::dynamic_block(
-                                #key,
-                                10,
-                                move || {
-                                    ::agent_oxide::agent_kit::serde_json::to_string(&__snapshot)
-                                        .map_err(|e| e.to_string())
-                                        .ok()
-                                },
-                            ));
-                        }
+                        __hook.add(::agent_oxide::agent_kit::ContextBlock::dynamic_json(
+                            #key, 10, self.#ident.clone(),
+                        ));
                     },
                 }
             })
@@ -258,9 +264,13 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                 __hook
             }
 
-            /// The rendered context blocks, appended to the system prompt
-            /// by generation methods (their LLM calls bypass the hook
-            /// pipeline of full agent runs).
+            /// Render the generation prompt suffix or report the failed field.
+            pub fn try_agent_context_prompt(&self) -> Result<String, ::agent_oxide::AgentError> {
+                self.__agent_context_hook().try_render_prompt()
+            }
+
+            /// Preview context, omitting failed fields with a warning.
+            /// Use `try_agent_context_prompt` for model input.
             pub fn agent_context_prompt(&self) -> String {
                 let mut __out = String::new();
                 for (__key, __content) in self.__agent_context_hook().render_all() {
@@ -395,6 +405,40 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! { #inherent #blueprint })
 }
 
+/// Accept qualified paths ending in a non-generic String type.
 fn is_string_type(ty: &Type) -> bool {
     matches!(ty, Type::Path(p) if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "String" && s.arguments.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse valid Rust syntax first so each failure must come from blueprint validation.
+    #[test]
+    fn invalid_blueprints_explain_the_required_field_contract() -> syn::Result<()> {
+        for (input, expected) in [
+            ("enum Agent {}", "only supports structs"),
+            ("struct Agent(Client);", "requires named fields"),
+            ("struct Agent { topic: String }", "no client field"),
+            (
+                "struct Agent { #[agent(client)] a: C, #[agent(client)] b: C }",
+                "multiple",
+            ),
+            (
+                "struct Agent { client: C, #[agent(model)] model: u8 }",
+                "must be `String`",
+            ),
+            (
+                "struct Agent { client: C, #[context(bad)] notes: String }",
+                "unknown context mode",
+            ),
+        ] {
+            let Err(error) = expand_impl(syn::parse_str(input)?) else {
+                panic!("accepted invalid blueprint: {input}");
+            };
+            assert!(error.to_string().contains(expected), "{input}: {error}");
+        }
+        Ok(())
+    }
 }

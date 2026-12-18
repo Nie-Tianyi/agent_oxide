@@ -112,8 +112,13 @@ Core concepts at a glance:
 | Generation | `async fn method(&self, ...) {}` | Empty-body async fn = LLM generation |
 | Structured output | `-> T where T: Deserialize + JsonSchema` | Pydantic-style typed returns (auto-retried on parse failure) |
 | Strategy | `#[strategy(predict)]` / `#[strategy(code_act, max_iterations = 15)]` | Single LLM call vs full ReAct loop with tools |
-| Context | `#[context(static)]` / `#[context(dynamic)]` | Context blocks, re-rendered before every LLM call |
+| Context | `#[context(static)]` / `#[context(dynamic)]` | Snapshot at hook creation or refresh before each model call |
 | Full agent | `.into_agent(model)` / `.into_agent_with(model, BuildConfig)` | Promote to `engine::Agent` — configure session, metrics and policy hooks |
+
+Generated methods and full runs stop before sending a request if a context
+field cannot be serialized. Use `try_agent_context_prompt()?` to apply the
+same checks to a manually assembled prompt. The `agent_context_prompt()`
+preview omits failed fields with a warning.
 
 **Rule of thumb:** one-shot tasks that want type-safe returns → **generation
 methods**; conversations, security, persistence → **`into_agent()`**. Full

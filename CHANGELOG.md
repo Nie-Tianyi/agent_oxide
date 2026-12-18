@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent Kit now stops before model dispatch if a static or dynamic context
+  field fails JSON serialization. Generated agents expose
+  `try_agent_context_prompt()` for callers that need the same checks.
+  `#[context(static)]` now accepts the documented Rust keyword.
+- Predict reports missing choices and absent or blank text through
+  `GenerationError::Provider`. Generation errors expose the engine source.
 - Both DeepSeek request modes preserve the HTTP status when an error body
   cannot be read. Truncated successful responses retain the transport error.
 - DeepSeek streaming accepts LF, CRLF and CR event boundaries, optional spacing
@@ -74,6 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an optional recorder with asynchronous commit acknowledgements.
 
 ### Changed
+
+- Macro expansion rejects missing separators in standalone tool attributes,
+  duplicate strategies and unsupported or repeated strategy options.
 
 - Each successful `ResourceTracker::check` now reserves capacity even for
   non-shell tools. Pair it with `record` or `cancel`. Call `finish_session` only

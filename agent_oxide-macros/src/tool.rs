@@ -13,12 +13,16 @@ use syn::{
 
 /// Parsed form of `#[tool(name = "...", description = "...", args = Type)]`.
 struct ToolArgs {
+    /// Model-visible name used for registry lookup.
     name: LitStr,
+    /// Short explanation included in the provider request.
     description: LitStr,
+    /// Rust type that supplies the schema and deserializes the payload.
     args: Type,
 }
 
 impl Parse for ToolArgs {
+    /// Accept each required key once in any order, with an optional trailing comma.
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut name: Option<LitStr> = None;
         let mut description: Option<LitStr> = None;
@@ -51,8 +55,9 @@ impl Parse for ToolArgs {
                 }
             }
 
-            // Consume optional trailing comma
-            let _ = input.parse::<syn::Token![,]>();
+            if !input.is_empty() {
+                input.parse::<syn::Token![,]>()?;
+            }
         }
 
         let name =
@@ -70,6 +75,7 @@ impl Parse for ToolArgs {
     }
 }
 
+/// Report duplicate attributes without silently overwriting the first value.
 fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result<()> {
     if slot.is_some() {
         Err(syn::Error::new(
@@ -84,7 +90,7 @@ fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result
 
 // ── The macro ──────────────────────────────────────────────────────────────
 
-/// Generate a `agent_oxide::tools::Tool` trait implementation for a struct.
+/// Generate a `::agent_oxide::tools::Tool` trait implementation for a struct.
 ///
 /// # Parameters
 ///
@@ -121,7 +127,7 @@ fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result
 ///
 /// impl EchoTool {
 ///     fn execute_stream(&self, args: EchoArgs) -> Result<ProgressStream, ToolError> {
-///         Ok(Box::pin(futures_util::stream::once(async { Progress::Done(args.text) })))
+///         Ok(ProgressStream::done(args.text))
 ///     }
 /// }
 /// ```
@@ -172,4 +178,40 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Validate the diagnostic itself alongside the downstream compile-fail example.
+    #[test]
+    fn malformed_attributes_identify_the_bad_key_or_separator() {
+        for (input, expected) in [
+            (
+                r#"name = "echo", description = "copy""#,
+                "missing required key `args`",
+            ),
+            (r#"name = "a", name = "b""#, "duplicate key `name`"),
+            (r#"alias = "echo""#, "unknown key `alias`"),
+            (r#"name = "echo" args = Args"#, "expected `,`"),
+        ] {
+            let Err(error) = syn::parse_str::<ToolArgs>(input) else {
+                panic!("accepted malformed tool attribute: {input}");
+            };
+            assert!(error.to_string().contains(expected), "{input}: {error}");
+        }
+    }
+
+    /// Ensure trailing commas and qualified argument paths work in any key order.
+    #[test]
+    fn valid_attributes_preserve_the_tool_contract() -> syn::Result<()> {
+        let parsed = syn::parse_str::<ToolArgs>(
+            r#"args = request::Args, description = "copy", name = "echo","#,
+        )?;
+        assert_eq!(parsed.name.value(), "echo");
+        assert_eq!(parsed.description.value(), "copy");
+        assert_eq!(parsed.args, syn::parse_str::<Type>("request::Args")?);
+        Ok(())
+    }
 }

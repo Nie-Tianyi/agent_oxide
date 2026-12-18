@@ -11,9 +11,10 @@
 //! downstream PlanModeHook / ProfileHook / TodoListHook conventions use.
 //! No core changes required.
 
-use crate::engine::AgentHook;
+use crate::engine::{AgentError, AgentHook};
 #[cfg(test)]
 use crate::memory::SharedMemory;
+use serde::Serialize;
 
 /// A named block of context injected into the system prompt.
 ///
@@ -21,9 +22,12 @@ use crate::memory::SharedMemory;
 /// blocks hold fixed content. Returning `None` omits the block
 /// (e.g. when a skill is not active).
 pub struct ContextBlock {
+    /// Marker name used in the prompt and in rendering errors.
     key: String,
+    /// Lower priorities render first. Equal priorities preserve insertion order.
     priority: i32,
-    render: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Absence is intentional. A serialization failure must stop model dispatch.
+    render: Box<dyn Fn() -> Result<Option<String>, String> + Send + Sync>,
 }
 
 impl ContextBlock {
@@ -33,7 +37,7 @@ impl ContextBlock {
         Self {
             key: key.into(),
             priority,
-            render: Box::new(move || Some(content.clone())),
+            render: Box::new(move || Ok(Some(content.clone()))),
         }
     }
 
@@ -41,25 +45,69 @@ impl ContextBlock {
     pub fn dynamic_block(
         key: impl Into<String>,
         priority: i32,
-        f: impl Fn() -> Option<String> + Send + Sync + 'static,
+        render: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             key: key.into(),
             priority,
-            render: Box::new(f),
+            render: Box::new(move || Ok(render())),
         }
     }
 
+    /// Capture a JSON snapshot for a derived static field. Keep any failure
+    /// until rendering because blueprint construction itself is infallible.
+    pub fn static_json(key: &str, priority: i32, value: &impl Serialize) -> Self {
+        let snapshot = serde_json::to_string(value).map_err(|error| error.to_string());
+        Self {
+            key: key.to_owned(),
+            priority,
+            render: Box::new(move || snapshot.clone().map(Some)),
+        }
+    }
+
+    /// Serialize a captured field on each read. Shared values can recover
+    /// from a transient failure without rebuilding the hook.
+    pub fn dynamic_json(
+        key: &str,
+        priority: i32,
+        value: impl Serialize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            key: key.to_owned(),
+            priority,
+            render: Box::new(move || {
+                serde_json::to_string(&value)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }),
+        }
+    }
+
+    /// Return the stable field name without rendering its value.
     pub fn key(&self) -> &str {
         &self.key
     }
 
+    /// Return the ordering weight assigned at construction.
     pub fn priority(&self) -> i32 {
         self.priority
     }
 
+    /// Preview a block. Omit failed values with a warning that contains
+    /// neither the value nor the serializer's potentially sensitive message.
     pub fn render(&self) -> Option<String> {
-        (self.render)()
+        self.try_render().unwrap_or_else(|_| {
+            tracing::warn!(field = %self.key, "context preview omitted a field");
+            None
+        })
+    }
+
+    /// Render a field for model input. A failed serialization is distinct
+    /// from a callback deliberately omitting its value.
+    pub fn try_render(&self) -> Result<Option<String>, AgentError> {
+        (self.render)().map_err(|reason| {
+            AgentError::Memory(format!("serialize context field `{}`: {reason}", self.key))
+        })
     }
 }
 
@@ -69,19 +117,23 @@ impl ContextBlock {
 /// `[CONTEXT:key]`-prefixed System messages, placed at the tail of the
 /// System block via `Memory::system_patch` (prompt-cache friendly).
 pub struct ContextBlockHook {
+    /// Kept in rendering order so all consumers see the same prompt.
     blocks: Vec<ContextBlock>,
 }
 
 impl ContextBlockHook {
+    /// Start with no context fields.
     pub fn new() -> Self {
         Self { blocks: Vec::new() }
     }
 
+    /// Insert a block and preserve registration order within its priority.
     pub fn add(&mut self, block: ContextBlock) {
         self.blocks.push(block);
         self.blocks.sort_by_key(|b| b.priority());
     }
 
+    /// Add preformatted text to every prompt.
     pub fn add_static(
         &mut self,
         key: impl Into<String>,
@@ -91,31 +143,59 @@ impl ContextBlockHook {
         self.add(ContextBlock::static_block(key, priority, content));
     }
 
+    /// Add a callback whose `None` result intentionally omits the field.
     pub fn add_dynamic(
         &mut self,
         key: impl Into<String>,
         priority: i32,
-        f: impl Fn() -> Option<String> + Send + Sync + 'static,
+        render: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) {
-        self.add(ContextBlock::dynamic_block(key, priority, f));
+        self.add(ContextBlock::dynamic_block(key, priority, render));
     }
 
+    /// Count registered blocks including currently omitted ones.
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
 
+    /// Return whether a render would have no callbacks to invoke.
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
 
-    /// Render all blocks to `(key, content)` pairs, omitting blocks that
-    /// render `None`. Used by generation methods to inline their context
-    /// into the system prompt (their LLM calls bypass the hook pipeline).
+    /// Preview visible blocks. Failed fields emit a warning and are omitted.
+    /// Model-facing paths use checked rendering instead.
     pub fn render_all(&self) -> Vec<(String, String)> {
         self.blocks
             .iter()
-            .filter_map(|b| b.render().map(|content| (b.key().to_string(), content)))
+            .filter_map(|block| {
+                block
+                    .render()
+                    .map(|content| (block.key().to_owned(), content))
+            })
             .collect()
+    }
+
+    /// Render a complete set of marked messages or fail before proposing a patch.
+    fn messages(&self) -> Result<Vec<String>, AgentError> {
+        let mut messages = Vec::with_capacity(self.len());
+        for block in &self.blocks {
+            if let Some(content) = block.try_render()? {
+                messages.push(format!("[CONTEXT:{}]\n{content}", block.key()));
+            }
+        }
+        Ok(messages)
+    }
+
+    /// Build the suffix for generated methods, including one leading newline
+    /// per block. Return the field error before starting a provider request.
+    pub fn try_render_prompt(&self) -> Result<String, AgentError> {
+        let mut prompt = String::new();
+        for message in self.messages()? {
+            prompt.push('\n');
+            prompt.push_str(&message);
+        }
+        Ok(prompt)
     }
 }
 
@@ -132,15 +212,7 @@ impl AgentHook for ContextBlockHook {
         _session_id: &str,
         mem: &crate::Memory,
     ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
-        let contents = self
-            .blocks
-            .iter()
-            .filter_map(|block| {
-                block
-                    .render()
-                    .map(|content| format!("[CONTEXT:{}]\n{content}", block.key()))
-            })
-            .collect();
+        let contents = self.messages()?;
         Ok(mem.system_patch("agent_kit", "[CONTEXT:", contents)?)
     }
 }
@@ -151,77 +223,68 @@ impl AgentHook for ContextBlockHook {
 mod tests {
     use super::*;
 
-    fn shared_memory() -> SharedMemory {
-        SharedMemory::default()
-    }
-
+    /// A fixed field produces exactly one marked system message.
     #[tokio::test]
-    async fn test_static_block_renders() {
-        let hook = ContextBlockHook::new_with(|h| {
-            h.add_static("project", 10, "You are working on a Rust project.");
-        });
-        let mem = shared_memory();
-        crate::memory::test_edit(&hook, &mem).await;
-        let msgs = mem.read().unwrap().to_context_vec();
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].content.starts_with("[CONTEXT:project]"));
-    }
-
-    #[tokio::test]
-    async fn test_dynamic_block_rereads() {
-        let value = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let value2 = value.clone();
-        let hook = ContextBlockHook::new_with(|h| {
-            h.add_dynamic("count", 10, move || {
-                Some(format!(
-                    "count={}",
-                    value2.load(std::sync::atomic::Ordering::Relaxed)
-                ))
-            });
-        });
-        let mem = shared_memory();
-        crate::memory::test_edit(&hook, &mem).await;
-        value.store(42, std::sync::atomic::Ordering::Relaxed);
-        crate::memory::test_edit(&hook, &mem).await;
-        let msgs = mem.read().unwrap().to_context_vec();
-        assert_eq!(msgs.len(), 1, "remove-then-reinsert keeps exactly one");
+    async fn static_block_renders_once() -> Result<(), AgentError> {
+        let mut hook = ContextBlockHook::new();
+        hook.add_static("project", 10, "You are working on a Rust project.");
+        let memory = SharedMemory::default();
+        crate::memory::test_edit(&hook, &memory).await;
+        let snapshot = memory.read()?;
+        assert_eq!(snapshot.messages().len(), 1);
         assert!(
-            msgs[0].content.contains("count=42"),
-            "dynamic re-evaluation"
+            snapshot.messages()[0]
+                .content
+                .starts_with("[CONTEXT:project]")
         );
+        Ok(())
     }
 
+    /// Re-rendering a shared counter replaces the old block without duplicating it.
     #[tokio::test]
-    async fn test_none_omits_block() {
-        let hook = ContextBlockHook::new_with(|h| {
-            h.add_dynamic("maybe", 10, || None);
+    async fn dynamic_block_replaces_prior_content() -> Result<(), AgentError> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let counter = Arc::new(AtomicUsize::new(1));
+        let reader = Arc::clone(&counter);
+        let mut hook = ContextBlockHook::new();
+        hook.add_dynamic("count", 10, move || {
+            Some(format!("count={}", reader.load(Ordering::Relaxed)))
         });
-        let mem = shared_memory();
-        crate::memory::test_edit(&hook, &mem).await;
-        assert!(mem.read().unwrap().to_context_vec().is_empty());
+        let memory = SharedMemory::default();
+        crate::memory::test_edit(&hook, &memory).await;
+        counter.store(42, Ordering::Relaxed);
+        crate::memory::test_edit(&hook, &memory).await;
+        let snapshot = memory.read()?;
+        assert_eq!(snapshot.messages().len(), 1);
+        assert!(snapshot.messages()[0].content.contains("count=42"));
+        Ok(())
     }
 
+    /// An intentionally omitted value is successful in both rendering paths.
     #[tokio::test]
-    async fn test_priority_order() {
-        let hook = ContextBlockHook::new_with(|h| {
-            h.add_static("late", 100, "L");
-            h.add_static("early", 10, "E");
-        });
-        let mem = shared_memory();
-        crate::memory::test_edit(&hook, &mem).await;
-        let msgs = mem.read().unwrap().to_context_vec();
-        assert!(msgs[0].content.contains("early"));
-        assert!(msgs[1].content.contains("late"));
+    async fn optional_block_can_be_absent() -> Result<(), AgentError> {
+        let mut hook = ContextBlockHook::new();
+        hook.add_dynamic("maybe", 10, || None);
+        let memory = SharedMemory::default();
+        crate::memory::test_edit(&hook, &memory).await;
+        assert!(memory.read()?.is_empty());
+        assert!(hook.try_render_prompt()?.is_empty());
+        Ok(())
     }
 
-    trait NewWith {
-        fn new_with<F: FnOnce(&mut ContextBlockHook)>(f: F) -> Self;
-    }
-    impl NewWith for ContextBlockHook {
-        fn new_with<F: FnOnce(&mut ContextBlockHook)>(f: F) -> Self {
-            let mut h = ContextBlockHook::new();
-            f(&mut h);
-            h
-        }
+    /// A lower priority value sorts first even when registered last.
+    #[tokio::test]
+    async fn lower_priority_renders_first() -> Result<(), AgentError> {
+        let mut hook = ContextBlockHook::new();
+        hook.add_static("late", 100, "L");
+        hook.add_static("early", 10, "E");
+        let memory = SharedMemory::default();
+        crate::memory::test_edit(&hook, &memory).await;
+        let snapshot = memory.read()?;
+        assert!(snapshot.messages()[0].content.contains("early"));
+        assert!(snapshot.messages()[1].content.contains("late"));
+        Ok(())
     }
 }

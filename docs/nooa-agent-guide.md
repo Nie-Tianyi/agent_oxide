@@ -43,8 +43,10 @@ struct InventoryAgent {
 
 - The **struct doc comment becomes the system prompt**.
 - `#[derive(Agent)]` generates `agent_client()`, `agent_model()`,
-  `agent_system_prompt()`, `agent_context_prompt()`, and
+  `agent_system_prompt()`, `try_agent_context_prompt()`, `agent_context_prompt()`, and
   `into_agent()` / `into_agent_with()`.
+- Use `try_agent_context_prompt()?` when assembling model input. The
+  `agent_context_prompt()` preview omits fields that fail serialization.
 - **`Clone` is required** — generated tool adapters hold `Arc<Self>`.
 
 ## Step 2 — Declare the LLM client

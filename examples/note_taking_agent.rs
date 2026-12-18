@@ -8,7 +8,7 @@
 //! through generation methods (which inline the rendered blocks).
 //!
 //! ```text
-//! cargo run -p agent-kit --example note_taking_agent
+//! cargo run --example note_taking_agent
 //! ```
 //! (requires `DEEPSEEK_API`; blueprint checks run without it)
 
@@ -33,8 +33,13 @@ struct NoteTakingAgent {
 #[agent_impl]
 impl NoteTakingAgent {
     /// 添加一条笔记。
-    fn add_note(&self, text: String) {
-        self.notes.write().expect("lock").push(text);
+    fn add_note(&self, text: String) -> Result<(), String> {
+        let mut notes = self
+            .notes
+            .write()
+            .map_err(|_| "cannot add note: lock poisoned")?;
+        notes.push(text);
+        Ok(())
     }
 
     /// 根据当前所有笔记回答用户的问题。
@@ -56,12 +61,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("DEEPSEEK_API not set — blueprint checks only.");
             validate_context(&NoteTakingAgent {
                 client: DeepSeekClient::new("sk-test"),
-                notes: std::sync::Arc::new(std::sync::RwLock::new(vec![
-                    "buy milk".to_string(),
-                    "call bob".to_string(),
-                ])),
+                notes: Default::default(),
             })
-            .await;
+            .await?;
             println!("example finished (set DEEPSEEK_API to run the live note check)");
             return Ok(());
         }
@@ -73,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Adds the notes through the `add_note` tool, then checks the
     // hook pipeline / context prompt pick them up.
-    validate_context(&agent).await;
+    validate_context(&agent).await?;
 
     // Live: ask — the notes added through the tool must be visible.
     let answer = agent
@@ -104,43 +106,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Blueprint-level checks that need no LLM: the context hook renders the
-/// notes field, and `agent_context_prompt()` inlines them for generation
-/// methods.
-async fn validate_context(agent: &NoteTakingAgent) {
-    // 0. Add notes through the tool — proves the tool writes are visible
-    // to both the hook pipeline and `agent_context_prompt()`.
-    agent.add_note("buy milk".to_string());
-    agent.add_note("call bob".to_string());
+/// Check both rendering paths offline. Propagate field and patch errors
+/// without printing the notes or sending a request with missing context.
+async fn validate_context(agent: &NoteTakingAgent) -> Result<(), Box<dyn std::error::Error>> {
+    // Populate the same shared collection used by model-invoked tools.
+    agent.add_note("buy milk".to_string())?;
+    agent.add_note("call bob".to_string())?;
 
-    // 1. agent_context_prompt (used by generation methods).
-    let prompt = agent.agent_context_prompt();
-    assert!(
-        prompt.contains("[CONTEXT:notes]"),
-        "context marker present, got: {prompt}"
-    );
+    let prompt = agent.try_agent_context_prompt()?;
+    assert!(prompt.contains("[CONTEXT:notes]"), "missing context marker");
 
     // 2. The hook pipeline (used by full agent runs) injects the block.
     let hooks = agent_oxide::agent_kit::AgentBlueprint::blueprint_context_hooks(agent);
     assert_eq!(hooks.len(), 1, "one hook for the notes field");
-    let mem = agent_oxide::Memory::new();
+    let memory = agent_oxide::Memory::new();
     let patch = hooks[0]
-        .before_llm_call(mem.context_id().as_str(), &mem)
-        .await
-        .expect("valid edit")
-        .expect("notes");
-    let msgs = mem
-        .patched(&patch)
-        .expect("current snapshot")
-        .to_context_vec();
-    let injected = msgs
+        .before_llm_call(memory.context_id().as_str(), &memory)
+        .await?
+        .ok_or("notes hook produced no patch")?;
+    let updated = memory.patched(&patch)?;
+    let injected = updated
+        .messages()
         .iter()
-        .find(|m| m.content.starts_with("[CONTEXT:notes]"))
-        .expect("context block injected");
+        .find(|message| message.content.starts_with("[CONTEXT:notes]"))
+        .ok_or("patched memory is missing the notes block")?;
     assert!(injected.content.contains("buy milk"), "notes rendered");
     assert!(injected.content.contains("call bob"));
 
     println!("[ok] blueprint: context block renders in hook pipeline and context prompt");
+    Ok(())
 }
 
 impl NoteTakingAgent {
@@ -156,7 +150,7 @@ impl NoteTakingAgent {
         let system = format!(
             "{}{}",
             self.agent_system_prompt(),
-            self.agent_context_prompt()
+            self.try_agent_context_prompt()?
         );
         agent_oxide::agent_kit::run_generation::<_, NoteCount>(
             self.agent_client(),

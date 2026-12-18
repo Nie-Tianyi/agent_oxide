@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Both DeepSeek request modes preserve the HTTP status when an error body
+  cannot be read. Truncated successful responses retain the transport error.
+- DeepSeek streaming accepts LF, CRLF and CR event boundaries, optional spacing
+  after `data:` and multiline payloads. The size limit applies to one event
+  even when several events arrive in the same HTTP chunk.
 - Sandbox quotas now reserve capacity during batch approval for every tool.
   Completed attempts count across runs of the same session. Rejections and
   abandoned approvals refund only their own reservations.

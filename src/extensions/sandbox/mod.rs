@@ -1,8 +1,7 @@
 //! Sandbox runtime components — 5-layer security system.
 //!
-//! The Windows encoding shim ([`encoding`]) uses raw Win32 FFI, so this
-//! module opts out of the crate-wide `#![deny(unsafe_code)]`.
-#![allow(unsafe_code)]
+//! Only the Windows conversion block and its declarations in [`encoding`]
+//! opt out of the crate-wide `deny(unsafe_code)` lint.
 //!
 //! # Layers
 //!

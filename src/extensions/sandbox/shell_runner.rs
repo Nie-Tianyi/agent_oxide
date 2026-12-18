@@ -507,35 +507,50 @@ mod tests {
         );
     }
 
-    /// Echo the secret variable through a sandboxed shell.
-    fn echo_secret(tmp: &tempfile::TempDir) -> ShellOutput {
-        #[cfg(target_os = "windows")]
-        let command = "echo %AGENT_OXIDE_SANDBOX_TEST_SECRET%";
-        #[cfg(not(target_os = "windows"))]
-        let command = "echo $AGENT_OXIDE_SANDBOX_TEST_SECRET";
-        make_runner(tmp).run(command, None).unwrap()
-    }
-
+    /// Run this test in a child with a synthetic secret so parallel tests
+    /// never observe a changed process environment. Check both switch settings
+    /// to prove the command can actually read an inherited variable.
     #[test]
-    fn environment_is_sanitized() {
-        // Setting process-global env from a test is inherently racy —
-        // use a name unique to this test and restore it afterwards.
-        let var = "AGENT_OXIDE_SANDBOX_TEST_SECRET";
-        // SAFETY: sandbox module opts out of `deny(unsafe_code)`; the
-        // variable is removed right after the run.
-        unsafe {
-            std::env::set_var(var, "s3cr3t-value");
+    fn environment_is_sanitized() -> Result<(), Box<dyn std::error::Error>> {
+        /// Only the child test receives this environment variable.
+        const VARIABLE: &str = "AGENT_OXIDE_SANDBOX_TEST_SECRET";
+        /// Synthetic payload that distinguishes inherited and filtered environments.
+        const MARKER: &str = "sandbox-probe-value";
+        if std::env::var(VARIABLE).as_deref() != Ok(MARKER) {
+            // libtest names omit the crate prefix. Check the probe's output
+            // because an unmatched test filter would also exit successfully.
+            let (_, module) = module_path!()
+                .split_once("::")
+                .ok_or("missing test module")?;
+            let probe = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg(format!("{module}::environment_is_sanitized"))
+                .arg("--nocapture")
+                .env(VARIABLE, MARKER)
+                .output()?;
+            assert!(
+                probe.status.success(),
+                "environment probe failed: {}",
+                probe.status
+            );
+            assert!(String::from_utf8_lossy(&probe.stdout).contains("environment probe passed"));
+            return Ok(());
         }
-        let tmp = tempfile::tempdir().unwrap();
-        let result = echo_secret(&tmp);
-        unsafe {
-            std::env::remove_var(var);
+
+        let workspace = tempfile::tempdir()?;
+        let mut runner = make_runner(&workspace);
+        #[cfg(windows)]
+        let command = "echo %AGENT_OXIDE_SANDBOX_TEST_SECRET%";
+        #[cfg(not(windows))]
+        let command = "echo $AGENT_OXIDE_SANDBOX_TEST_SECRET";
+        for sanitize in [false, true] {
+            runner.config.sanitize_environment = sanitize;
+            let result = runner.run(command, None)?;
+            assert_eq!(result.exit_code, Some(0));
+            assert_eq!(result.stdout.contains(MARKER), !sanitize);
         }
-        assert!(
-            !result.stdout.contains("s3cr3t-value"),
-            "secret leaked into sandboxed child: {:?}",
-            result.stdout
-        );
+        println!("environment probe passed");
+        Ok(())
     }
 
     #[test]

@@ -35,7 +35,15 @@ pub fn decode_stdout(bytes: &[u8]) -> String {
     if let Ok(utf8) = std::str::from_utf8(bytes) {
         return utf8.to_string();
     }
-    // Fall back to the system ANSI code page.
+    // A wrapped negative length can tell Win32 to scan for a NUL beyond the slice.
+    let Ok(byte_count) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // SAFETY: The nonempty input lives through both calls and its exact length
+    // fits in a positive Win32 int. The size query uses a null output with zero
+    // capacity. The second call writes to a distinct, initialized buffer of
+    // exactly the reported number of UTF-16 units.
+    #[allow(unsafe_code, reason = "Win32 ANSI conversion requires raw buffers")]
     unsafe {
         let acp = GetACP();
         // CP 65001 IS UTF-8 — if the system already uses UTF-8, just
@@ -48,7 +56,7 @@ pub fn decode_stdout(bytes: &[u8]) -> String {
             acp,
             0,
             bytes.as_ptr() as *const i8,
-            bytes.len() as i32,
+            byte_count,
             std::ptr::null_mut(),
             0,
         );
@@ -64,7 +72,7 @@ pub fn decode_stdout(bytes: &[u8]) -> String {
             acp,
             0,
             bytes.as_ptr() as *const i8,
-            bytes.len() as i32,
+            byte_count,
             wide.as_mut_ptr(),
             wide_len,
         );
@@ -81,8 +89,11 @@ pub fn decode_stdout(bytes: &[u8]) -> String {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code, reason = "Win32 declarations for the ANSI fallback")]
 unsafe extern "system" {
+    /// Read the active Windows ANSI code page.
     fn GetACP() -> u32;
+    /// Query the output size or convert a bounded input to UTF-16 units.
     fn MultiByteToWideChar(
         Codepage: u32,
         dwFlags: u32,
@@ -139,14 +150,11 @@ mod tests {
         assert_eq!(decode_stdout("你好世界".as_bytes()), "你好世界");
     }
 
+    /// Invalid UTF-8 must still yield text on both ANSI and UTF-8 systems.
     #[test]
-    fn test_decode_lossy_invalid() {
-        // Invalid UTF-8 bytes — from_utf8_lossy replaces with �
+    fn invalid_utf8_keeps_nonempty_output() {
         let result = decode_stdout(&[0xFF, 0xFE, 0xFD]);
-        // On Unix: from_utf8_lossy produces replacement chars
-        // On Windows with non-UTF8 ACP: may produce different output
-        // Verify it doesn't panic and returns something.
-        assert!(!result.is_empty() || result.is_empty());
+        assert!(!result.is_empty());
     }
 
     // ── truncate_output ────────────────────────────────────────────

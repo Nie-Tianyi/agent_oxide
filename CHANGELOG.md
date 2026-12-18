@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Windows shell output decoding checks input length before calling Win32.
+  Only the conversion block and its FFI declarations allow unsafe code.
 - Sandbox audit files and UI history now discard commands, arguments, tool
   output, errors and denial text. Existing files are unchanged. The legacy
   `command` field stays empty and `outcome` contains only a status code.

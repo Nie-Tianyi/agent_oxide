@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Session replay now applies context edits in place and reuses unchanged message
+  bodies and the history's message ID set.
+
 ### Fixed
 
 - A failed hint queue binding leaves unclaimed memory available for retry.

@@ -7,7 +7,7 @@ use crate::{
     events::{MessageId, RecordedMessage, SessionId},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Borrow, collections::HashSet, sync::Arc};
 
 /// Stable identity and current body revision. Original bodies have revision zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -182,11 +182,8 @@ impl Memory {
         }
     }
 
-    /// Check identity, revisions and final pairings using borrowed bodies.
-    fn project<'a>(
-        &'a self,
-        patch: &'a ContextPatch,
-    ) -> Result<Vec<(MessageRef, &'a Message)>, ContextError> {
+    /// Reject stale or malformed proposals before allocating or changing any state.
+    fn check_patch(&self, patch: &ContextPatch) -> Result<(), ContextError> {
         if self.context_id.as_str() != patch.context_id || self.version != patch.expected_version {
             return Err(ContextError::Stale);
         }
@@ -194,41 +191,90 @@ impl Memory {
         {
             return Err(Invalid("missing origin, operations or next version"));
         }
-        let mut refs: Vec<_> = self
-            .references
-            .iter()
-            .copied()
-            .zip(self.messages())
-            .collect();
-        let mut ids: HashSet<_> = self.references.iter().map(|r| r.id).collect();
+        Ok(())
+    }
+
+    /// Preview a live edit on temporary vectors without cloning message bodies.
+    fn project<'a>(
+        &'a self,
+        patch: &'a ContextPatch,
+    ) -> Result<(Vec<MessageRef>, Vec<&'a Message>), ContextError> {
+        self.check_patch(patch)?;
+        let mut refs = self.references.clone();
+        let mut messages = self.messages.iter().collect();
+        let mut ids = self.references.iter().map(|r| r.id).collect();
+        Self::edit(
+            patch,
+            &mut refs,
+            &mut messages,
+            &mut ids,
+            std::convert::identity,
+        )?;
+        Ok((refs, messages))
+    }
+
+    /// Replay a confirmed edit in place, preserving IDs and unchanged allocations.
+    /// The caller supplies all IDs seen in this history, including retired ones.
+    /// On corruption the entire replay must stop. Consuming self prevents a
+    /// partially applied edit from escaping, and the caller discards the ID set.
+    pub(in crate::core) fn replay_patch(
+        mut self,
+        patch: &ContextPatch,
+        ids: &mut HashSet<MessageId>,
+    ) -> Result<Self, ContextError> {
+        self.check_patch(patch)?;
+        Self::edit(
+            patch,
+            &mut self.references,
+            &mut self.messages,
+            ids,
+            Message::clone,
+        )?;
+        self.version += 1;
+        Ok(self)
+    }
+
+    /// Apply the same operations to borrowed previews and owned replay buffers.
+    /// Both vectors start aligned and change together. Only insert and replace
+    /// need a body from the patch. Discard all working state on error.
+    fn edit<'a, T: Borrow<Message>>(
+        patch: &'a ContextPatch,
+        refs: &mut Vec<MessageRef>,
+        messages: &mut Vec<T>,
+        ids: &mut HashSet<MessageId>,
+        body_from_patch: fn(&'a Message) -> T,
+    ) -> Result<(), ContextError> {
         for op in &patch.operations {
             use ContextOperation::*;
             let find = |r: &MessageRef| {
                 refs.iter()
-                    .position(|(key, _)| key == r)
+                    .position(|key| key == r)
                     .ok_or(Invalid("missing message revision"))
             };
             match op {
                 Insert(i, msg) if *i <= refs.len() && ids.insert(msg.id) => {
-                    refs.insert(*i, (MessageRef::original(msg.id), &msg.body))
+                    refs.insert(*i, MessageRef::original(msg.id));
+                    messages.insert(*i, body_from_patch(&msg.body));
                 }
                 Replace(r, body) => {
                     let index = find(r)?;
-                    refs[index] = (
-                        MessageRef {
-                            id: r.id,
-                            revision: r
-                                .revision
-                                .checked_add(1)
-                                .ok_or(Invalid("revision exhausted"))?,
-                        },
-                        body,
-                    );
+                    refs[index].revision = r
+                        .revision
+                        .checked_add(1)
+                        .ok_or(Invalid("revision exhausted"))?;
+                    messages[index] = body_from_patch(body);
                 }
                 RemoveMany(keys) => {
                     let removed: HashSet<_> = keys.iter().copied().collect();
                     let count = refs.len();
-                    refs.retain(|(r, _)| !removed.contains(r));
+                    // Retain visits each original body once, in reference order.
+                    let mut index = 0;
+                    messages.retain(|_| {
+                        let keep = !removed.contains(&refs[index]);
+                        index += 1;
+                        keep
+                    });
+                    refs.retain(|r| !removed.contains(r));
                     if keys.is_empty() || count - refs.len() != keys.len() {
                         return Err(Invalid("duplicate or missing removal"));
                     }
@@ -236,18 +282,23 @@ impl Memory {
                 Remove(r) => {
                     let index = find(r)?;
                     refs.remove(index);
+                    messages.remove(index);
                 }
                 Move(r, i) if *i < refs.len() => {
                     let index = find(r)?;
                     let value = refs.remove(index);
                     refs.insert(*i, value);
+                    let body = messages.remove(index);
+                    messages.insert(*i, body);
                 }
-                Clear if !refs.is_empty() => refs.clear(),
+                Clear if !refs.is_empty() => {
+                    refs.clear();
+                    messages.clear();
+                }
                 _ => return Err(Invalid("duplicate identity or invalid position")),
             }
         }
-        validate_pairs(refs.iter().map(|(_, body)| *body))?;
-        Ok(refs)
+        validate_pairs(messages.iter().map(Borrow::borrow))
     }
 
     /// Allocate permanent identities only for live edits. Callers can reuse
@@ -293,11 +344,8 @@ impl Memory {
     /// Produce an independent candidate. The caller publishes it only after confirmation.
     pub fn patched(&self, patch: &ContextPatch) -> Result<Self, ContextError> {
         // Clone only retained bodies, never the full pre-compaction prefix.
-        let (references, messages) = self
-            .project(patch)?
-            .into_iter()
-            .map(|(key, msg)| (key, msg.clone()))
-            .unzip();
+        let (references, bodies) = self.project(patch)?;
+        let messages = bodies.into_iter().cloned().collect();
         Ok(Self {
             messages,
             references,
@@ -343,6 +391,80 @@ pub(crate) fn validate_pairs<'a>(
 mod tests {
     use super::*;
     use ContextOperation::*;
+
+    /// A long retained body must keep its allocation even when its index changes.
+    #[test]
+    fn replay_reuses_retained_bodies_and_preserves_revision_order() -> Result<(), ContextError> {
+        let mut memory = Memory::from(vec![
+            Message::new(Role::User, "remove"),
+            Message::new(Role::Assistant, "x".repeat(65_536)),
+            Message::new(Role::User, "replace"),
+            Message::new(Role::Assistant, "old"),
+            Message::new(Role::User, "old"),
+        ]);
+        memory.accept_usage(None);
+        let mut ids = memory.references().iter().map(|key| key.id).collect();
+        let retained = memory.messages()[1].content.as_ptr();
+        let keys = memory.references();
+        let patch = memory.patch(
+            "compact",
+            vec![
+                Move(keys[1], 0),
+                Remove(keys[0]),
+                RemoveMany(vec![keys[3], keys[4]]),
+                Replace(keys[2], Message::new(Role::User, "new").into()),
+                ContextOperation::insert(0, Message::new(Role::System, "summary")),
+            ],
+        )?;
+        let expected = memory.patched(&patch)?;
+        let replayed = memory.replay_patch(&patch, &mut ids)?;
+        assert_eq!(replayed.messages()[1].content.as_ptr(), retained);
+        assert_eq!(replayed.messages(), expected.messages());
+        assert_eq!(replayed.references(), expected.references());
+        assert_eq!(replayed.version(), expected.version());
+        assert_eq!(replayed.usage_totals, expected.usage_totals);
+        assert!(matches!(
+            replayed.replay_patch(&patch, &mut ids),
+            Err(ContextError::Stale)
+        ));
+        Ok(())
+    }
+
+    /// Corrupt records must not resurrect cleared identities or publish orphan results.
+    #[test]
+    fn replay_rejects_retired_ids_and_incomplete_tool_groups() -> Result<(), ContextError> {
+        let memory = Memory::new();
+        let mut ids = HashSet::new();
+        let insert = ContextOperation::insert(0, Message::new(Role::User, "first"));
+        let first = memory.patch("first", vec![insert.clone()])?;
+        let memory = memory.replay_patch(&first, &mut ids)?;
+        let clear = memory.patch("clear", vec![Clear])?;
+        let empty = memory.replay_patch(&clear, &mut ids)?;
+        assert!(empty.is_empty());
+        let duplicate = empty.patch("duplicate", vec![insert])?;
+        assert!(matches!(
+            empty.clone().replay_patch(&duplicate, &mut ids),
+            Err(ContextError::Invalid(_))
+        ));
+
+        // Simulate an invalid operation read from disk after a valid insertion.
+        let mut broken = empty.patch(
+            "broken",
+            vec![ContextOperation::insert(
+                0,
+                Message::new(Role::User, "next"),
+            )],
+        )?;
+        broken.operations.push(ContextOperation::insert(
+            1,
+            Message::tool_result("missing", "bad"),
+        ));
+        assert!(matches!(
+            empty.replay_patch(&broken, &mut ids),
+            Err(ContextError::Invalid("invalid tool pairing"))
+        ));
+        Ok(())
+    }
 
     /// Reusing a proposal after clear must not resurrect a retired identity.
     #[test]

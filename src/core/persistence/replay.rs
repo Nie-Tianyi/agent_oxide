@@ -184,14 +184,9 @@ impl Trajectory {
                         pending.apply(&mut memory).ok_or_else(corrupt)?;
                     }
                     EventKind::ContextEdited(patch) if group.is_none() => {
-                        for op in patch.operations() {
-                            if let crate::memory::ContextOperation::Insert(_, msg) = op
-                                && !ids.insert(msg.id)
-                            {
-                                return Err(corrupt());
-                            }
-                        }
-                        memory = memory.patched(patch).map_err(|_| corrupt())?;
+                        memory = memory
+                            .replay_patch(patch, &mut ids)
+                            .map_err(|_| corrupt())?;
                     }
                     EventKind::LlmRequested {
                         context_len,

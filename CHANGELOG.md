@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GenerationError::Provider`. Generation errors expose the engine source.
 - Both DeepSeek request modes preserve the HTTP status when an error body
   cannot be read. Truncated successful responses retain the transport error.
+- The tool registration benchmark now releases each sample's tool names.
 - DeepSeek streaming accepts LF, CRLF and CR event boundaries, optional spacing
   after `data:` and multiline payloads. The size limit applies to one event
   even when several events arrive in the same HTTP chunk.
@@ -83,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Macro expansion rejects missing separators in standalone tool attributes,
   duplicate strategies and unsupported or repeated strategy options.
+- The offline engine benchmarks now construct typed responses directly.
+  Refresh baselines before comparing against earlier JSON-based samples.
 
 - Each successful `ResourceTracker::check` now reserves capacity even for
   non-shell tools. Pair it with `record` or `cancel`. Call `finish_session` only

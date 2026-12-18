@@ -737,6 +737,7 @@ Tests are **inline** (`#[cfg(test)] mod tests { ... }`) co-located with source
 
 | Doc | For |
 | --- | --- |
+| [贡献者架构导读（中文）](docs/core-architecture.zh-CN.md) | Follow one offline test through the ReAct loop, parallel tools, event delivery and session recovery |
 | [beginner-developer-guide.md](docs/beginner-developer-guide.md) | Build your first AI agent in 10 minutes — no prior agent experience needed |
 | [senior-developer-guide.md](docs/senior-developer-guide.md) | In-depth reference for experienced Rust developers — internals, trait implementations, advanced patterns, design decisions |
 | [sandbox-architecture.md](docs/sandbox-architecture.md) | Sandbox architecture — the full security check chain of an LLM tool call |

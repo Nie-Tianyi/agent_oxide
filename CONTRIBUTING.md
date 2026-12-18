@@ -16,6 +16,9 @@ git clone https://github.com/Nie-Tianyi/agent_oxide.git
 cd agent_oxide
 ```
 
+New to the engine? The [contributor walkthrough in Chinese](docs/core-architecture.zh-CN.md)
+traces one test from model dispatch to session recovery without an API key.
+
 ## Common commands
 
 ```bash
@@ -33,9 +36,9 @@ and coverage on every push/PR — make sure these pass locally first.
 
 ## Code conventions
 
-- **Rust 2024 edition** with native `async fn` in traits (RPITIT). Do
-  **not** use the `async-trait` crate. Prefer sync traits for dyn-dispatch;
-  keep async work in dedicated components.
+- **Rust 2024 edition** with native async traits and explicit `Send` bounds
+  on provider futures. Use `#[agent_oxide::async_trait]` for `AgentHook`
+  implementations that override asynchronous callbacks.
 - **Inline tests** — tests live in `#[cfg(test)] mod tests { ... }`
   co-located with the source. No separate `tests/` directories.
 - **No `unsafe`** — the umbrella crate is `#![deny(unsafe_code)]`; keep
@@ -54,10 +57,9 @@ core** (memory, tools, agent loop, hooks) and the **LLM client** layer
 (`LLMClient` trait). The **UI** and **Harness** layers are user-owned, built
 on top of these APIs.
 
-- `src/core/` — the engine layer: provider, deepseek, tools, memory, util,
-  engine (one module per subsystem)
-- `src/extensions/` — optional capabilities: skills, hooks, persistence,
-  subagent, observability, sandbox, agent_kit
+- `src/core/` — engine, hooks, providers, tools, memory, events, persistence,
+  storage backends and observability
+- `src/extensions/` — skills, compact, subagent, sandbox and agent_kit
 - `src/lib.rs` — declares `core`/`extensions` and re-exports every module at
   the crate root, so the public API stays flat (`agent_oxide::provider`,
   `agent_oxide::sandbox`, …) — keep that invariant when adding modules

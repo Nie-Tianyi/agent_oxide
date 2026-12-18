@@ -15,7 +15,7 @@
 //!
 //! - inherent methods: `agent_client()`, `agent_model()`,
 //!   `agent_system_prompt()`, `into_agent(model)`, `into_agent_with(model, config)`
-//! - an `agent_oxide::agent_kit::AgentBlueprint` impl covering the *field* half:
+//! - an `::agent_oxide::agent_kit::AgentBlueprint` impl covering the *field* half:
 //!   system prompt (doc comment), `#[tool]` field registration,
 //!   `#[context(...)]` hooks.
 //!
@@ -226,20 +226,20 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                 let key = LitStr::new(&ident.to_string(), ident.span());
                 match mode {
                     ContextMode::Static => quote! {
-                        __hook.add(agent_oxide::agent_kit::ContextBlock::static_block(
+                        __hook.add(::agent_oxide::agent_kit::ContextBlock::static_block(
                             #key,
                             10,
-                            agent_oxide::agent_kit::serde_json::to_string(&self.#ident).unwrap_or_default(),
+                            ::agent_oxide::agent_kit::serde_json::to_string(&self.#ident).unwrap_or_default(),
                         ));
                     },
                     ContextMode::Dynamic => quote! {
                         {
                             let __snapshot = self.#ident.clone();
-                            __hook.add(agent_oxide::agent_kit::ContextBlock::dynamic_block(
+                            __hook.add(::agent_oxide::agent_kit::ContextBlock::dynamic_block(
                                 #key,
                                 10,
                                 move || {
-                                    agent_oxide::agent_kit::serde_json::to_string(&__snapshot)
+                                    ::agent_oxide::agent_kit::serde_json::to_string(&__snapshot)
                                         .map_err(|e| e.to_string())
                                         .ok()
                                 },
@@ -252,8 +252,8 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 
         let inherent = quote! {
             #[doc(hidden)]
-            fn __agent_context_hook(&self) -> agent_oxide::agent_kit::ContextBlockHook {
-                let mut __hook = agent_oxide::agent_kit::ContextBlockHook::new();
+            fn __agent_context_hook(&self) -> ::agent_oxide::agent_kit::ContextBlockHook {
+                let mut __hook = ::agent_oxide::agent_kit::ContextBlockHook::new();
                 #( #blocks )*
                 __hook
             }
@@ -270,7 +270,7 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
             }
         };
         let trait_impl = quote! {
-            fn blueprint_context_hooks(&self) -> Vec<Box<dyn agent_oxide::agent_kit::engine::AgentHook>> {
+            fn blueprint_context_hooks(&self) -> Vec<Box<dyn ::agent_oxide::agent_kit::engine::AgentHook>> {
                 vec![Box::new(self.__agent_context_hook())]
             }
         };
@@ -280,7 +280,7 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     // ── Inherent methods ─────────────────────────────────────────────────
     let model_expr = match &model {
         Some(f) => quote! { self.#f.clone() },
-        None => quote! { agent_oxide::agent_kit::DEFAULT_MODEL.to_string() },
+        None => quote! { ::agent_oxide::agent_kit::DEFAULT_MODEL.to_string() },
     };
     let doc_lit = LitStr::new(&doc, name.span());
 
@@ -307,25 +307,25 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
             pub fn into_agent(
                 self,
                 model: impl Into<String>,
-            ) -> Result<agent_oxide::agent_kit::engine::Agent<#client_ty>, agent_oxide::agent_kit::engine::AgentError> {
-                self.into_agent_with(model, agent_oxide::agent_kit::BuildConfig::default())
+            ) -> Result<::agent_oxide::agent_kit::engine::Agent<#client_ty>, ::agent_oxide::agent_kit::engine::AgentError> {
+                self.into_agent_with(model, ::agent_oxide::agent_kit::BuildConfig::default())
             }
 
             /// Assemble a `core::engine::Agent` with a custom [`BuildConfig`].
             pub fn into_agent_with(
                 self,
                 model: impl Into<String>,
-                mut config: agent_oxide::agent_kit::BuildConfig,
-            ) -> Result<agent_oxide::agent_kit::engine::Agent<#client_ty>, agent_oxide::agent_kit::engine::AgentError> {
-                let mut __registry = agent_oxide::agent_kit::tools::ToolRegistry::new();
-                agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(&self, &mut __registry);
-                let mut __hooks = agent_oxide::agent_kit::AgentBlueprint::blueprint_context_hooks(&self);
+                mut config: ::agent_oxide::agent_kit::BuildConfig,
+            ) -> Result<::agent_oxide::agent_kit::engine::Agent<#client_ty>, ::agent_oxide::agent_kit::engine::AgentError> {
+                let mut __registry = ::agent_oxide::agent_kit::tools::ToolRegistry::new();
+                ::agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(&self, &mut __registry);
+                let mut __hooks = ::agent_oxide::agent_kit::AgentBlueprint::blueprint_context_hooks(&self);
                 __hooks.extend(config.extra_hooks.drain(..));
-                let __config = agent_oxide::agent_kit::BuildConfig { extra_hooks: __hooks, ..config };
+                let __config = ::agent_oxide::agent_kit::BuildConfig { extra_hooks: __hooks, ..config };
                 let __system_prompt = self.agent_system_prompt();
-                agent_oxide::agent_kit::AgentAssembler::new(self.#client_field, model.into())
+                ::agent_oxide::agent_kit::AgentAssembler::new(self.#client_field, model.into())
                     .system_prompt(__system_prompt)
-                    .tools(move |__reg: &mut agent_oxide::agent_kit::tools::ToolRegistry| {
+                    .tools(move |__reg: &mut ::agent_oxide::agent_kit::tools::ToolRegistry| {
                         for (_, __tool) in __registry.iter() {
                             __reg.register(__tool.clone());
                         }
@@ -346,7 +346,7 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
         quote! {
             fn blueprint_register_field_tools(
                 &self,
-                __registry: &mut agent_oxide::agent_kit::tools::ToolRegistry,
+                __registry: &mut ::agent_oxide::agent_kit::tools::ToolRegistry,
             ) {
                 #(
                     __registry.register(::std::sync::Arc::new(self.#tool_idents.clone()));
@@ -361,7 +361,7 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let blueprint = quote! {
         #[automatically_derived]
-        impl agent_oxide::agent_kit::AgentBlueprint for #name {
+        impl ::agent_oxide::agent_kit::AgentBlueprint for #name {
             fn blueprint_system_prompt(&self) -> String {
                 #doc_lit.to_string()
             }
@@ -375,7 +375,7 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
             // illegal in Rust).
             fn blueprint_register_tools(
                 &self,
-                __registry: &mut agent_oxide::agent_kit::tools::ToolRegistry,
+                __registry: &mut ::agent_oxide::agent_kit::tools::ToolRegistry,
             ) {
                 self.blueprint_register_field_tools(__registry);
                 self.blueprint_register_method_tools(__registry);

@@ -22,10 +22,10 @@
 //!    from the parameter list) and an auto-derived `__AgentArgs_*` struct.
 //!    The original method is preserved so Rust code can still call it.
 //! 2. **Async methods with an empty body → generation methods.** The body
-//!    is replaced with an LLM call via `agent_oxide::agent_kit::run_generation`, and the
+//!    is replaced with an LLM call via `::agent_oxide::agent_kit::run_generation`, and the
 //!    return type is wrapped: `-> T` becomes
-//!    `-> Result<T, agent_oxide::agent_kit::GenerationError>`.
-//! 3. An `agent_oxide::agent_kit::AgentBlueprint` impl covering the *method* half
+//!    `-> Result<T, ::agent_oxide::agent_kit::GenerationError>`.
+//! 3. An `::agent_oxide::agent_kit::AgentBlueprint` impl covering the *method* half
 //!    (tool registration) — the counterpart of the `#[derive(Agent)]`
 //!    field half. The two macros must be used together.
 
@@ -233,7 +233,7 @@ fn expand_impl(impl_block: ItemImpl) -> syn::Result<TokenStream2> {
                 #[doc(hidden)]
                 fn blueprint_register_method_tools(
                     &self,
-                    __registry: &mut agent_oxide::agent_kit::tools::ToolRegistry,
+                    __registry: &mut ::agent_oxide::agent_kit::tools::ToolRegistry,
                 ) {
                     #( #tool_registrations )*
                 }
@@ -274,7 +274,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
             return Err(syn::Error::new_spanned(
                 name,
                 "generation methods must declare a return type \
-                 (the macro wraps it in `Result<T, agent_oxide::agent_kit::GenerationError>`)",
+                 (the macro wraps it in `Result<T, ::agent_oxide::agent_kit::GenerationError>`)",
             ));
         }
     };
@@ -282,7 +282,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
         return Err(syn::Error::new_spanned(
             &ret_ty,
             "declare the plain value type — `#[agent_impl]` wraps it in \
-             `Result<T, agent_oxide::agent_kit::GenerationError>` automatically",
+             `Result<T, ::agent_oxide::agent_kit::GenerationError>` automatically",
         ));
     }
 
@@ -307,7 +307,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
     let (strategy_expr, use_tools) = match &strategy {
         Strategy::Predict { max_retries } => (
             quote! {
-                agent_oxide::agent_kit::Strategy::Predict { max_retries: #max_retries }
+                ::agent_oxide::agent_kit::Strategy::Predict { max_retries: #max_retries }
             },
             false,
         ),
@@ -316,7 +316,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
             max_retries,
         } => (
             quote! {
-                agent_oxide::agent_kit::Strategy::CodeAct {
+                ::agent_oxide::agent_kit::Strategy::CodeAct {
                     max_iterations: #max_iterations,
                     max_retries: #max_retries,
                 }
@@ -327,8 +327,8 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
 
     let registry_stmts = if use_tools {
         quote! {
-            let mut __registry = agent_oxide::agent_kit::tools::ToolRegistry::new();
-            agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(self, &mut __registry);
+            let mut __registry = ::agent_oxide::agent_kit::tools::ToolRegistry::new();
+            ::agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(self, &mut __registry);
         }
     } else {
         TokenStream2::new()
@@ -352,7 +352,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
                 self.agent_context_prompt()
             );
             #registry_stmts
-            agent_oxide::agent_kit::run_generation::<_, #ret_ty>(
+            ::agent_oxide::agent_kit::run_generation::<_, #ret_ty>(
                 self.agent_client(),
                 &self.agent_model(),
                 &__system,
@@ -368,7 +368,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
     // `-> T` becomes `-> Result<T, GenerationError>` (the Rust equivalent
     // of the Python version raising exceptions).
     method.sig.output = syn::parse_quote! {
-        -> Result<#ret_ty, agent_oxide::agent_kit::GenerationError>
+        -> Result<#ret_ty, ::agent_oxide::agent_kit::GenerationError>
     };
 
     method.attrs = strip_helpers(method.attrs);
@@ -412,9 +412,9 @@ fn make_tool_adapter(
     let args_struct = quote! {
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
-            #[derive(agent_oxide::agent_kit::serde::Deserialize, agent_oxide::agent_kit::schemars::JsonSchema)]
-            #[serde(crate = "agent_oxide::agent_kit::serde")]
-            #[schemars(crate = "agent_oxide::agent_kit::schemars")]
+            #[derive(::agent_oxide::agent_kit::serde::Deserialize, ::agent_oxide::agent_kit::schemars::JsonSchema)]
+            #[serde(crate = "::agent_oxide::agent_kit::serde")]
+            #[schemars(crate = "::agent_oxide::agent_kit::schemars")]
             struct #args_struct_name {
                 #( #arg_idents: #arg_tys ),*
             }
@@ -427,7 +427,7 @@ fn make_tool_adapter(
             let __result = match self.agent.#name(#(args.#arg_idents),*) {
                 Ok(__v) => __v,
                 Err(__e) => {
-                    return Err(agent_oxide::agent_kit::tools::ToolError::Execution(__e.to_string()));
+                    return Err(::agent_oxide::agent_kit::tools::ToolError::Execution(__e.to_string()));
                 }
             };
         }
@@ -446,7 +446,7 @@ fn make_tool_adapter(
             agent: ::std::sync::Arc<#struct_ty>,
         }
 
-        impl agent_oxide::agent_kit::tools::Tool for #tool_struct_name {
+        impl ::agent_oxide::agent_kit::tools::Tool for #tool_struct_name {
             fn name(&self) -> &str {
                 #tool_name
             }
@@ -455,27 +455,27 @@ fn make_tool_adapter(
                 #description_lit
             }
 
-            fn parameter_schema(&self) -> agent_oxide::agent_kit::serde_json::Value {
-                static __SCHEMA: ::std::sync::OnceLock<agent_oxide::agent_kit::serde_json::Value> =
+            fn parameter_schema(&self) -> ::agent_oxide::agent_kit::serde_json::Value {
+                static __SCHEMA: ::std::sync::OnceLock<::agent_oxide::agent_kit::serde_json::Value> =
                     ::std::sync::OnceLock::new();
                 __SCHEMA
-                    .get_or_init(|| agent_oxide::agent_kit::tools::generate_schema::<#args_struct_name>())
+                    .get_or_init(|| ::agent_oxide::agent_kit::tools::generate_schema::<#args_struct_name>())
                     .clone()
             }
 
             fn execute_stream(
                 &self,
                 raw_args: &str,
-            ) -> Result<agent_oxide::agent_kit::tools::ProgressStream, agent_oxide::agent_kit::tools::ToolError> {
-                let args: #args_struct_name = agent_oxide::agent_kit::serde_json::from_str(raw_args)
+            ) -> Result<::agent_oxide::agent_kit::tools::ProgressStream, ::agent_oxide::agent_kit::tools::ToolError> {
+                let args: #args_struct_name = ::agent_oxide::agent_kit::serde_json::from_str(raw_args)
                     .map_err(|e| {
-                        agent_oxide::agent_kit::tools::ToolError::InvalidArgs(format!("invalid args: {e}"))
+                        ::agent_oxide::agent_kit::tools::ToolError::InvalidArgs(format!("invalid args: {e}"))
                     })?;
                 #call
-                let __json = agent_oxide::agent_kit::serde_json::to_string(&__result).map_err(|e| {
-                    agent_oxide::agent_kit::tools::ToolError::Execution(format!("serialize result: {e}"))
+                let __json = ::agent_oxide::agent_kit::serde_json::to_string(&__result).map_err(|e| {
+                    ::agent_oxide::agent_kit::tools::ToolError::Execution(format!("serialize result: {e}"))
                 })?;
-                Ok(agent_oxide::agent_kit::tools::ProgressStream::done(__json))
+                Ok(::agent_oxide::agent_kit::tools::ProgressStream::done(__json))
             }
         }
     };

@@ -60,6 +60,10 @@
 
 #![deny(unsafe_code)]
 
+// In-crate tests expand the same absolute paths as downstream macro users.
+#[cfg(test)]
+extern crate self as agent_oxide;
+
 // ── Core modules (engine layer, src/core/) ─────────────────────────────────────
 
 pub mod core;

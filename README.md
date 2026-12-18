@@ -380,10 +380,9 @@ impl EchoTool {
 }
 ```
 
-> **Note:** like all proc-macro crates (serde, tokio), `#[tool]` expands to
-> code referencing `agent_oxide::tools::` and `agent_oxide::serde_json::`
-> paths — so consuming crates need `agent_oxide` as a **direct** dependency
-> (a transitive one is not enough).
+> `#[tool]`, `#[derive(Agent)]` and `#[agent_impl]` expand to absolute paths
+> rooted at `::agent_oxide`. Declare `agent_oxide` as a **direct** dependency
+> under that name, even if a local module shares the name.
 
 ## Architecture
 
@@ -470,7 +469,7 @@ sandbox ───────────── (uses engine + memory + provider
 subagent ──────────── (uses provider + tools + engine + memory + observability + util)
 agent_kit ─────────── (uses provider + tools + engine + memory)
 
-proc macros (agent_oxide-macros) — generate code against `agent_oxide::` paths
+proc macros (agent_oxide-macros) — generate code against `::agent_oxide::` paths
 ```
 
 ### Key patterns
@@ -495,10 +494,8 @@ Generates `Tool` trait impl — the struct must define an inherent
 `execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
 JSON Schema is lazily generated from `ArgsType` via `schemars`.
 
-> Note: the macro expands to `agent_oxide::tools::` /
-> `agent_oxide::serde_json::` paths, so consuming crates need `agent_oxide`
-> as a **direct** dependency (standard proc-macro behaviour, like
-> serde/tokio).
+> Generated tool implementations use `::agent_oxide::tools` and
+> `::agent_oxide::serde_json` from the direct dependency.
 
 #### `AgentHook` trait — 12 lifecycle callbacks
 

@@ -364,7 +364,9 @@ mod tests {
         assert_eq!(out, Mock { value: 3 });
     }
 
-    use crate as agent_oxide;
+    /// A caller's local module must not shadow the crate in generated paths,
+    /// including the serde and schemars attributes on method arguments.
+    mod agent_oxide {}
     use crate::agent_kit::AgentBlueprint;
     use crate::provider::{CompletionResponse, ProviderError, StreamChunk};
     use crate::tools::{Progress, ToolError};

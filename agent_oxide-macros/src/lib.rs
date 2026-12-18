@@ -17,12 +17,12 @@
 //!   *generation methods*: the macro replaces the body with an LLM call,
 //!   mirroring Python's `...` sentinel.
 //!
-//! All generated code references paths through `agent_oxide` (e.g.
-//! `agent_oxide::agent_kit::serde`), so users only need `agent_oxide` (and
-//! `agent-oxide-macros` itself) as a dependency.
+//! Generated code uses absolute paths such as `::agent_oxide::agent_kit::serde`.
+//! Add `agent_oxide` as a direct dependency under that name. It re-exports
+//! these macros, so consuming crates need no separate macro dependency.
 //!
 //! ```ignore
-//! use agent_oxide_macros::{Agent, agent_impl, tool};
+//! use ::agent_oxide::{Agent, DeepSeekClient, agent_impl, tool};
 //!
 //! /// You are an agent specializing in analyzing customer feedback.
 //! #[derive(Agent)]

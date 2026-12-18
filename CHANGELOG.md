@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - DeepSeek streaming accepts LF, CRLF and CR event boundaries, optional spacing
   after `data:` and multiline payloads. The size limit applies to one event
   even when several events arrive in the same HTTP chunk.
+- `#[derive(Agent)]` and `#[agent_impl]` use absolute `::agent_oxide` paths
+  so a local module with that name cannot shadow the framework.
 - Sandbox quotas now reserve capacity during batch approval for every tool.
   Completed attempts count across runs of the same session. Rejections and
   abandoned approvals refund only their own reservations.

@@ -190,33 +190,15 @@ impl Session {
         messages: Vec<Message>,
         policy: BodyPolicy,
     ) -> Result<Self, StoreError> {
-        let origin = match policy {
-            BodyPolicy::Full => HistoryOrigin::Native,
-            BodyPolicy::Mask => HistoryOrigin::Masked,
-        };
-        Self::seeded(store, SessionId::fresh(), messages, origin).await
-    }
-
-    /// Publish context and provenance together, before starting the writer.
-    pub(super) async fn seeded<S: SessionStore>(
-        store: Arc<S>,
-        id: SessionId,
-        messages: Vec<Message>,
-        origin: HistoryOrigin,
-    ) -> Result<Self, StoreError> {
+        let id = SessionId::fresh();
         // Reject missing executors before making a new session discoverable.
         tokio::runtime::Handle::try_current()
             .map_err(|_| StoreError::Invalid("Tokio runtime required"))?;
         let initial: Arc<[_]> = messages.into_iter().map(RecordedMessage::new).collect();
         let memory = Memory::seed(id.clone(), &initial);
-        let policy = if origin == HistoryOrigin::Masked {
-            BodyPolicy::Mask
-        } else {
-            BodyPolicy::Full
-        };
-        let creation = match origin {
-            HistoryOrigin::Native => SessionRecord::SessionCreated(initial),
-            other => SessionRecord::Seeded(other, initial),
+        let creation = match policy {
+            BodyPolicy::Full => SessionRecord::SessionCreated(initial),
+            BodyPolicy::Mask => SessionRecord::Seeded(HistoryOrigin::Masked, initial),
         };
         let first = RecordBatch::new(
             id.clone(),

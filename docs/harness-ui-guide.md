@@ -166,12 +166,9 @@ Validate saved tool state before the handoff. Confirm the new ID to the UI
 after the switch. A failed close must reach the caller even if the new
 session is already installed.
 
-To migrate a trusted snapshot, call `persistence::import_legacy_json` once.
-The returned session owns a writer. Install it or await its close. On
-`StoreError::Exists(id)`, show the existing ID and offer an explicit resume.
-Use `SessionMetadata::origin` to distinguish imported partial histories and
-exclude masked archives from the resume picker. Never infer missing turns
-or usage from the final message list.
+Use `SessionMetadata::origin` to exclude masked archives from the resume picker.
+Run local application commands in the harness and pass their results through
+`before_llm_call` when the next request should include them.
 
 On hard interruption, a UI may never receive `Done`. After the old writer
 has exited, inspect `Trajectory::unfinished_runs()`. If `Session::open`

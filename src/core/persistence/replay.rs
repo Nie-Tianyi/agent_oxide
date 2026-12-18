@@ -145,12 +145,6 @@ impl Trajectory {
                             memory.push_with_id(message.id, (*message.body).clone());
                         }
                     }
-                    EventKind::UserToolRequested(message) if group.is_none() => {
-                        if !ids.insert(message.id) {
-                            return Err(corrupt());
-                        }
-                        group = Some(Group::new(event.run_id, message).ok_or_else(corrupt)?);
-                    }
                     EventKind::ToolIntent { request, call_id } => {
                         let pending = group.as_mut().ok_or_else(corrupt)?;
                         if *request != pending.assistant.id
@@ -205,7 +199,7 @@ impl Trajectory {
                         ..
                     } if group.is_none()
                         && *context_len == memory.len()
-                        && context_version.is_none_or(|v| v == memory.version()) => {}
+                        && *context_version == memory.version() => {}
                     EventKind::Auxiliary(_)
                     | EventKind::StepStarted(_)
                     | EventKind::LlmFailed { .. }

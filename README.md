@@ -336,24 +336,12 @@ directory private. Message bodies are plaintext. Use a single path per
 database without hard-link aliases. Leave lock files in place across restarts.
 Close agents before moving the database and use SQLite-aware backups.
 
-### Legacy snapshots and masked archives
+### Session format and masked archives
 
-Import only trusted v1 JSON snapshots. The following command creates a new
-session from the saved message list and closes its writer.
-
-```sh
-cargo run --example import_legacy -- old.json .agent/sessions
-```
-
-`persistence::import_legacy_json` returns an open session. Its first frame
-contains the original ordered context, file name, save time, SHA-256 of the
-exact input bytes and `history_complete=false`. Inspect `SessionMetadata::origin`
-for provenance. Identical bytes select the same UUID in a store, so a duplicate
-returns `StoreError::Exists(id)`. Editing the JSON, even just whitespace,
-changes the fingerprint. Originals are left untouched. The reader accepts
-regular .json files up to 16 MiB. The encoded seed must also fit the backend's
-batch limit. Markdown, missing history and unrecorded token costs cannot
-be recovered.
+Use `Session::open` for native sessions. Replay requires complete dispatch,
+timing and tool execution records. Old JSON imports and histories containing
+direct user tool requests are unsupported. Applications can run local commands
+under their own policy and submit the results through a context patch.
 
 Use `Session::create_with_policy(store, messages, BodyPolicy::Mask)` for a
 metrics-only archive. The storage copy replaces message bodies, reasoning,
@@ -362,8 +350,7 @@ requests and tools still receive original data. Model and tool names, IDs,
 patch origins, finish metadata and timings remain visible. Keep metadata
 free of secrets. This policy neither encrypts files nor covers external logs.
 `load_trajectory` remains available. Both `Session::open` and
-`restore_memory` reject masked archives. Normal sessions and imports use full
-bodies by default. See the [acceptance report](docs/pr6-acceptance.md).
+`restore_memory` reject masked archives. Normal sessions store full bodies by default.
 
 ## Defining tools
 
@@ -566,8 +553,8 @@ Single `mpsc::unbounded_channel`. Variants:
 | `Cancelled` | User cancelled |
 | `Done` | Sentinel — always last |
 
-`CallOrigin::Llm` vs `CallOrigin::User` distinguishes LLM tool calls from
-user-invoked tool calls.
+The engine emits `CallOrigin::Llm` for tool requests. A harness can use
+`CallOrigin::User` to display its own local commands in the UI.
 
 #### `AgentBuilder` vs `EngineContextBuilder`
 
@@ -633,8 +620,7 @@ tools. A declined request contributes only to requests and rejections.
 usage. Each category tracks missing samples. A failed connection with no
 response has no usage sample. Child summaries travel with the parent tool
 result. Hook authors can use `events::generate_auxiliary` for independent
-model calls awaited inside a hook. Old v1 logs expose one attempt per
-recorded request and no historical timing for unmeasured calls.
+model calls awaited inside a hook.
 
 Add `.observer(Arc::new(TracingObserver))` separately for structured lifecycle
 logs. The application installs the subscriber. The adapter omits message text,

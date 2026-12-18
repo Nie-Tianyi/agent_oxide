@@ -1,15 +1,15 @@
-//! Offline JSONL probe. Each turn commits one 64 KiB tool result through the
+//! Offline JSONL probe. Each turn commits one 64 KiB context edit through the
 //! normal engine. A transparent writer measures every append through sync.
 //! The temporary workspace is discarded on exit, including on early errors.
 use agent_oxide::{
-    Agent, DeepSeekClient,
+    Agent, DeepSeekClient, Message, Role,
     events::{CommitReceipt, SessionId},
     jsonl::{JsonlStore, JsonlWriter},
+    memory::ContextOperation,
     persistence::{
         OpenWriterRequest, ReadWindow, RecordBatch, RecordPage, Session, SessionMetadata,
         SessionPage, SessionQuery, SessionStore, SessionWriter, StoreError,
     },
-    provider::{ToolCall, ToolCallFunction, ToolCallKind},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -83,24 +83,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Agent::builder(DeepSeekClient::new("unused"), "offline")
         .session(session)
         .build()?;
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    drop(receiver);
     let mut previous = file.metadata()?.len();
     let mut sizes = Vec::new();
     let started = Instant::now();
     for index in 0..TURNS {
-        let call = ToolCall {
-            index: 0,
-            id: format!("call-{index:04}"),
-            kind: ToolCallKind::Function,
-            function: ToolCallFunction {
-                name: "fixture".into(),
-                arguments: "{}".into(),
-            },
-        };
-        agent
-            .run_user_tool(call, async { Ok("x".repeat(65536)) }, &sender)
-            .await?;
+        let patch = agent.memory().with_read(|memory| {
+            memory.patch(
+                "profile",
+                vec![ContextOperation::insert(
+                    index,
+                    Message::new(Role::User, "x".repeat(65536)),
+                )],
+            )
+        })??;
+        agent.apply_patch(patch).await?;
         let bytes = file.metadata()?.len();
         sizes.push(bytes - previous);
         previous = bytes;
@@ -112,8 +108,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recovery = started.elapsed();
     let count = restored.memory().len();
     restored.close().await?;
-    if count != 2 * TURNS {
-        return Err("incomplete tool pairs".into());
+    if count != TURNS {
+        return Err("incomplete context edits".into());
     }
     let mut timings = samples.lock().map_err(|_| "measurement lock poisoned")?;
     timings.sort_unstable();

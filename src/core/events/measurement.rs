@@ -3,7 +3,6 @@
 use super::RunId;
 use crate::{
     FinishReason, Usage,
-    engine::CallOrigin,
     provider::{CompletionRequest, CompletionResponse, LLMClient, ProviderError},
 };
 use serde::{Deserialize, Serialize};
@@ -115,8 +114,6 @@ pub enum InterventionOutcome {
 /// Execution metadata paired with the owning assistant ID and call ID.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ToolExecution {
-    /// Source of the request.
-    pub origin: CallOrigin,
     /// Absent if the operation never started.
     pub elapsed: Option<Duration>,
     /// Approvals precede any interactions inside the execution body.

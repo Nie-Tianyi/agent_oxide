@@ -106,7 +106,7 @@ impl<C: LLMClient> Agent<C> {
             }
             .ok_or_else(|| AgentError::Memory("missing retry request".into()))?;
             if self.ctx.delivery.enabled() {
-                let context_version = Some(self.memory().with_read(crate::Memory::version)?);
+                let context_version = self.memory().with_read(crate::Memory::version)?;
                 self.ctx
                     .delivery
                     .publish(
@@ -191,7 +191,7 @@ impl<C: LLMClient> Agent<C> {
                         run_id,
                         EventKind::LlmFailed {
                             step,
-                            failure: Some(report),
+                            failure: report,
                         },
                     )
                     .await?;

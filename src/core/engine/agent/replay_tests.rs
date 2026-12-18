@@ -15,47 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-/// Abandon the caller after external dispatch. No retry, synthetic tool
-/// body or successful terminal can be inferred from a durable intent.
-#[tokio::test]
-async fn interrupted_user_operation_stays_unresolved_on_repeated_open()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        jsonl::JsonlStore,
-        persistence::{Session, StoreError, load_trajectory},
-    };
-    let root = tempfile::tempdir()?;
-    let store = Arc::new(JsonlStore::new(root.path()));
-    let session = Session::create(store.clone()).await?;
-    let id = session.id();
-    let mut agent = Agent::builder(ScriptedStreamClient::new([]), "test")
-        .session(session)
-        .build()?;
-    let (sender, _receiver) = mpsc::unbounded_channel();
-    let call = serde_json::from_value(
-        serde_json::json!({"id":"external","function":{"name":"probe","arguments":"{}"}}),
-    )?;
-    let entered = tokio::sync::Notify::new();
-    let operation = async {
-        entered.notify_one();
-        std::future::pending().await
-    };
-    tokio::select! {
-        ()=entered.notified()=>{},
-        _=agent.run_user_tool(call,operation,&sender)=>return Err("unexpected dispatch result".into()),
-    }
-    agent.close().await?;
-    for _ in 0..2 {
-        assert!(
-            matches!(Session::open(store.clone(),id.clone()).await,Err(StoreError::Pending(calls)) if calls.len()==1 && calls[0].has_intent)
-        );
-    }
-    let history = load_trajectory(store.as_ref(), id).await?;
-    assert_eq!(history.unfinished_runs().len(), 1);
-    assert_eq!(history.events().count(), 3);
-    Ok(())
-}
-
 /// Drop the run at two safe boundaries without giving the engine a
 /// cancellation signal. Neither a summary nor a terminal may be invented.
 #[tokio::test]
@@ -218,7 +177,7 @@ async fn cold_replay_preserves_original_tools_and_every_compacted_request()
                     let prefix = crate::persistence::Trajectory { through, batches }
                         .restore_memory()
                         .unwrap();
-                    assert_eq!(Some(prefix.version()), *context_version);
+                    assert_eq!(prefix.version(), *context_version);
                     assert_eq!(prefix.messages(), requests.lock().unwrap()[dispatch]);
                     dispatch += 1;
                 }

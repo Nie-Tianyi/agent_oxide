@@ -29,7 +29,7 @@ impl<C: LLMClient> Agent<C> {
                     self.session_id(),
                     run_id,
                     EventKind::ToolResult {
-                        execution: Some(execution),
+                        execution,
                         request,
                         status,
                         message: RecordedMessage {
@@ -41,105 +41,6 @@ impl<C: LLMClient> Agent<C> {
                 .await?;
         }
         Ok(id)
-    }
-
-    /// Record a user-authorized application tool at an idle boundary.
-    /// The caller performs policy checks before calling. The operation is polled
-    /// only after its intent is confirmed. An interrupted operation requires
-    /// recovery, so the caller must drain this future before switching sessions.
-    pub async fn run_user_tool(
-        &mut self,
-        call: crate::provider::ToolCall,
-        operation: impl std::future::Future<Output = Result<String, String>> + Send,
-        events: &mpsc::UnboundedSender<AgentEvent>,
-    ) -> Result<(), AgentError> {
-        if call.id.is_empty() || call.function.name.is_empty() {
-            return Err(crate::memory::ContextError::Invalid("missing tool identity").into());
-        }
-        if let Some(session) = &self.ctx.session {
-            session.enter()?;
-        }
-        let run = RunId::fresh();
-        let delivery = &self.ctx.delivery;
-        let session = self.session_id();
-        let id = call.id.clone();
-        let name = call.function.name.clone();
-        let arguments = call.function.arguments.clone();
-        let request = RecordedMessage::new(Message::assistant_with_tools("", vec![call]));
-        if delivery.enabled() {
-            delivery
-                .publish(session, run, EventKind::RunStarted)
-                .await?;
-            delivery
-                .publish(session, run, EventKind::UserToolRequested(request.clone()))
-                .await?;
-            delivery
-                .publish(
-                    session,
-                    run,
-                    EventKind::ToolIntent {
-                        request: request.id,
-                        call_id: id.clone(),
-                    },
-                )
-                .await?;
-        }
-        let _ = events.send(AgentEvent::ToolCall {
-            id: id.clone(),
-            name: name.clone(),
-            arguments,
-            origin: CallOrigin::User,
-        });
-        let started = Instant::now();
-        let result = operation.await;
-        let execution = ToolExecution {
-            origin: CallOrigin::User,
-            elapsed: Some(started.elapsed()),
-            child: None,
-            interventions: Vec::new(),
-        };
-        let (status, output) = match &result {
-            Ok(output) => (ToolStatus::Succeeded, output),
-            Err(error) => (ToolStatus::Failed, error),
-        };
-        let body = Message::tool_result(&id, output);
-        let key = self
-            .save_result(
-                run,
-                delivery.enabled().then_some(request.id),
-                status,
-                execution,
-                &body,
-            )
-            .await?;
-        self.ctx
-            .manager()
-            .commit_tool_group(
-                run,
-                delivery.enabled().then_some(request.id),
-                &request.body,
-                vec![(key, body)],
-            )
-            .await?;
-        if delivery.enabled() {
-            delivery
-                .publish(
-                    session,
-                    run,
-                    EventKind::RunFinished {
-                        succeeded: result.is_ok(),
-                    },
-                )
-                .await?;
-        }
-        if let Some(session) = &self.ctx.session {
-            session.leave();
-        }
-        let _ = events.send(match result {
-            Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
-            Err(error) => AgentEvent::ToolFailure { id, name, error },
-        });
-        Ok(())
     }
 
     /// Sequential approvals precede dispatch. No approved tool starts before
@@ -155,7 +56,6 @@ impl<C: LLMClient> Agent<C> {
         let calls = assistant.tool_calls.as_deref().unwrap_or_default();
         let session = self.session_id().as_str();
         let skipped = ToolExecution {
-            origin: CallOrigin::Llm,
             elapsed: None,
             child: None,
             interventions: Vec::new(),
@@ -437,7 +337,6 @@ async fn execute_guarded(
     // Time inside the task, excluding approval, queueing and join order.
     let started = Instant::now();
     let mut execution = ToolExecution {
-        origin: CallOrigin::Llm,
         elapsed: None,
         child: None,
         interventions: Vec::new(),
@@ -735,7 +634,7 @@ mod tests {
         assert_eq!(live.tool_elapsed, Duration::from_millis(80));
         assert_eq!(live.interventions, 1);
         assert!(history.events().any(|(_, event)| matches!(&event.kind,
-            EventKind::ToolResult {status:ToolStatus::Rejected,execution:Some(report),..}
+            EventKind::ToolResult {status:ToolStatus::Rejected,execution:report,..}
             if report.elapsed.is_none() && report.interventions.len()==1 &&
             report.interventions[0].outcome==crate::events::InterventionOutcome::TimedOut)));
         assert_eq!(

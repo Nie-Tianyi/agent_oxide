@@ -102,7 +102,7 @@ pub enum StoreError {
 pub enum SessionRecord {
     /// Initial ordered context, created atomically with the session.
     SessionCreated(Arc<[RecordedMessage]>),
-    /// Non-native creation with provenance in the same atomic batch.
+    /// Masked archive creation with its policy recorded in the same atomic batch.
     Seeded(super::HistoryOrigin, Arc<[RecordedMessage]>),
     /// Update only the display title.
     Renamed(String),
@@ -142,14 +142,7 @@ impl RecordBatch {
         }
         if matches!(
             records[0],
-            SessionRecord::Seeded(
-                super::HistoryOrigin::Native
-                    | super::HistoryOrigin::LegacyJson {
-                        history_complete: true,
-                        ..
-                    },
-                _
-            )
+            SessionRecord::Seeded(super::HistoryOrigin::Native, _)
         ) {
             return Err(invalid);
         }

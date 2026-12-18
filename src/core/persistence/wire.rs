@@ -30,19 +30,16 @@ enum FactV1 {
     },
     /// Model request descriptor.
     LlmRequested {
-        /// Legacy requests did not expose retries.
-        #[serde(default = "first_attempt")]
+        /// One-based dispatch within this step.
         attempt: NonZeroUsize,
         /// Number of tools advertised to the model.
-        #[serde(default)]
         tool_count: usize,
         /// Requested output token cap.
         max_tokens: Option<u32>,
         /// Requested reasoning effort, if specified.
         reasoning_effort: Option<crate::provider::ReasoningEffort>,
-        /// Committed context at dispatch. Absent in early v1 recordings.
-        #[serde(default)]
-        context_version: Option<u64>,
+        /// Committed context at dispatch.
+        context_version: u64,
         /// Logical step for this dispatch.
         step: usize,
         /// Provider model identifier.
@@ -56,15 +53,15 @@ enum FactV1 {
     LlmFailed {
         /// Logical step for this dispatch.
         step: usize,
-        /// Failure classification when recorded.
-        failure: Option<crate::events::AttemptFailure>,
+        /// Failure classification and timing.
+        failure: crate::events::AttemptFailure,
     },
     /// Hook-owned model usage.
     Auxiliary(crate::events::AuxiliaryCall),
     /// Accepted assistant response.
     LlmCompleted {
         /// Time spent awaiting the model.
-        elapsed: Option<std::time::Duration>,
+        elapsed: std::time::Duration,
         /// Logical step for this dispatch.
         step: usize,
         /// Provider stop reason.
@@ -83,9 +80,9 @@ enum FactV1 {
     },
     /// One attempted or rejected result.
     ToolResult {
-        /// Execution details when available.
-        execution: Option<crate::events::ToolExecution>,
-        /// Parent assistant or user tool request.
+        /// Execution details, including rejected calls.
+        execution: crate::events::ToolExecution,
+        /// Parent assistant request.
         request: MessageId,
         /// Disposition of this call.
         status: ToolStatus,
@@ -98,8 +95,6 @@ enum FactV1 {
     RunCancelled,
     /// Ordered context delta confirmed before publication.
     ContextEdited(Arc<crate::memory::ContextPatch>),
-    /// A direct application invocation, paired with the usual intent and result.
-    UserToolRequested(RecordedMessage),
     /// Run terminal.
     RunFinished {
         /// Whether the invocation returned successfully.
@@ -162,31 +157,26 @@ impl RecordV1 {
         }
     }
 }
-/// Earlier v1 requests correspond to one logical dispatch.
-fn first_attempt() -> NonZeroUsize {
-    NonZeroUsize::MIN
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Decode an early v1 request without guessing extra dispatches. Zero
-    /// attempts are never valid even in a hand-edited record.
+    /// Reject incomplete dispatch metadata instead of inventing a replay prefix.
     #[test]
-    fn legacy_requests_default_to_one_and_zero_is_invalid() -> Result<(), serde_json::Error> {
+    fn request_requires_dispatch_metadata_and_positive_attempt() -> Result<(), serde_json::Error> {
         let mut record = serde_json::json!({"event":"llm_requested","data":{
-            "step":1,"model":"test","context_len":4,"streaming":true
+            "step":1,"model":"test","context_len":4,"streaming":true,
+            "attempt":1,"tool_count":0,"context_version":1
         }});
-        let request = FactV1::deserialize(record.clone())?;
-        assert!(matches!(
-            request,
-            EventKind::LlmRequested {
-                attempt: NonZeroUsize::MIN,
-                context_version: None,
-                ..
+        FactV1::deserialize(record.clone())?;
+        for key in ["attempt", "tool_count", "context_version"] {
+            let mut incomplete = record.clone();
+            if let Some(fields) = incomplete["data"].as_object_mut() {
+                fields.remove(key);
             }
-        ));
+            assert!(FactV1::deserialize(incomplete).is_err(), "{key}");
+        }
         record["data"]["attempt"] = serde_json::json!(0);
         assert!(FactV1::deserialize(record).is_err());
         Ok(())

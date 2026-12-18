@@ -1,6 +1,6 @@
 # Agent Oxide 核心事件、持久化与可观测性重构计划
 
-基于 0.9.0 · 已完成 PR 0–6，见[实测报告](core-events-baseline.md)、[受控上下文编辑](../README.md#versioned-context-edits)与 [JSONL 会话](../README.md#jsonl-sessions)。Loomis 默认使用 JSONL。旧快照保留在原处，可显式导入。见[双仓验收报告](pr6-acceptance.md)。下文 Rust 片段展示拟议接口，省略部分业务类型定义、导入和实现。
+基于 0.9.0 · 已完成 PR 0–6，见[实测报告](core-events-baseline.md)、[受控上下文编辑](../README.md#versioned-context-edits)与 [JSONL 会话](../README.md#jsonl-sessions)。Loomis 默认使用 JSONL。下文 Rust 片段展示拟议接口，省略部分业务类型定义、导入和实现。
 
 本次允许直接变更公开 API。唯一已知下游 Loomis 与 Agent Oxide 在同一轮重构中迁移。每个破坏性改动都要在对应阶段更新两边的调用点和测试，不设兼容期。已有用户会话的保全独立于代码接口迁移。
 
@@ -106,7 +106,7 @@ use agent_oxide::sqlite::SqliteStore;
 | 上下文变化 | Memory 受控变更入口 | 保存初始内容、消息追加、替换、移除和有序上下文版本 |
 | 干预及子任务 | 对应扩展的决策和子运行边界 | 可关联到父调用，父子 Token 不重复计入汇总 |
 
-统一使用 EngineEvent 描述执行事实。AgentEvent 用于 UI 实时展示，按前端实际需求调整载荷，直接更新 Loomis 和 Subagent 的匹配分支。Token 和 Progress 可直接走快速路径。持久化格式带 schema_version，使用明确的转换和版本测试，避免运行时枚举变动直接破坏历史文件。Session 创建、改名、旧数据导入等由 Session 层记录，无需伪造 Engine 调用。
+统一使用 EngineEvent 描述执行事实。AgentEvent 用于 UI 实时展示，按前端实际需求调整载荷，直接更新 Loomis 和 Subagent 的匹配分支。Token 和 Progress 可直接走快速路径。持久化格式带 schema_version，使用明确的转换和版本测试，避免运行时枚举变动直接破坏历史文件。Session 创建、改名等由 Session 层记录，无需伪造 Engine 调用。
 
 ### 3.3 消费与可靠性
 
@@ -375,7 +375,6 @@ let final_answer = combine_run_and_close(run_result, close_result)?;
 上例 `combine_run_and_close` 表示应用层的错误合并策略。长驻应用在多轮调用间复用 Agent，只在切换或退出时关闭。恢复用 `Session::open(Arc::clone(&session_store), session_id).await?`。Session 已带恢复后的 Memory，与另行传入的初始 Memory 冲突时返回配置错误，禁止静默覆盖。高级 Builder 提供从 Session 构造的入口。同步更新 AgentAssembler、结构化生成、示例、测试和 Loomis，验证宏展开路径。
 
 - 新路径接通时直接删除 PersistenceHook、ObservabilityHook、TraceStore、重复的 TraceEvent 和旧快照读写 API。SubagentTool 直接使用子运行观察者，移除 with_trace_store。行为控制型 Hook 继续负责干预。
-- 旧 JSON 通过显式导入到新 ID，保存来源、原文件指纹与 history_complete=false。重复导入可检测，旧文件保持不变。已有 Markdown 不自动解析，也不虚构已丢失的步骤和用量。
 
 ### Loomis 调用点与验收
 
@@ -393,7 +392,7 @@ let final_answer = combine_run_and_close(run_result, close_result)?;
 
 ### 7.1 Loomis 的运行与退出顺序
 
-1. 只有 loomis-core 依赖 Agent Oxide。将涉及存储的 `Runtime::build` 改为异步，由已有异步 main 等待。TUI 通过 Runtime 命令和结果事件办理保存、列出、恢复，避免在同步键盘处理函数里阻塞等待 I/O。同步更新测试入口。建议沿用 Loomis 的 `.loomis/threads` 目录，新会话只写 `<session_id>.jsonl`，旧 JSON 通过显式导入处理，移除 `.loomis/current` 的读写依赖。
+1. 只有 loomis-core 依赖 Agent Oxide。将涉及存储的 `Runtime::build` 改为异步，由已有异步 main 等待。TUI 通过 Runtime 命令和结果事件办理保存、列出、恢复，避免在同步键盘处理函数里阻塞等待 I/O。同步更新测试入口。建议沿用 Loomis 的 `.loomis/threads` 目录，新会话只写 `<session_id>.jsonl`，移除 `.loomis/current` 的读写依赖。
 2. 新请求顶替旧请求、取消、清空和切换先请求协作停止。引擎停止派发新工具，解除正在等待的审批，处理在途工作，提交已知结果与终态。正常路径由引擎独占发送终态和 Done。Loomis 不再在 abort 后无条件补发。超时或 panic 由驱动标明中断并去重，未决工具交给恢复流程。
 3. 用户主动调用的工具与加载 Skill 经统一会话入口记录。异步任务捕获发起时的 Session ID 和运行身份，结果只提交到原会话。若工具组未配对，先排队，在安全边界应用。切换时重建或更新 UiState、Hook 和子任务的只读句柄，旧会话的 Hint、结果和指标不得串入新会话。
 4. 退出时 TUI 清理终端资源，异步主流程等待驱动关闭和 Writer 确认。关闭错误返回给调用方，禁止只发送 Shutdown 就退出进程。重构期同步维护 Loomis 的 AGENTS.md 与 LOOMIS.md。
@@ -410,7 +409,7 @@ let final_answer = combine_run_and_close(run_result, close_result)?;
 | 3 JSONL | core/jsonl、lib.rs | 复用 InRAMStore 的通用契约测试。一个文件完成多轮追加、关闭、跨进程重开。对残行、损坏、并发打开、磁盘写入失败和确认丢失注入故障。Loomis 完成联调准备 |
 | 4 上下文与切换 | memory、compact/mod.rs、skills/skill_hook.rs、agent_kit/context.rs、generation.rs、Loomis | 同一 Run 内多次 Micro 与 Macro 压缩，原始消息可查，重开后的下一次请求上下文逐项一致。关闭压缩也通过。此时才将 Loomis 默认写入切换到 JSONL，同步移除旧快照路径 |
 | 5 观测与日志 | engine 调用边界、observability、subagent/tool.rs | 实测 attempt、Length、并行工具耗时和拒绝。在线与回放指标一致。逐处去除重复业务日志，保留内部诊断 |
-| 6 双仓验收 | Loomis、导入器、示例、README、CHANGELOG、Harness 指南 | 两个工作区分别通过格式、Clippy 和测试，完成 Loomis 端到端验收。确认无旧接口依赖、无双写，标明中断与脱敏限制 |
+| 6 双仓验收 | Loomis、示例、README、CHANGELOG、Harness 指南 | 两个工作区分别通过格式、Clippy 和测试，完成 Loomis 端到端验收。确认无旧接口依赖、无双写，标明中断与脱敏限制 |
 | 7 SQLite | Cargo.toml、core/sqlite、lib.rs、CI 特性矩阵 | 与 JSONL 复用契约套件，同一组事件恢复结果一致。默认依赖树无数据库驱动 |
 | 8 后续后端 | core/postgres、core/mysql、各自 feature 与根导出 | 每个后端单独验证真实事务、并发、迁移、断线后重试和查询性能，按需求发布 |
 

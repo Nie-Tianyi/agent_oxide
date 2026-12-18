@@ -68,7 +68,7 @@ impl MemoryManager<'_> {
                     self.id,
                     run_id,
                     EventKind::LlmCompleted {
-                        elapsed: Some(elapsed),
+                        elapsed,
                         step,
                         reason,
                         usage: usage.clone(),

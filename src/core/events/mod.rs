@@ -155,8 +155,8 @@ pub enum EventKind {
         max_tokens: Option<u32>,
         /// Reasoning setting sent to the provider.
         reasoning_effort: Option<crate::provider::ReasoningEffort>,
-        /// Committed context at dispatch. Absent in early v1 recordings.
-        context_version: Option<u64>,
+        /// Committed context at dispatch.
+        context_version: u64,
         /// One-based logical step.
         step: usize,
         /// Provider model label.
@@ -170,15 +170,15 @@ pub enum EventKind {
     Auxiliary(AuxiliaryCall),
     /// Failure before accepting an assistant message.
     LlmFailed {
-        /// Absent for legacy failures.
-        failure: Option<AttemptFailure>,
+        /// Classification and timing of the failed attempt.
+        failure: AttemptFailure,
         /// Logical step of the failure.
         step: usize,
     },
     /// Accepted response. Tool requests remain pending until their group commits.
     LlmCompleted {
         /// Time through the last stream chunk, excluding backoff and persistence.
-        elapsed: Option<std::time::Duration>,
+        elapsed: std::time::Duration,
         /// Logical step of the response.
         step: usize,
         /// Actual provider finish metadata.
@@ -197,8 +197,8 @@ pub enum EventKind {
     },
     /// One final result, stored once independently of context order.
     ToolResult {
-        /// Actual dispatch and origin. Missing in earlier recordings.
-        execution: Option<ToolExecution>,
+        /// Execution metadata, including approval decisions.
+        execution: ToolExecution,
         /// Assistant request identity.
         request: MessageId,
         /// Distinguishes rejection from attempted execution.
@@ -212,8 +212,6 @@ pub enum EventKind {
     RunCancelled,
     /// Ordered context delta confirmed before publication.
     ContextEdited(Arc<crate::memory::ContextPatch>),
-    /// A direct application invocation, paired with the usual intent and result.
-    UserToolRequested(RecordedMessage),
     /// Finish hooks returned. The execution outcome excludes commit errors.
     RunFinished {
         /// True when the model loop returned a final answer.

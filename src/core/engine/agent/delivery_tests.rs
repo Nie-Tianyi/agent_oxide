@@ -1,7 +1,7 @@
 //! Inject failures at the recorder boundary and verify hook, memory and UI ordering.
 
 use super::test_support::{RecordingTool, ScriptedStreamClient, client, tool_chunk};
-use super::{Agent, AgentError, AgentEvent, CallOrigin};
+use super::{Agent, AgentError, AgentEvent};
 use crate::engine::{AgentHook, EngineContext};
 use crate::events::{EventKind, RecordError};
 use crate::memory::SharedMemory;
@@ -66,76 +66,6 @@ impl EventRecorder for Writer {
             })
         })
     }
-}
-
-/// A failed operation still produces a paired tool response and a failed run.
-#[tokio::test]
-async fn failed_user_tool_reports_failure_and_replays_the_complete_group()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        in_ram::InRAMStore,
-        persistence::{Session, load_trajectory},
-    };
-    let store = Arc::new(InRAMStore::new());
-    let session = Session::create(store.clone()).await?;
-    let id = session.id();
-    let mut agent = Agent::builder(client(), "model").session(session).build()?;
-    let (sender, mut events) = mpsc::unbounded_channel();
-    let call = serde_json::from_value(serde_json::json!({
-        "id":"external","function":{"name":"probe","arguments":"{}"}
-    }))?;
-    agent
-        .run_user_tool(call, async { Err("operation failed".into()) }, &sender)
-        .await?;
-    assert!(matches!(
-        events.try_recv()?,
-        AgentEvent::ToolCall {
-            origin: CallOrigin::User,
-            ..
-        }
-    ));
-    assert!(
-        matches!(events.try_recv()?, AgentEvent::ToolFailure {error, ..} if error == "operation failed")
-    );
-    let snapshot = agent.memory().read()?;
-    assert_eq!(snapshot.len(), 2);
-    agent.close().await?;
-    let history = load_trajectory(store.as_ref(), id).await?;
-    assert!(matches!(
-        history.events().last().map(|(_, event)| &event.kind),
-        Some(EventKind::RunFinished { succeeded: false })
-    ));
-    assert_eq!(history.restore_memory()?.messages(), snapshot.messages());
-    Ok(())
-}
-
-/// Failure on the third commit rejects intent before polling the operation.
-#[tokio::test]
-async fn unconfirmed_user_tool_intent_prevents_dispatch_and_ui_events()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut agent = Agent::builder(client(), "model")
-        .recorder(Arc::new(Writer {
-            log: Log::default(),
-            fail_at: 3,
-        }))
-        .build()?;
-    let (sender, events) = mpsc::unbounded_channel();
-    let call = serde_json::from_value(serde_json::json!({
-        "id":"external","function":{"name":"probe","arguments":"{}"}
-    }))?;
-    let mut dispatched = false;
-    let operation = async {
-        dispatched = true;
-        Ok(String::new())
-    };
-    assert!(matches!(
-        agent.run_user_tool(call, operation, &sender).await,
-        Err(AgentError::Record(_))
-    ));
-    assert!(!dispatched);
-    assert!(events.is_empty());
-    assert!(agent.memory().read()?.is_empty());
-    Ok(())
 }
 
 /// Fault injection on the edit itself must prevent provider dispatch,

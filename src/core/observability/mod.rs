@@ -62,8 +62,6 @@ pub struct RunSnapshot {
     pub interventions: usize,
     /// Requested tools before policy decisions.
     pub tool_requests: usize,
-    /// Direct user invocations within tool requests.
-    pub user_tool_requests: usize,
     /// Actual tool executions, excluding rejections and skipped dispatches.
     pub tool_calls: usize,
     /// Failed executions.
@@ -140,20 +138,20 @@ impl RunSnapshot {
                     self.retries += 1;
                 }
             }
-            LlmFailed { failure, .. } => {
-                if let Some(report) = failure {
-                    self.llm_elapsed += report.elapsed;
-                    if report.stage == FailureStage::Cancelled {
-                        // A trailing chunk may already have supplied billable usage.
-                        if report.usage.is_some() {
-                            self.direct.record(report.usage.as_ref());
-                        }
-                        return;
-                    }
-                    // An unopened request produces no response sample.
-                    if report.stage != FailureStage::Request {
+            LlmFailed {
+                failure: report, ..
+            } => {
+                self.llm_elapsed += report.elapsed;
+                if report.stage == FailureStage::Cancelled {
+                    // A trailing chunk may already have supplied billable usage.
+                    if report.usage.is_some() {
                         self.direct.record(report.usage.as_ref());
                     }
+                    return;
+                }
+                // An unopened request produces no response sample.
+                if report.stage != FailureStage::Request {
+                    self.direct.record(report.usage.as_ref());
                 }
                 self.llm_errors += 1;
             }
@@ -164,7 +162,7 @@ impl RunSnapshot {
                 message,
                 ..
             } => {
-                self.llm_elapsed += elapsed.unwrap_or_default();
+                self.llm_elapsed += *elapsed;
                 self.length_stops += usize::from(*reason == crate::FinishReason::Length);
                 self.direct.record(usage.as_ref());
                 self.tool_requests += message.body.tool_calls.as_ref().map_or(0, Vec::len);
@@ -175,32 +173,23 @@ impl RunSnapshot {
                     self.auxiliary.record(sample.usage.as_ref());
                 }
             }
-            UserToolRequested(_) => {
-                self.tool_requests += 1;
-                self.user_tool_requests += 1;
-            }
             ToolResult {
                 status, execution, ..
             } => {
-                self.interventions += execution
-                    .as_ref()
-                    .map_or(0, |execution| execution.interventions.len());
+                self.interventions += execution.interventions.len();
                 if *status == ToolStatus::Rejected {
                     self.tool_rejections += 1;
                     return;
                 }
-                if let Some(execution) = execution {
-                    let Some(elapsed) = execution.elapsed else {
-                        return;
-                    };
-                    self.tool_elapsed += elapsed;
-                    if let Some(child) = &execution.child {
-                        self.child_runs += 1;
-                        self.child_errors += usize::from(!child.succeeded);
-                        self.children.merge(child.tokens);
-                    }
+                let Some(elapsed) = execution.elapsed else {
+                    return;
+                };
+                self.tool_elapsed += elapsed;
+                if let Some(child) = &execution.child {
+                    self.child_runs += 1;
+                    self.child_errors += usize::from(!child.succeeded);
+                    self.children.merge(child.tokens);
                 }
-                // Older recordings had no elapsed field.
                 self.tool_calls += 1;
                 self.tool_errors += usize::from(*status == ToolStatus::Failed);
             }

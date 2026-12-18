@@ -83,7 +83,7 @@ pub enum AgentError {
 pub enum CallOrigin {
     /// The LLM decided to invoke a tool.
     Llm,
-    /// The user initiated this directly (e.g. `!git status` in a TUI).
+    /// Reserved for harness-generated UI events such as local shell commands.
     User,
 }
 

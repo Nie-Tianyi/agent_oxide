@@ -24,8 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional `persistence-sqlite` feature with `SqliteStore`, transactional
   session replay, cross-process writer locks and exact batch retries.
 
-- Explicit v1 JSON migration via `import_legacy_json` with SHA-256 duplicate
-  detection and partial-history provenance. See the `import_legacy` example.
 - `Session::create_with_policy` supports masked archives for evaluation.
   Masked archives are readable as events and cannot resume a conversation.
   The `session_profile` example measures synchronized appends and recovery.
@@ -73,8 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Use `Memory::messages()` and `AgentHook::before_llm_call` for versioned edits.
   Queue hints with their originating session ID. Agent Kit accepts sessions.
 - Session replay now preserves pre-compaction bodies and records context
-  versions, user tool requests and ordered edits. Exhaustive event matches
-  must handle `ContextEdited` and `UserToolRequested`.
+  versions and ordered edits through `ContextEdited`.
+- **Breaking** Removed `Agent::run_user_tool`, its events and metrics, and
+  the old JSON importer. Replay now requires dispatch metadata, failure
+  reports, model timings and tool execution details. Imported sessions and
+  histories containing direct user tool requests cannot be reopened.
 - **Breaking** Removed `PersistenceHook` and the legacy JSON and Markdown
   snapshot APIs. Use `Session` with `JsonlStore` for file-backed history.
   Existing snapshot files are left untouched.

@@ -30,7 +30,7 @@
 
 mod archive;
 mod contract;
-pub use archive::{BodyPolicy, HistoryOrigin, import_legacy_json};
+pub use archive::{BodyPolicy, HistoryOrigin};
 mod replay;
 mod session;
 pub(crate) mod wire;

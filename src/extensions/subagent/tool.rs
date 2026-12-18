@@ -663,7 +663,7 @@ mod tests {
             snapshot,
             RunSnapshot::from_events(history.events().map(|(_, event)| event))
         );
-        assert!(history.events().any(|(_,event)|matches!(&event.kind,EventKind::ToolResult{execution:Some(execution),message,..}
+        assert!(history.events().any(|(_,event)|matches!(&event.kind,EventKind::ToolResult{execution,message,..}
             if execution.child.as_ref().is_some_and(|child|child.run_id!=event.run_id) && message.body.tool_call_id.as_deref()==Some("parent-call"))));
         assert!(
             !history

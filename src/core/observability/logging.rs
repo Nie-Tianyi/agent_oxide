@@ -57,12 +57,12 @@ impl EventObserver for TracingObserver {
                 );
             }
             LlmFailed { step, failure } => {
-                let report = failure.as_ref();
+                let report = failure;
                 tracing::warn!(
                     step,
-                    stage = ?report.map(|report| report.stage),
-                    elapsed = ?report.map(|report| report.elapsed),
-                    backoff = ?report.and_then(|report| report.backoff),
+                    stage = ?report.stage,
+                    elapsed = ?report.elapsed,
+                    backoff = ?report.backoff,
                     "model attempt ended"
                 )
             }
@@ -76,22 +76,18 @@ impl EventObserver for TracingObserver {
                 execution,
                 message,
             } => {
-                let report = execution.as_ref();
                 let call_id = message.body.tool_call_id.as_deref();
-                if let Some(report) = report {
-                    for decision in &report.interventions {
-                        tracing::debug!(
-                            %request, call_id, request_id = decision.request_id,
-                            outcome = ?decision.outcome, elapsed = ?decision.elapsed,
-                            "intervention finished"
-                        );
-                    }
+                for decision in &execution.interventions {
+                    tracing::debug!(
+                        %request, call_id, request_id = decision.request_id,
+                        outcome = ?decision.outcome, elapsed = ?decision.elapsed,
+                        "intervention finished"
+                    );
                 }
                 tracing::info!(
                     %request, call_id, ?status,
-                    origin = ?report.map(|item| item.origin),
-                    elapsed = ?report.and_then(|item| item.elapsed),
-                    child_run = ?report.and_then(|item| item.child.as_ref()).map(|child| child.run_id),
+                    elapsed = ?execution.elapsed,
+                    child_run = ?execution.child.as_ref().map(|child| child.run_id),
                     "tool result"
                 )
             }
@@ -101,9 +97,6 @@ impl EventObserver for TracingObserver {
                 "context edited"
             ),
             ToolGroupCommitted(request) => tracing::debug!(%request,"tool group committed"),
-            UserToolRequested(message) => {
-                tracing::debug!(request=%message.id,"user tool requested")
-            }
             Input { hint, message } => {
                 tracing::debug!(hint, bytes = message.body.content.len(), "input accepted")
             }

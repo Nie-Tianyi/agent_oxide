@@ -1,172 +1,186 @@
-//! Per-session resource quota tracking.
+//! In-memory quotas shared by sandbox hooks across runs.
 //!
-//! Tracks cumulative operation counts and concurrent shell invocations
-//! so we can reject tool calls when quotas are exhausted.
+//! Approval reserves capacity before dispatch. A terminal callback commits the
+//! attempt or refunds the reservation. Each transition takes one short lock.
 
 use super::config::SandboxConfig;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-/// Tracks resource consumption per session.
-///
-/// Shared between hooks and tools via `Arc<ResourceTracker>`.
+/// Counts completed and pending calls independently for each session ID.
 pub struct ResourceTracker {
-    sessions: RwLock<HashMap<String, SessionStats>>,
+    /// The same lock protects admission and all counters, including across hooks.
+    sessions: Mutex<HashMap<String, SessionStats>>,
+    /// Maximum completed plus pending operations per session.
     max_total_operations: usize,
+    /// Maximum outstanding shell approvals per session.
     max_concurrent_shells: usize,
 }
 
+/// Reservations count towards the total immediately and are refundable until committed.
+#[derive(Default)]
 struct SessionStats {
-    total_operations: AtomicUsize,
-    active_shells: AtomicUsize,
+    /// Successes and failures from this session's current and previous runs.
+    completed: usize,
+    /// Shell reservations also occupy concurrent execution slots.
+    pending_shells: usize,
+    /// Other tools only consume the total operation budget.
+    pending_other: usize,
+}
+
+impl SessionStats {
+    /// Select the reservation counter shared by calls of this kind.
+    fn pending(&mut self, tool_name: &str) -> &mut usize {
+        if tool_name == "shell" {
+            &mut self.pending_shells
+        } else {
+            &mut self.pending_other
+        }
+    }
+
+    /// Release one reservation. Direct callers may also record an unreserved
+    /// operation, so an empty counter must never wrap around.
+    fn release(&mut self, tool_name: &str) {
+        let pending = self.pending(tool_name);
+        *pending = pending.saturating_sub(1);
+    }
 }
 
 impl ResourceTracker {
+    /// Start with no sessions. A zero limit denies all calls subject to that limit.
     pub fn new(config: &SandboxConfig) -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             max_total_operations: config.quotas.max_total_operations,
             max_concurrent_shells: config.quotas.max_concurrent_shells,
         }
     }
 
-    /// Check quotas before an operation. Returns `Ok(())` if within limits.
+    /// Reserve one operation and, for shell calls, one concurrent shell slot.
+    /// Pair each success with exactly one [`record`](Self::record) or
+    /// [`cancel`](Self::cancel). Prefer [`acquire_slot`](Self::acquire_slot)
+    /// when approval can fail or be abandoned.
     ///
-    /// For shell tools, prefer [`acquire_shell_slot`](Self::acquire_shell_slot) —
-    /// the RAII guard keeps the counter convergent when the call is later
-    /// rejected by a different hook or the tool panics.
+    /// # Errors
+    /// Returns the exhausted limit without reserving anything if either check fails.
     pub fn check(&self, session_id: &str, tool_name: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let stats = sessions.entry(session_id.to_string()).or_default();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stats = sessions.entry(session_id.to_owned()).or_default();
 
-        let current_total = stats.total_operations.load(Ordering::Relaxed);
-        if current_total >= self.max_total_operations {
-            tracing::warn!(
-                session_id,
-                tool = tool_name,
-                metric = "total_operations",
-                limit = self.max_total_operations,
-                current = current_total,
-                "Resource quota exceeded: total operations"
-            );
+        // All approvals in a batch can arrive before the first completion.
+        let used = stats
+            .completed
+            .saturating_add(stats.pending_shells)
+            .saturating_add(stats.pending_other);
+        if used >= self.max_total_operations {
             return Err(format!(
                 "session quota exceeded: {} total operations",
                 self.max_total_operations
             ));
         }
-
-        if tool_name == "shell" {
-            let current = stats.active_shells.load(Ordering::Relaxed);
-            if current >= self.max_concurrent_shells {
-                tracing::warn!(
-                    session_id,
-                    tool = tool_name,
-                    metric = "concurrent_shells",
-                    limit = self.max_concurrent_shells,
-                    current,
-                    "Resource quota exceeded: concurrent shells"
-                );
-                return Err(format!(
-                    "too many concurrent shells (max {})",
-                    self.max_concurrent_shells
-                ));
-            }
-            stats.active_shells.fetch_add(1, Ordering::Relaxed);
+        if tool_name == "shell" && stats.pending_shells >= self.max_concurrent_shells {
+            return Err(format!(
+                "too many concurrent shells (max {})",
+                self.max_concurrent_shells
+            ));
         }
-
-        tracing::debug!(session_id, tool = tool_name, "Resource quota check passed");
+        *stats.pending(tool_name) += 1;
         Ok(())
     }
 
-    /// Check quotas and reserve a concurrent-shell slot for a shell
-    /// tool call.
+    /// Reserve capacity until the caller commits or drops the returned guard.
     ///
-    /// The returned [`ShellSlot`] must be released with
-    /// [`commit`](ShellSlot::commit) (records a completed operation) —
-    /// **dropping it without committing cancels the reservation**.  This
-    /// guarantees the `active_shells` counter converges on every path:
-    /// execution, tool failure, rejection by any hook, or a panicking
-    /// tool task.
-    pub fn acquire_shell_slot(self: &Arc<Self>, session_id: &str) -> Result<ShellSlot, String> {
-        self.check(session_id, "shell")?;
-        Ok(ShellSlot {
-            session_id: session_id.to_string(),
+    /// # Errors
+    /// Propagates the exhausted quota from [`check`](Self::check).
+    pub fn acquire_slot(
+        self: &Arc<Self>,
+        session_id: &str,
+        tool_name: &str,
+    ) -> Result<OperationSlot, String> {
+        self.check(session_id, tool_name)?;
+        Ok(OperationSlot {
+            session_id: session_id.to_owned(),
+            tool_name: tool_name.to_owned(),
             tracker: Arc::clone(self),
             committed: false,
         })
     }
 
-    /// Drop all per-session counters for `session_id` (run finished).
-    /// Idempotent — unknown sessions are a no-op.
+    /// Reserve both quotas for a shell call. Dropping the guard refunds both.
+    ///
+    /// # Errors
+    /// Returns the exhausted session or shell limit.
+    pub fn acquire_shell_slot(self: &Arc<Self>, session_id: &str) -> Result<ShellSlot, String> {
+        self.acquire_slot(session_id, "shell")
+    }
+
+    /// Forget a retired session after all its runs and guards have drained.
+    /// Reusing the ID then starts a fresh budget. Unknown IDs are harmless.
     pub fn finish_session(&self, session_id: &str) {
-        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         sessions.remove(session_id);
     }
 
-    /// Cancel a previously-checked operation — decrements the concurrent
-    /// counter without recording a completed operation.  Call this when a
-    /// tool passes `check()` but is subsequently rejected (e.g. by
-    /// ShellFilter or user denial in `before_tool_call`).
+    /// Refund one approval without counting an attempt. Unknown sessions are ignored.
     pub fn cancel(&self, session_id: &str, tool_name: &str) {
-        if tool_name != "shell" {
-            return;
-        }
-        let sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(stats) = sessions.get(session_id) {
-            stats.active_shells.fetch_sub(1, Ordering::Relaxed);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(stats) = sessions.get_mut(session_id) {
+            stats.release(tool_name);
         }
     }
 
-    /// Record that an operation completed (must be paired with `check`).
+    /// Convert a reservation to a completed attempt, including tool failures.
+    /// A direct record without a prior check still counts towards future limits.
     pub fn record(&self, session_id: &str, tool_name: &str) {
-        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        // Use entry().or_default() so missing sessions are created rather
-        // than silently ignored — ensures counters always converge.
-        let stats = sessions.entry(session_id.to_string()).or_default();
-        stats.total_operations.fetch_add(1, Ordering::Relaxed);
-        if tool_name == "shell" {
-            stats.active_shells.fetch_sub(1, Ordering::Relaxed);
-        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stats = sessions.entry(session_id.to_owned()).or_default();
+        stats.release(tool_name);
+        stats.completed = stats.completed.saturating_add(1);
     }
 }
 
-impl Default for SessionStats {
-    fn default() -> Self {
-        Self {
-            total_operations: AtomicUsize::new(0),
-            active_shells: AtomicUsize::new(0),
-        }
-    }
-}
-
-// ── ShellSlot ────────────────────────────────────────────────────────────────
-
-/// RAII reservation of a concurrent-shell slot.
-///
-/// Returned by [`ResourceTracker::acquire_shell_slot`].  [`commit`](Self::commit)
-/// records the operation as completed; dropping without committing
-/// cancels the reservation.
-pub struct ShellSlot {
+/// A refundable reservation from [`ResourceTracker::acquire_slot`].
+/// Dropping an uncommitted guard releases all capacity reserved for this call.
+#[must_use = "dropping the slot immediately refunds the reservation"]
+pub struct OperationSlot {
+    /// Session whose budget covers this call.
     session_id: String,
+    /// Selects the counter reserved by the original check.
+    tool_name: String,
+    /// Keeps accounting alive through the terminal callback.
     tracker: Arc<ResourceTracker>,
+    /// Prevents a second refund during drop after a commit.
     committed: bool,
 }
 
-impl ShellSlot {
-    /// Record the operation as completed — counts against the session
-    /// quota and releases the concurrent-shell slot.
+/// Existing shell callers use the same reservation lifecycle as other tools.
+pub type ShellSlot = OperationSlot;
+
+impl OperationSlot {
+    /// Count the completed attempt once and release any concurrent shell slot.
     pub fn commit(mut self) {
+        self.tracker.record(&self.session_id, &self.tool_name);
         self.committed = true;
-        self.tracker.record(&self.session_id, "shell");
     }
 }
 
-impl Drop for ShellSlot {
+impl Drop for OperationSlot {
+    /// Refund rejected or abandoned approvals, including unwinding paths.
     fn drop(&mut self) {
         if !self.committed {
-            self.tracker.cancel(&self.session_id, "shell");
+            self.tracker.cancel(&self.session_id, &self.tool_name);
         }
     }
 }
@@ -200,7 +214,7 @@ mod tests {
         let tracker = make_tracker_with_limits(1, 10);
         // check() passes — no operations recorded yet.
         assert!(tracker.check("s1", "read").is_ok());
-        // record() increments the counter.
+        // Recording converts the reservation into a completed attempt.
         tracker.record("s1", "read");
         // Now the next check should fail because total >= max (1).
         let err = tracker.check("s1", "write").unwrap_err();
@@ -235,12 +249,35 @@ mod tests {
         assert!(tracker.check("s1", "shell").is_ok());
     }
 
+    /// Refunding a read restores capacity for a different tool kind.
     #[test]
-    fn test_cancel_non_shell_noop() {
-        let tracker = make_tracker();
-        // Cancelling a non-shell tool should not panic.
-        tracker.check("s1", "read").unwrap();
+    fn cancelled_read_refunds_the_last_operation() -> Result<(), String> {
+        let tracker = make_tracker_with_limits(1, 1);
+        tracker.check("s1", "read")?;
+        assert!(tracker.check("s1", "shell").is_err());
         tracker.cancel("s1", "read");
+        tracker.check("s1", "shell")
+    }
+
+    /// Concurrent hooks must not each claim the last slot. Thread results
+    /// retain the guards until both contenders have finished checking.
+    #[test]
+    fn concurrent_approvals_share_one_remaining_slot() -> Result<(), String> {
+        let tracker = Arc::new(make_tracker_with_limits(1, 1));
+        let (read, shell) = std::thread::scope(|scope| {
+            let read = scope.spawn(|| tracker.acquire_slot("s", "read"));
+            let shell = scope.spawn(|| tracker.acquire_shell_slot("s"));
+            (read.join(), shell.join())
+        });
+        let read = read.map_err(|_| "read approval panicked")?;
+        let shell = shell.map_err(|_| "shell approval panicked")?;
+        assert_ne!(read.is_ok(), shell.is_ok());
+
+        // The winning guard refunds the budget when the batch is abandoned.
+        drop((read, shell));
+        tracker.acquire_shell_slot("s")?.commit();
+        assert!(tracker.acquire_slot("s", "read").is_err());
+        Ok(())
     }
 
     #[test]
@@ -279,14 +316,14 @@ mod tests {
         assert!(err.contains("quota exceeded"), "got: {err}");
     }
 
+    /// A zero limit denies even the first read in an empty session.
     #[test]
-    fn test_total_operations_only_after_record() {
-        // check() alone doesn't increment the total counter.
-        // A new session starts at 0, so max=0 means the first check
-        // sees total_operations (0) >= max_operations (0) — rejected.
+    fn zero_budget_rejects_the_first_operation() {
         let tracker = make_tracker_with_limits(0, 10);
-        let err = tracker.check("s1", "read").unwrap_err();
-        assert!(err.contains("quota exceeded"), "got: {err}");
+        assert!(matches!(
+            tracker.check("s1", "read"),
+            Err(reason) if reason.contains("quota exceeded")
+        ));
     }
 
     // ── ShellSlot RAII ────────────────────────────────────────────

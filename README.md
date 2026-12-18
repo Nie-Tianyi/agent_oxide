@@ -595,7 +595,14 @@ are composed into the in-library `ShellTool` / `ShellRunner` — register
 Config: `SandboxConfig::load(path)` — path provided by the caller; safe
 defaults if the file is missing. Shell output is capped at **100 KB**
 (enforced at read time). Default audit log path: `.agent/audit.jsonl`
-(relative to workspace root).
+(relative to workspace root). The sandbox logs decisions and status codes
+without command text, tool arguments, results or denial reasons.
+
+`SandboxHook` reserves one operation per approval, including calls in the
+same batch. A shared `ResourceTracker` counts successful and failed calls
+across runs by session ID in memory. Rejected and abandoned reservations
+are refunded. Call `finish_session` on the tracker after retiring a session
+if the tracker outlives it.
 
 #### Run metrics and structured tracing
 

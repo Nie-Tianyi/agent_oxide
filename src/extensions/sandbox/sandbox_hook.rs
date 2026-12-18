@@ -1,21 +1,9 @@
-//! [`SandboxHook`] — unified security hook that replaces
-//! `DangerousCommandApprovalHook`.
+//! Sandbox approvals and per-session tool reservations.
 //!
-//! # Architecture
-//!
-//! ```text
-//! shell command arrives in before_tool_call
-//!   │
-//!   ├─ ResourceTracker::check → quota exceeded? → reject
-//!   ├─ ShellFilter::classify
-//!   │   ├─ Blocked  → reject immediately (no prompt)
-//!   │   ├─ AutoApproved → allow (no prompt)
-//!   │   └─ RequiresApproval → TUI prompt (navigable options)
-//!   └─ AuditLogger records every decision
-//! ```
-//!
-//! Non-shell tools pass through without checks (their sandboxing is
-//! handled by [`crate::sandbox::WorkspaceFs`]).
+//! Each call reserves quota before shell policy or user intervention. Rejections
+//! refund the guard locally or through a later hook's rejection callback.
+//! Run boundaries drain only abandoned reservations for the affected session.
+//! Audit records carry decisions and statuses, never tool inputs or outputs.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,10 +15,11 @@ use crate::memory::SharedMemory;
 use crate::provider::ToolCall;
 use tokio::sync::mpsc;
 
-use super::audit_logger::{AuditEntry, AuditLogger};
-use super::resource_tracker::{ResourceTracker, ShellSlot};
+use super::audit_logger::AuditLogger;
+use super::resource_tracker::{OperationSlot, ResourceTracker};
 use super::shell_filter::{CommandVerdict, ShellFilter};
 
+/// Applies operation limits to every tool and approval policy to shell commands.
 pub struct SandboxHook {
     /// Sends agent events to the TUI (intervention requests, etc.).
     agent_tx: OnceLock<mpsc::UnboundedSender<AgentEvent>>,
@@ -43,13 +32,8 @@ pub struct SandboxHook {
     resource_tracker: Arc<ResourceTracker>,
     /// Append-only audit log.
     audit_logger: Arc<AuditLogger>,
-    /// Reserved concurrent-shell slots parked in `before_tool_call`,
-    /// keyed by tool-call id.  Released by exactly one terminal callback
-    /// — `after_tool_call` / `on_tool_failed` (commit) or
-    /// `on_tool_rejected` / run start / run finish (cancel) — so the
-    /// quota counter converges even when another hook rejects the call
-    /// or the tool task panics.
-    pending_slots: Mutex<HashMap<String, ShellSlot>>,
+    /// Session ID then call ID. Different sessions may reuse provider call IDs.
+    pending_slots: Mutex<HashMap<String, HashMap<String, OperationSlot>>>,
 }
 
 impl SandboxHook {
@@ -77,19 +61,42 @@ impl SandboxHook {
         let _ = self.agent_tx.set(tx);
     }
 
-    /// Prompt the user and block until they respond.
+    /// Remove one approval before committing or dropping it outside the map lock.
+    fn take_slot(&self, session_id: &str, call_id: &str) -> Option<OperationSlot> {
+        let mut sessions = self
+            .pending_slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        sessions.get_mut(session_id)?.remove(call_id)
+    }
+
+    /// Release outstanding guards for a single run. Drop them after unlocking
+    /// so the tracker lock is never nested inside the pending map lock.
+    fn release_pending(&self, session_id: &str) {
+        let abandoned = self
+            .pending_slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(session_id);
+        drop(abandoned);
+    }
+
+    /// Charge a success or failure once. Missing approvals cannot safely be
+    /// reconstructed from a terminal callback.
+    fn commit_slot(&self, session_id: &str, call_id: &str) {
+        if let Some(slot) = self.take_slot(session_id, call_id) {
+            slot.commit();
+        } else {
+            tracing::warn!(session_id, "tool completed without a pending reservation");
+        }
+    }
+
+    /// Prompt the user and block until they respond. A custom denial reason
+    /// reaches the model but stays out of the sandbox audit log.
     ///
-    /// Options: `Approve` / `Deny` / `Deny with reason…`.  The third
-    /// option's free-form text is the user's denial reason — it is
-    /// recorded in the audit trail and returned to the model, and is
-    /// **never** treated as approval.  (The tool layer cannot substitute
-    /// a command typed here for the original tool call, so the only
-    /// fail-closed interpretation of custom input is a denial.)
-    fn request_user_approval(
-        &self,
-        _tool_call: &ToolCall,
-        command: &str,
-    ) -> Result<(), AgentError> {
+    /// # Errors
+    /// Denies execution on rejection, timeout, or a disconnected UI.
+    fn request_user_approval(&self, command: &str) -> Result<(), AgentError> {
         let agent_tx = self
             .agent_tx
             .get()
@@ -114,7 +121,7 @@ impl SandboxHook {
                 Some(2) => {
                     // "Deny with reason…" — the custom text is the
                     // reason, capped so a huge paste cannot flood the
-                    // context or the audit log.
+                    // context.
                     let text = resp.custom_text.as_deref().unwrap_or("");
                     let reason = text.trim();
                     let reason = if reason.is_empty() {
@@ -170,266 +177,97 @@ impl SandboxHook {
 
 #[crate::async_trait]
 impl AgentHook for SandboxHook {
+    /// Hold a local guard during the approval prompt. Any early return refunds
+    /// it without holding either accounting lock while waiting for the user.
     fn before_tool_call(&self, session_id: &str, tool_call: &ToolCall) -> Result<(), AgentError> {
-        // ── Resource quota check (all tools) ────────────────────────
-        // Shell calls reserve a concurrent-shell slot (RAII guard)
-        // instead of the bare check() — the slot is parked keyed by
-        // tool-call id and released by a terminal callback no matter
-        // how the call ends.  Non-shell tools only check the total
-        // operations quota.
-        if tool_call.function.name == "shell" {
-            match self.resource_tracker.acquire_shell_slot(session_id) {
-                Ok(slot) => {
-                    let mut slots = self.pending_slots.lock().unwrap_or_else(|e| e.into_inner());
-                    slots.insert(tool_call.id.clone(), slot);
+        let tool = tool_call.function.name.as_str();
+        let slot = self
+            .resource_tracker
+            .acquire_slot(session_id, tool)
+            .map_err(|reason| {
+                self.audit_logger.record(session_id, tool, "quota_exceeded");
+                AgentError::ToolRejected {
+                    name: tool.to_owned(),
+                    reason,
                 }
-                Err(reason) => {
-                    tracing::warn!(
-                        session_id,
-                        tool = %tool_call.function.name,
-                        reason = %reason,
-                        "Tool call rejected: resource quota exceeded"
-                    );
+            })?;
+
+        if tool == "shell" {
+            let command = Self::parse_command(&tool_call.function.arguments);
+            let verdict = match self.shell_filter.classify(&command) {
+                CommandVerdict::Blocked { reason } => {
+                    self.audit_logger.record(session_id, tool, "blocked");
                     return Err(AgentError::ToolRejected {
-                        name: tool_call.function.name.clone(),
-                        reason,
+                        name: tool.to_owned(),
+                        reason: format!("Blocked by sandbox: {reason}"),
                     });
                 }
-            }
-        } else if let Err(reason) = self
-            .resource_tracker
-            .check(session_id, &tool_call.function.name)
-        {
-            tracing::warn!(
-                session_id,
-                tool = %tool_call.function.name,
-                reason = %reason,
-                "Tool call rejected: resource quota exceeded"
-            );
+                CommandVerdict::AutoApproved => "auto_approved",
+                CommandVerdict::RequiresApproval => {
+                    if let Err(error) = self.request_user_approval(&command) {
+                        self.audit_logger.record(session_id, tool, "user_denied");
+                        return Err(error);
+                    }
+                    "user_approved"
+                }
+            };
+            self.audit_logger.record(session_id, tool, verdict);
+        }
+
+        // The engine validates unique IDs per batch. Never overwrite a live
+        // guard if a direct caller violates that contract.
+        let mut sessions = self
+            .pending_slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let calls = sessions.entry(session_id.to_owned()).or_default();
+        let std::collections::hash_map::Entry::Vacant(entry) = calls.entry(tool_call.id.clone())
+        else {
             return Err(AgentError::ToolRejected {
-                name: tool_call.function.name.clone(),
-                reason,
+                name: tool.to_owned(),
+                reason: "duplicate pending tool call ID".into(),
             });
-        }
-
-        // ── Shell-specific checks ────────────────────────────────────
-        if tool_call.function.name != "shell" {
-            return Ok(());
-        }
-
-        let command = Self::parse_command(&tool_call.function.arguments);
-
-        match self.shell_filter.classify(&command) {
-            CommandVerdict::Blocked { reason } => {
-                // Log the block and reject immediately — no prompt.
-                self.audit_logger.log(AuditEntry {
-                    timestamp: crate::util::iso8601_now(),
-                    session_id: session_id.to_string(),
-                    tool: "shell".into(),
-                    command: command.clone(),
-                    verdict: "blocked".into(),
-                    outcome: reason.clone(),
-                });
-                // Release the reserved slot — dropping it cancels the
-                // reservation made at the top of before_tool_call.
-                if let Ok(mut slots) = self.pending_slots.lock() {
-                    slots.remove(&tool_call.id);
-                }
-                Err(AgentError::ToolRejected {
-                    name: "shell".into(),
-                    reason: format!("Blocked by sandbox: {reason}"),
-                })
-            }
-
-            CommandVerdict::AutoApproved => {
-                // Log and allow — no prompt.
-                self.audit_logger.log(AuditEntry {
-                    timestamp: crate::util::iso8601_now(),
-                    session_id: session_id.to_string(),
-                    tool: "shell".into(),
-                    command: command.clone(),
-                    verdict: "auto_approved".into(),
-                    outcome: "allowed".into(),
-                });
-                Ok(())
-            }
-
-            CommandVerdict::RequiresApproval => {
-                // Prompt the user.
-                match self.request_user_approval(tool_call, &command) {
-                    Ok(()) => {
-                        self.audit_logger.log(AuditEntry {
-                            timestamp: crate::util::iso8601_now(),
-                            session_id: session_id.to_string(),
-                            tool: "shell".into(),
-                            command,
-                            verdict: "user_approved".into(),
-                            outcome: "allowed".into(),
-                        });
-                        Ok(())
-                    }
-                    Err(e) => {
-                        // Release the reserved slot — dropping it cancels
-                        // the reservation made at the top of
-                        // before_tool_call.
-                        if let Ok(mut slots) = self.pending_slots.lock() {
-                            slots.remove(&tool_call.id);
-                        }
-                        // The denial reason (including a custom reason
-                        // typed via "Deny with reason…") belongs in the
-                        // audit trail.
-                        let reason_text = e.to_string();
-                        let boundary = crate::util::floor_char_boundary(
-                            &reason_text,
-                            reason_text.len().min(200),
-                        );
-                        self.audit_logger.log(AuditEntry {
-                            timestamp: crate::util::iso8601_now(),
-                            session_id: session_id.to_string(),
-                            tool: "shell".into(),
-                            command,
-                            verdict: "user_denied".into(),
-                            outcome: reason_text[..boundary].to_string(),
-                        });
-                        Err(e)
-                    }
-                }
-            }
-        }
+        };
+        entry.insert(slot);
+        Ok(())
     }
 
-    fn after_tool_call(&self, session_id: &str, tool_call: &ToolCall, observation: &str) {
-        // Release the reserved slot / record the completed operation.
-        // Shell calls commit their slot; non-shell tools just record.
-        if tool_call.function.name == "shell" {
-            if let Ok(mut slots) = self.pending_slots.lock()
-                && let Some(slot) = slots.remove(&tool_call.id)
-            {
-                slot.commit();
-            } else {
-                tracing::warn!(
-                    tool_call_id = %tool_call.id,
-                    "shell completed without a pending slot"
-                );
-            }
-        } else {
-            self.resource_tracker
-                .record(session_id, &tool_call.function.name);
-        }
-        // Also log non-shell operations so the audit trail is complete.
-        // (Shell operations are already logged inline in before_tool_call.)
-        if tool_call.function.name != "shell" {
-            self.audit_logger.log(AuditEntry {
-                timestamp: crate::util::iso8601_now(),
-                session_id: session_id.to_string(),
-                tool: tool_call.function.name.clone(),
-                command: tool_call.function.arguments.clone(),
-                verdict: "allowed".into(),
-                outcome: if observation.len() > 100 {
-                    let boundary = crate::util::floor_char_boundary(observation, 100);
-                    format!("{}...", &observation[..boundary])
-                } else {
-                    observation.to_string()
-                },
-            });
-        }
+    /// Charge a completed call without recording the observation body.
+    fn after_tool_call(&self, session_id: &str, tool_call: &ToolCall, _observation: &str) {
+        self.commit_slot(session_id, &tool_call.id);
+        self.audit_logger
+            .record(session_id, &tool_call.function.name, "allowed");
     }
 
-    async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {
-        // A previous run may have been cancelled — cancellation aborts
-        // the agent task and bypasses hooks, so any slots it reserved
-        // are still parked here.  Release them so the quota counters
-        // converge before the new run starts.
-        if let Ok(mut slots) = self.pending_slots.lock()
-            && !slots.is_empty()
-        {
-            tracing::debug!(
-                count = slots.len(),
-                "releasing stale shell slots from a previous run"
-            );
-            slots.clear();
-        }
+    /// Recover reservations if a previous run was dropped before its finish hook.
+    async fn on_run_start(&self, session_id: &str, _user_input: &str, _memory: &SharedMemory) {
+        self.release_pending(session_id);
     }
 
+    /// Refund unpaired approvals and retain completed operations across runs.
     async fn on_run_finish(&self, session_id: &str, outcome: &RunOutcome, _memory: &SharedMemory) {
-        // Backstop: release any slots that never reached a terminal
-        // callback (e.g. a tool task panicked mid-execution, or an
-        // external hook rejected the call before our notification ran).
-        if let Ok(mut slots) = self.pending_slots.lock()
-            && !slots.is_empty()
-        {
-            tracing::warn!(
-                count = slots.len(),
-                "releasing uncommitted shell slots at run finish"
-            );
-            slots.clear();
-        }
-        self.resource_tracker.finish_session(session_id);
-
+        self.release_pending(session_id);
         let verdict = match outcome {
             RunOutcome::Success { .. } => "success",
             RunOutcome::Error { .. } => "error",
             RunOutcome::Cancelled => "cancelled",
         };
-        self.audit_logger.log(AuditEntry {
-            timestamp: crate::util::iso8601_now(),
-            session_id: session_id.to_string(),
-            tool: "__run_finish__".into(),
-            command: String::new(),
-            verdict: verdict.into(),
-            outcome: format!("run outcome: {verdict}"),
-        });
+        self.audit_logger
+            .record(session_id, "__run_finish__", verdict);
     }
 
-    fn on_tool_rejected(&self, session_id: &str, tool_call: &ToolCall, error: &str) {
-        // A later hook rejected this call after our before_tool_call
-        // reserved a slot.  Dropping the slot cancels the reservation —
-        // without this, two rejections would permanently exhaust
-        // max_concurrent_shells for the session.
-        if let Ok(mut slots) = self.pending_slots.lock()
-            && let Some(slot) = slots.remove(&tool_call.id)
-        {
-            drop(slot);
-        }
-        // Record the rejection in the audit trail (the rejecting hook
-        // audits its own decision; this entry records that the sandbox
-        // released its reservation).
-        let boundary = crate::util::floor_char_boundary(error, error.len().min(200));
-        self.audit_logger.log(AuditEntry {
-            timestamp: crate::util::iso8601_now(),
-            session_id: session_id.to_string(),
-            tool: tool_call.function.name.clone(),
-            command: tool_call.function.arguments.clone(),
-            verdict: "hook_rejected".into(),
-            outcome: error[..boundary].to_string(),
-        });
+    /// A subsequent hook vetoed this call before execution. Refund its approval.
+    fn on_tool_rejected(&self, session_id: &str, tool_call: &ToolCall, _error: &str) {
+        drop(self.take_slot(session_id, &tool_call.id));
+        self.audit_logger
+            .record(session_id, &tool_call.function.name, "hook_rejected");
     }
 
-    fn on_tool_failed(&self, session_id: &str, tool_call: &ToolCall, error: &str) {
-        // Release the reserved slot / record the failed operation.
-        if tool_call.function.name == "shell" {
-            if let Ok(mut slots) = self.pending_slots.lock()
-                && let Some(slot) = slots.remove(&tool_call.id)
-            {
-                slot.commit();
-            }
-        } else {
-            self.resource_tracker
-                .record(session_id, &tool_call.function.name);
-        }
-        self.audit_logger.log(AuditEntry {
-            timestamp: crate::util::iso8601_now(),
-            session_id: session_id.to_string(),
-            tool: tool_call.function.name.clone(),
-            command: tool_call.function.arguments.clone(),
-            verdict: "tool_failed".into(),
-            outcome: if error.len() > 100 {
-                let boundary = crate::util::floor_char_boundary(error, 100);
-                format!("{}...", &error[..boundary])
-            } else {
-                error.to_string()
-            },
-        });
+    /// Failed attempts count towards the limit. Error bodies can contain credentials.
+    fn on_tool_failed(&self, session_id: &str, tool_call: &ToolCall, _error: &str) {
+        self.commit_slot(session_id, &tool_call.id);
+        self.audit_logger
+            .record(session_id, &tool_call.function.name, "tool_failed");
     }
 }
 
@@ -471,51 +309,52 @@ mod tests {
     // and the hook's rendezvous channel unblocks.  Exercises the real
     // intervention path, not a mocked one.
 
-    /// Wire a fresh hook + event channel + router, answer the prompt
-    /// with `response`, and return the approval outcome.
-    fn run_approval_case(response: InterventionResponse) -> Result<(), AgentError> {
-        let tmp = tempfile::tempdir().unwrap();
-        let config = SandboxConfig::default();
-        let hook = SandboxHook::new(
-            ShellFilter::from_config(&config),
-            Arc::new(ResourceTracker::new(&config)),
-            Arc::new(AuditLogger::new(&config, tmp.path())),
-            Arc::new(ResponseRouter::new()),
-        );
+    /// Answer a real prompt and verify that only the decision reaches the audit log.
+    /// Return the model-facing error on denial, including any custom reason.
+    fn run_approval_case(response: InterventionResponse) -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 1);
         let router = Arc::clone(&hook.response_router);
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         hook.set_agent_tx(tx);
 
+        // A real router response releases the synchronous approval wait.
         let responder = std::thread::spawn(move || {
-            let ev = rx
-                .blocking_recv()
-                .expect("expected InterventionRequired event");
-            let AgentEvent::InterventionRequired(req) = ev else {
-                panic!("expected InterventionRequired, got {ev:?}");
+            let Some(AgentEvent::InterventionRequired(request)) = rx.blocking_recv() else {
+                panic!("expected an intervention request");
             };
             assert_eq!(
-                req.options,
+                request.options,
                 ["Approve", "Deny", "Deny with reason…"],
                 "option labels drive the TUI rendering"
             );
             assert!(
-                router.route(&req.request_id, response),
+                router.route(&request.request_id, response),
                 "router must deliver the response"
             );
         });
 
-        let tool_call = ToolCall {
-            index: 0,
-            id: "call_1".into(),
-            kind: ToolCallKind::Function,
-            function: ToolCallFunction {
-                name: "shell".into(),
-                arguments: r#"{"command": "echo hi"}"#.into(),
-            },
+        let mut call = shell_tool_call("prompt");
+        call.function.arguments = r#"{"command":"curl private-command"}"#.into();
+        let result = hook.before_tool_call("s", &call);
+        responder
+            .join()
+            .map_err(|_| "approval responder panicked")?;
+
+        let recent = hook.audit_logger.recent(1);
+        let [decision] = recent.as_slice() else {
+            return Err("missing approval audit entry".into());
         };
-        let result = hook.request_user_approval(&tool_call, "echo hi");
-        responder.join().unwrap();
-        result
+        assert!(decision.command.is_empty());
+        if result.is_ok() {
+            assert_eq!(decision.verdict, "user_approved");
+            assert_eq!(decision.outcome, "allowed");
+        } else {
+            assert_eq!(decision.verdict, "user_denied");
+            assert_eq!(decision.outcome, "rejected");
+        }
+        result?;
+        Ok(())
     }
 
     #[test]
@@ -577,12 +416,12 @@ mod tests {
 
     // ── Slot lifecycle pairing ─────────────────────────────────────
 
-    /// Hook wired with a 1-slot shell quota — a leaked reservation
-    /// makes the very next shell call fail with "too many concurrent
-    /// shells" (the pre-fix failure mode).
-    fn make_tight_hook(tmp: &tempfile::TempDir) -> SandboxHook {
+    /// Limit concurrent shells to one so a leaked slot blocks the next command.
+    /// The operation budget can be smaller than a single model response.
+    fn limited_hook(tmp: &tempfile::TempDir, max_operations: usize) -> SandboxHook {
         let mut config = SandboxConfig::default();
         config.quotas.max_concurrent_shells = 1;
+        config.quotas.max_total_operations = max_operations;
         SandboxHook::new(
             ShellFilter::from_config(&config),
             Arc::new(ResourceTracker::new(&config)),
@@ -591,6 +430,7 @@ mod tests {
         )
     }
 
+    /// An auto-approved call that exercises quota checks without starting a process.
     fn shell_tool_call(id: &str) -> ToolCall {
         ToolCall {
             index: 0,
@@ -603,14 +443,171 @@ mod tests {
         }
     }
 
+    /// A non-shell call with a distinctive payload for privacy assertions.
+    fn read_call(id: &str) -> ToolCall {
+        let mut call = shell_tool_call(id);
+        call.function.name = "read".into();
+        call.function.arguments = r#"{"path":"private-argument"}"#.into();
+        call
+    }
+
+    /// Run callbacks only need a fresh, empty memory handle.
     fn make_memory() -> SharedMemory {
         SharedMemory::default()
+    }
+
+    /// Mirror engine preflight, where every approval precedes the first result.
+    #[test]
+    fn mixed_batch_reserves_total_quota_and_refunds_rejections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 2);
+        let read = read_call("read");
+        let shell = shell_tool_call("shell");
+        let extra = read_call("extra");
+
+        hook.before_tool_call("s", &read)?;
+        hook.before_tool_call("s", &shell)?;
+        assert!(matches!(
+            hook.before_tool_call("s", &extra),
+            Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
+        ));
+        // A later hook rejects the read, so its replacement can use the last slot.
+        hook.on_tool_rejected("s", &read, "policy");
+        hook.before_tool_call("s", &extra)?;
+        hook.on_tool_failed("s", &shell, "failed");
+        hook.after_tool_call("s", &extra, "ok");
+        assert!(hook.before_tool_call("s", &read).is_err());
+        Ok(())
+    }
+
+    /// Each terminal callback frees the concurrent shell slot immediately.
+    /// Only an approved attempt spends one of the three session operations.
+    #[test]
+    fn shell_terminals_release_concurrency_without_refunding_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 3);
+        let first = shell_tool_call("first");
+        let second = shell_tool_call("second");
+        let third = shell_tool_call("third");
+
+        hook.before_tool_call("s", &first)?;
+        // A concurrent denial must not consume the second operation.
+        assert!(matches!(
+            hook.before_tool_call("s", &second),
+            Err(AgentError::ToolRejected { reason, .. }) if reason.contains("concurrent shells")
+        ));
+        hook.after_tool_call("s", &first, "ok");
+        hook.before_tool_call("s", &second)?;
+        hook.on_tool_failed("s", &second, "failed");
+        hook.before_tool_call("s", &third)?;
+        hook.after_tool_call("s", &third, "ok");
+        assert!(matches!(
+            hook.before_tool_call("s", &read_call("fourth")),
+            Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
+        ));
+        Ok(())
+    }
+
+    /// Run boundaries release unpaired calls while retaining successful and failed attempts.
+    #[tokio::test]
+    async fn session_budget_survives_runs_until_explicit_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 2);
+        let memory = make_memory();
+        let read = read_call("read");
+        let shell = shell_tool_call("shell");
+
+        hook.before_tool_call("s", &read)?;
+        hook.on_tool_failed("s", &read, "failed");
+        hook.before_tool_call("s", &shell)?;
+        // Cancellation leaves the shell without a terminal callback.
+        hook.on_run_finish("s", &RunOutcome::Cancelled, &memory)
+            .await;
+        hook.on_run_start("s", "retry", &memory).await;
+        hook.before_tool_call("s", &shell)?;
+        hook.after_tool_call("s", &shell, "ok");
+        hook.on_run_finish(
+            "s",
+            &RunOutcome::Success {
+                answer: "done".into(),
+            },
+            &memory,
+        )
+        .await;
+        hook.on_run_start("s", "again", &memory).await;
+        assert!(hook.before_tool_call("s", &read).is_err());
+        hook.before_tool_call("other", &read)?;
+        hook.after_tool_call("other", &read, "ok");
+        hook.resource_tracker.finish_session("s");
+        hook.before_tool_call("s", &read)?;
+        Ok(())
+    }
+
+    /// Simulate an abandoned run alongside a live session reusing the same call ID.
+    #[tokio::test]
+    async fn run_cleanup_only_refunds_its_own_session() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 1);
+        let call = shell_tool_call("shared");
+        hook.before_tool_call("live", &call)?;
+        hook.before_tool_call("abandoned", &call)?;
+        hook.on_run_start("abandoned", "retry", &make_memory())
+            .await;
+        hook.before_tool_call("abandoned", &call)?;
+        assert!(
+            hook.before_tool_call("live", &shell_tool_call("extra"))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Both the UI ring and JSONL file must exclude raw content on every terminal path.
+    #[test]
+    fn audit_stores_decisions_without_tool_payloads() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 10);
+        let read = read_call("read");
+        let mut shell = shell_tool_call("shell");
+        shell.function.arguments = r#"{"command":"echo private-command"}"#.into();
+
+        hook.before_tool_call("s", &shell)?;
+        hook.after_tool_call("s", &shell, "private-shell-output");
+        hook.before_tool_call("s", &read)?;
+        hook.after_tool_call("s", &read, "private-output");
+        hook.before_tool_call("s", &read)?;
+        hook.on_tool_failed("s", &read, "private-error");
+        hook.before_tool_call("s", &read)?;
+        hook.on_tool_rejected("s", &read, "private-rejection");
+        shell.function.arguments = r#"{"command":"sudo private-blocked"}"#.into();
+        assert!(hook.before_tool_call("s", &shell).is_err());
+
+        let recent = hook.audit_logger.recent(20);
+        let log_path = workspace
+            .path()
+            .join(SandboxConfig::default().audit.log_file);
+        let persisted = std::fs::read_to_string(log_path)?;
+        assert_eq!(persisted.lines().count(), recent.len());
+        for verdict in [
+            "auto_approved",
+            "allowed",
+            "tool_failed",
+            "hook_rejected",
+            "blocked",
+        ] {
+            assert!(recent.iter().any(|entry| entry.verdict == verdict));
+        }
+        assert!(!serde_json::to_string(&recent)?.contains("private-"));
+        assert!(!persisted.contains("private-"));
+        Ok(())
     }
 
     #[tokio::test]
     async fn test_rejection_by_later_hook_releases_slot() {
         let tmp = tempfile::tempdir().unwrap();
-        let hook = make_tight_hook(&tmp);
+        let hook = limited_hook(&tmp, 1);
 
         // The shell passes the sandbox checks (echo is auto-approved)
         // and reserves the only slot.
@@ -626,7 +623,7 @@ mod tests {
         // The slot is free again.
         hook.before_tool_call("s", &shell_tool_call("call_2"))
             .unwrap();
-        // Run finish releases the second slot and resets the session.
+        // Run finish releases the second uncommitted slot.
         hook.on_run_finish(
             "s",
             &RunOutcome::Success {
@@ -642,7 +639,7 @@ mod tests {
     #[test]
     fn test_own_denial_releases_slot() {
         let tmp = tempfile::tempdir().unwrap();
-        let hook = make_tight_hook(&tmp);
+        let hook = limited_hook(&tmp, 1);
 
         // `curl` requires approval; without an agent channel the prompt
         // fails → denial path → the reserved slot must be released.
@@ -665,7 +662,7 @@ mod tests {
     #[tokio::test]
     async fn test_run_finish_drains_stale_slots() {
         let tmp = tempfile::tempdir().unwrap();
-        let hook = make_tight_hook(&tmp);
+        let hook = limited_hook(&tmp, 1);
 
         // Simulate the panic path: the slot is parked but no terminal
         // callback ever fires.
@@ -682,7 +679,7 @@ mod tests {
         )
         .await;
 
-        // A new run starts with a clean quota.
+        // The abandoned approval did not consume the operation budget.
         hook.before_tool_call("s", &shell_tool_call("call_2"))
             .unwrap();
     }

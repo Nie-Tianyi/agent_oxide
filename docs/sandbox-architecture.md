@@ -15,7 +15,8 @@ This document describes the complete security-check chain that an LLM tool call 
 See [tool approval and dispatch](../src/core/engine/agent/tools.rs).
 ![Agent Loop permission-check flow](./assets/sandbox.png)
 
-The only hook currently registered is `SandboxHook`.
+Register `SandboxHook` on the agent to enforce quotas and audit decisions.
+The engine approves a whole batch before dispatching any of its tools.
 
 ---
 
@@ -24,6 +25,24 @@ The only hook currently registered is `SandboxHook`.
 Code: [`src/extensions/sandbox/sandbox_hook.rs`](../src/extensions/sandbox/sandbox_hook.rs)
 
 ![before_tool_call tool-call permission check](./assets/pre-hook.png)
+
+### Session quotas
+
+Every approval reserves one operation under the tracker's lock. Shell calls
+also reserve a concurrent shell slot in the same check. The lock is released
+before a user prompt. Both completed and pending calls count against
+`max_total_operations`, so later approvals in a batch see earlier reservations.
+
+The success and failure callbacks commit an attempt. A policy denial or a
+later hook's veto refunds the reservation. Run start and finish release any
+abandoned reservations for that session alone. Completed attempts stay charged
+across runs, including when switching away from a session and back.
+
+Counters live in the shared `ResourceTracker` and are not persisted. Keep the
+same tracker to retain the budget. After draining and retiring a session, call
+`ResourceTracker::finish_session` to forget its counters. Direct users of
+`check` must pair every successful check with `record` or `cancel`. The
+`acquire_slot` guard refunds the reservation automatically unless committed.
 
 ### ShellFilter classification priority
 
@@ -84,7 +103,12 @@ ShellTool.execute_stream
 
 ## Step 3: SandboxHook::after_tool_call()
 
-![Recording the review result](./assets/auditlogger.png)
+The sandbox audit file and UI history contain the timestamp, session ID,
+tool name, decision and a fixed outcome code. The legacy `command` field
+is empty. Even direct `AuditLogger::log` calls discard supplied commands
+and outcomes. Keep identifiers and verdict codes free of sensitive data.
+This policy applies to new sandbox audit records only. Session transcripts
+and intervention prompts have separate data handling.
 
 Code:
 
@@ -104,7 +128,7 @@ A tool call initiated by the LLM must pass **all** of the following checks befor
 | 3 | `ShellFilter` | Command in the strict allowlist | Blocked immediately |
 | 4 | `ShellFilter` | Command matches a deny_pattern | Blocked immediately |
 | 4b | `ShellFilter` | Command contains unquoted chaining operators (`&&`/`\|\|`/`\|`/`&`/`;`/`` ` ``/`$(…)`) | TUI prompt (never auto-approved) |
-| 5 | `ShellFilter` | Command requires user confirmation | TUI prompt — options `Approve` / `Deny` / `Deny with reason…`; custom text is a **denial reason** (audited + returned to the model), never an approval |
+| 5 | `ShellFilter` | Command requires user confirmation | TUI prompt with `Approve`, `Deny` or `Deny with reason…`. The model receives the denial reason. The audit log records only the decision. |
 | 6 | `WorkspaceFs::resolve` | Path does not escape the workspace | InvalidArgs |
 | 7 | `WorkspaceFs::resolve` | TOCTOU re-check | PathEscapesWorkspace |
 | 8 | `WorkspaceFs::read` | File size ≤ max_read_bytes | FileTooLarge |
@@ -143,7 +167,7 @@ patterns = ["rm -rf\\s+(/|~)", "sudo\\s+", "shutdown", ...]
 
 3. **Defense in depth** — ShellFilter runs once in the hook layer (`before_tool_call`) and once in the ShellTool layer (`execute`), acting as backups for each other. The tool-layer pass defaults to `ToolApprovalMode::BlockOnly` (only `Blocked` verdicts are refused — the hook already prompted for `RequiresApproval` commands); deployments that register `ShellTool` **without** `SandboxHook` must use `ToolApprovalMode::DenyUnapproved`, which also refuses `RequiresApproval` commands.
 
-4. **Full-chain auditing** — from classification → decision → execution → result, every step is recorded to `.agent/audit.jsonl` for later traceability.
+4. **Metadata-only auditing** — the default `.agent/audit.jsonl` file records decisions and terminal statuses without tool payloads.
 
 5. **Non-blocking execution** — `Tool::execute` and `AgentHook::before_tool_call` are synchronous, but `ShellTool` runs the command on a background thread and streams progress over a channel (same pattern as `SubagentTool`) — the tokio worker driving the tool loop stays free, and `InProgress` events reach the TUI live. `ShellRunner::run` itself is a blocking, synchronous API for callers who want direct use (e.g. user `!command` execution).
 

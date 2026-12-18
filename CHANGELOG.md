@@ -14,11 +14,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Sandbox quotas now reserve capacity during batch approval for every tool.
+  Completed attempts count across runs of the same session. Rejections and
+  abandoned approvals refund only their own reservations.
 - A failed hint queue binding leaves unclaimed memory available for retry.
 - Readers obtained from an incoming session now follow the live agent context
   across session switches, including when the previous writer fails to close.
 
+### Security
+
+- Sandbox audit files and UI history now discard commands, arguments, tool
+  output, errors and denial text. Existing files are unchanged. The legacy
+  `command` field stays empty and `outcome` contains only a status code.
+
 ### Added
+
+- `ResourceTracker::acquire_slot` reserves a session operation for any tool.
+  Commit the guard after success or failure and drop it on rejection.
 
 - `Agent::spawn()` and `spawn_with_events()` return a cloneable `AgentHandle`.
   Use `UserCommand::Run(text)` for both new turns and follow-ups during a turn.
@@ -53,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an optional recorder with asynchronous commit acknowledgements.
 
 ### Changed
+
+- Each successful `ResourceTracker::check` now reserves capacity even for
+  non-shell tools. Pair it with `record` or `cancel`. Call `finish_session` only
+  when retiring a drained session from a shared tracker.
 
 - **Breaking** Migrate `AgentHook::on_llm_start` and `context_patch` into
   `before_llm_call(session_id, memory)`. Return `Ok(None)` for observation.

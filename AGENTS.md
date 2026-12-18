@@ -2,6 +2,10 @@
 
 This file provides guidance to Codex (claude.ai/code) when working with code in this repository.
 
+## 代码修改前的沟通
+
+**在用户没有完全搞懂之前不要动代码。**
+
 ## Git commit messages — 必须遵守
 
 **不要在提交信息里加任何 co-author / 署名行。**
@@ -67,15 +71,14 @@ LLM generations, typed returns = structured output — down to the core
   Schema via `schemars`.
 - **`AgentHook`** ([src/core/engine/hooks.rs](src/core/engine/hooks.rs)): 12
   lifecycle callbacks, all default no-ops, run in registration order.
-  Naming convention: `on_<event>` = pure notification; `before_<action>` =
-  can intervene (return `Err` to block); `after_<action>` = observe only.
-  The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
-  Each model-start notification is followed by that hook’s async `context_patch`.
-  The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
-- **`AgentEvent` stream**: single `mpsc::unbounded_channel` from
-  `run_with_events`; `CallOrigin::Llm` vs `CallOrigin::User` distinguishes
-  LLM-initiated from user-invoked tool calls; `Done` is always the last
-  event.
+  Notifications use `on_<event>`. Tool approval uses `before_tool_call`.
+  The engine awaits `on_run_start`, `before_llm_call`, `after_llm_call`
+  and `on_run_finish`. Release lock guards before awaiting I/O.
+- **`AgentEvent` stream**: `Done` ends one run. Use `Agent::spawn` and
+  `AgentHandle::send(UserCommand::Run(text))` for managed conversations.
+  Reuse the receiver across runs and await `handle.shutdown()` on exit.
+  Direct callers can still use `run` and `run_with_events`.
+  `CallOrigin::Llm` and `CallOrigin::User` distinguish tool call sources.
 - **`ResponseRouter`**: maps `request_id` → `SyncSender<InterventionResponse>`
   so multiple hooks/components can each request user intervention; the
   consuming app routes responses back through the router.
@@ -100,9 +103,9 @@ LLM generations, typed returns = structured output — down to the core
   an exclusive OS lock. Share its store for reads during a run. Drain runs
   before switching sessions and await shutdown before exiting.
   Seed initial messages via Session::create_with_messages and await Agent::close.
-  SharedMemory::read returns immutable snapshots. Use Memory::patch or
+  SharedMemory::read returns a copy. Use with_read for short queries. Use Memory::patch or
   Memory::system_patch for edits. Use Agent::apply_patch at idle boundaries
-  and AgentHook::context_patch during runs. Keep tool groups intact.
+  and return patches from before_llm_call or after_llm_call during runs. Keep tool groups intact.
 
 ### Extensions ([src/extensions/](src/extensions/))
 

@@ -275,7 +275,7 @@ async fn jsonl_replays_a_tool_group_after_cold_open() {
         .unwrap();
     assert_eq!(agent.run("hi").await.unwrap(), "done");
     assert!(executed.load(Ordering::SeqCst));
-    let before = agent.memory().read().unwrap().clone();
+    let before = agent.memory().read().unwrap();
     agent.close().await.unwrap();
     let session = Session::open(store(), id).await.unwrap();
     assert_eq!(session.memory().messages(), before.messages());
@@ -328,7 +328,7 @@ async fn session_reopens_with_original_context_and_continues_without_duplicate_p
             .unwrap();
         assert_eq!(agent.run("hi").await.unwrap(), "end");
         agent.flush().await.unwrap();
-        let original = agent.memory().read().unwrap().clone();
+        let original = agent.memory().read().unwrap();
         agent.close().await.unwrap();
         let session = Session::open(store.clone(), id.clone()).await.unwrap();
         assert_eq!(session.memory().messages(), original.messages());
@@ -365,5 +365,87 @@ async fn session_reopens_with_original_context_and_continues_without_duplicate_p
             ["seed", "hi", "partial", "end", "next", "again"]
         );
     }
+    Ok(())
+}
+
+/// Mark the final reply. A second hook verifies publication order.
+struct MarkReply {
+    /// The second hook must see the first hook's edit.
+    second: bool,
+}
+
+#[crate::async_trait]
+impl AgentHook for MarkReply {
+    async fn after_llm_call(
+        &self,
+        _: &str,
+        response: &Message,
+        memory: &crate::Memory,
+    ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
+        // Only the final reply reaches this callback, never the pending tool request.
+        assert_eq!(response.content, "done");
+        assert_eq!(memory.messages().last(), Some(response));
+        assert!(memory.messages().iter().any(|m| m.role == Role::Tool));
+        if self.second {
+            assert!(
+                memory
+                    .messages()
+                    .iter()
+                    .any(|m| m.content == "[reply] committed")
+            );
+            return Ok(None);
+        }
+        Ok(memory.system_patch("reply", "[reply]", vec!["[reply] committed".into()])?)
+    }
+}
+
+/// Cold replay must reproduce the reply edit without another model step.
+#[tokio::test]
+async fn ordered_reply_edits_survive_cold_replay_and_idle_clear()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{jsonl::JsonlStore, persistence::Session};
+    let directory = tempfile::tempdir()?;
+    let store = || Arc::new(JsonlStore::new(directory.path()));
+    let session = Session::create(store()).await?;
+    let id = session.id();
+    let client = ScriptedStreamClient::new([
+        vec![Ok(tool_chunk(Some("tool_calls")))],
+        final_answer_chunks("done"),
+    ]);
+    let mut agent = Agent::builder(client, "m")
+        .session(session)
+        .tool(RecordingTool(Arc::new(AtomicBool::new(false))))
+        .hook(MarkReply { second: false })
+        .hook(MarkReply { second: true })
+        .build()?;
+    assert_eq!(agent.run("hi").await?, "done");
+    let live = agent.memory().read()?;
+    assert!(
+        live.messages()
+            .iter()
+            .any(|m| m.content == "[reply] committed")
+    );
+    let idle = live
+        .system_patch("idle", "[idle]", vec!["[idle] committed".into()])?
+        .ok_or("missing idle patch")?;
+    agent.memory_mut().apply_patch(idle.clone()).await?;
+    assert!(matches!(
+        agent.memory_mut().apply_patch(idle).await,
+        Err(crate::AgentError::Context(
+            crate::memory::ContextError::Stale
+        ))
+    ));
+    let edited = agent.memory().read()?;
+    agent.close().await?;
+    let restored = Session::open(store(), id).await?;
+    assert_eq!(restored.memory().messages(), edited.messages());
+    assert_eq!(restored.memory().version(), edited.version());
+    let mut resumed = Agent::builder(super::test_support::client(), "m")
+        .session(restored)
+        .build()?;
+    resumed.memory_mut().clear().await?;
+    assert!(resumed.memory().read()?.is_empty());
+    assert!(!edited.is_empty());
+    resumed.close().await?;
     Ok(())
 }

@@ -90,7 +90,7 @@
   <g transform="translate(325, 125)">
     <rect x="-53" y="-11" width="106" height="22" rx="11" class="hook-rect"/>
     <circle cx="-41" cy="0" r="3" class="hook-dot"/>
-    <text x="3" y="0" dy="0.3em" text-anchor="middle" class="hook-text">on_llm_start</text>
+    <text x="3" y="0" dy="0.3em" text-anchor="middle" class="hook-text">before_llm_call</text>
   </g>
 
   <g transform="translate(565, 135)">

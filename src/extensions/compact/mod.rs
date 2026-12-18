@@ -60,7 +60,7 @@ pub const DEFAULT_KEEP_LAST_N: usize = 10;
 /// Used to keep exactly **one** summary in memory: each time a new summary
 /// is generated, the old `[COMPACT_SUMMARY]` message is removed and its
 /// content is merged into the new summary (see
-/// [`MacroCompactHook::context_patch`]).  The `/new` handler in the TUI also
+/// [`MacroCompactHook::before_llm_call`]).  The `/new` handler in the TUI also
 /// discards this message — a cleared conversation has no history worth
 /// summarising.
 pub const COMPACT_SUMMARY_MARKER: &str = "[COMPACT_SUMMARY]";
@@ -87,7 +87,7 @@ impl std::error::Error for CompactError {}
 
 /// Lightweight tool-output compaction hook.
 ///
-/// Implements [`AgentHook`] — in `context_patch`, clears old tool-result
+/// Implements [`AgentHook`] — in `before_llm_call`, clears old tool-result
 /// content by replacing it with a contextual placeholder describing
 /// what was cleared (tool, file path, line range — see
 /// `format_compact_placeholder`).  The most recent `keep_recent` outputs
@@ -110,8 +110,9 @@ impl MicroCompactHook {
 
 #[crate::async_trait]
 impl AgentHook for MicroCompactHook {
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &crate::Memory,
     ) -> Result<Option<ContextPatch>, crate::AgentError> {
         let ops = compact_replacements(
@@ -133,7 +134,7 @@ impl AgentHook for MicroCompactHook {
 
 /// Full LLM summarisation hook.
 ///
-/// Implements [`AgentHook`] — in `context_patch`, checks whether the
+/// Implements [`AgentHook`] — in `before_llm_call`, checks whether the
 /// conversation's `prompt_tokens` (from the previous LLM response, stored
 /// on `Memory::last_usage`) exceeds `threshold` tokens.  If it does:
 /// snapshots the messages that would be drained, calls the compact model
@@ -156,7 +157,7 @@ pub struct MacroCompactHook<C: LLMClient> {
     /// LLM client (same provider, different model).
     pub client: C,
     /// Set when a summarisation attempt fails.  The retry gate in
-    /// `context_patch` **reads** this flag: after a failure, no further
+    /// `before_llm_call` **reads** this flag: after a failure, no further
     /// attempt is made until the context grows meaningfully beyond the
     /// size at which it last failed (see `last_failed_tokens`).
     pub compaction_failed: AtomicBool,
@@ -188,8 +189,9 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
         self.last_failed_tokens.store(0, Ordering::Relaxed);
     }
 
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &crate::Memory,
     ) -> Result<Option<ContextPatch>, crate::AgentError> {
         let prompt_tokens = {
@@ -922,7 +924,7 @@ mod tests {
     use std::sync::Arc;
 
     /// A mock LLM client that panics if called — used to verify that
-    /// `MacroCompactHook::context_patch` returns early when `last_usage` is
+    /// `MacroCompactHook::before_llm_call` returns early when `last_usage` is
     /// `None`, without ever invoking the LLM client.
     struct PanicClient;
 
@@ -1060,7 +1062,7 @@ mod tests {
         );
         let mem = make_memory_with_history(6);
         let snapshot = mem.read().unwrap();
-        let mut pending = std::pin::pin!(hook.context_patch(&snapshot));
+        let mut pending = std::pin::pin!(hook.before_llm_call("test", &snapshot));
         assert!(futures_util::poll!(&mut pending).is_pending());
         let edits = [
             ContextOperation::Replace(snapshot.references()[1], user_msg("edited").into()),

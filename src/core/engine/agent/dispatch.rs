@@ -106,7 +106,7 @@ impl<C: LLMClient> Agent<C> {
             }
             .ok_or_else(|| AgentError::Memory("missing retry request".into()))?;
             if self.ctx.delivery.enabled() {
-                let context_version = Some(self.memory().read()?.version());
+                let context_version = Some(self.memory().with_read(crate::Memory::version)?);
                 self.ctx
                     .delivery
                     .publish(
@@ -147,14 +147,10 @@ impl<C: LLMClient> Agent<C> {
                         self.generate_completion(request, &mut report).await
                     }
                 };
-                if let Some(mut stop) = self.ctx.cancellation.clone() {
-                    tokio::select! {
-                        biased;
-                        result = generation => result,
-                        Ok(_) = stop.wait_for(|flag| *flag) => Err(AgentError::Cancelled),
-                    }
-                } else {
-                    generation.await
+                tokio::select! {
+                    biased;
+                    result = generation => result,
+                    () = self.cancelled() => Err(AgentError::Cancelled),
                 }
             };
             report.elapsed = started.elapsed();
@@ -203,13 +199,9 @@ impl<C: LLMClient> Agent<C> {
             if !retry {
                 return Err(error);
             }
-            if let Some(mut stop) = self.ctx.cancellation.clone() {
-                tokio::select! {
-                    Ok(_) = stop.wait_for(|flag| *flag) => return Err(AgentError::Cancelled),
-                    () = tokio::time::sleep(delay) => {}
-                }
-            } else {
-                tokio::time::sleep(delay).await;
+            tokio::select! {
+                () = self.cancelled() => return Err(AgentError::Cancelled),
+                () = tokio::time::sleep(delay) => {}
             }
             delay = delay.saturating_mul(2);
             attempt = attempt.saturating_add(1);

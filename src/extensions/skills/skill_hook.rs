@@ -56,8 +56,9 @@ impl SkillHook {
 
 #[crate::async_trait]
 impl AgentHook for SkillHook {
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &crate::Memory,
     ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
         let skills = self

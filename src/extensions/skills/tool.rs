@@ -8,7 +8,7 @@
 //! On success, the skill's content is written to the shared
 //! [`ActiveSkills`] state so
 //! [`SkillHook`](crate::skills::SkillHook) picks it up on the next
-//! `on_llm_start` and injects it into memory.
+//! `before_llm_call` and injects it into memory.
 
 use std::sync::Arc;
 

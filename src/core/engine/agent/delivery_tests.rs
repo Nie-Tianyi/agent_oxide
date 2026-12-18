@@ -145,8 +145,9 @@ async fn unconfirmed_patch_is_invisible_to_memory_observers_and_provider() {
     struct Inject;
     #[crate::async_trait]
     impl AgentHook for Inject {
-        async fn context_patch(
+        async fn before_llm_call(
             &self,
+            _session_id: &str,
             snapshot: &crate::Memory,
         ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
             Ok(snapshot.system_patch("test", "[test]", vec!["[test] seed".into()])?)
@@ -431,4 +432,65 @@ fn duplicate_writers_and_poisoned_memory_fail_before_prompt_insertion() {
         EngineContext::builder(client(), memory, Default::default(), "model").build(),
         Err(AgentError::Memory(_))
     ));
+}
+
+/// Simulate a hook that saved an old proposal and submits it after a final answer.
+#[tokio::test]
+async fn stale_reply_edit_fails_run_without_losing_confirmed_answer()
+-> Result<(), Box<dyn std::error::Error>> {
+    /// A detached proposal from the same context before the run began.
+    struct LateEdit(crate::memory::ContextPatch);
+
+    #[crate::async_trait]
+    impl AgentHook for LateEdit {
+        async fn after_llm_call(
+            &self,
+            _: &str,
+            _: &Message,
+            _: &crate::Memory,
+        ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    let memory = SharedMemory::from(crate::Memory::from(vec![Message::new(
+        Role::System,
+        "seed",
+    )]));
+    let stale = memory
+        .read()?
+        .patch("late", vec![crate::memory::ContextOperation::Clear])?;
+    let model = ScriptedStreamClient::new([super::test_support::final_answer_chunks("saved")]);
+    let agent = Agent::builder(model, "m")
+        .memory(memory)
+        .hook(LateEdit(stale))
+        .build()?;
+    let (sender, mut events) = mpsc::unbounded_channel();
+    assert!(matches!(
+        agent.run_with_events("hi", sender).await,
+        Err(AgentError::Context(crate::memory::ContextError::Stale))
+    ));
+    assert_eq!(
+        agent
+            .memory()
+            .read()?
+            .messages()
+            .last()
+            .map(|m| m.content.as_str()),
+        Some("saved")
+    );
+    let mut failed = false;
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::RunFailed { .. } => failed = true,
+            AgentEvent::RunCompleted { .. } => return Err("stale edit reported success".into()),
+            AgentEvent::Done => {
+                assert!(failed);
+                assert!(events.recv().await.is_none());
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Err("missing Done".into())
 }

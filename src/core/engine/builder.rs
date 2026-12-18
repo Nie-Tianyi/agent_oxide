@@ -65,6 +65,8 @@ use super::hooks::AgentHook;
 pub struct AgentBuilder<C: LLMClient> {
     /// Registrations passed through to the advanced builder for validation.
     delivery: EventDelivery,
+    /// Approval endpoint shared by tools and the command sender.
+    pub(super) router: Arc<super::ResponseRouter>,
     /// Session supplies both initial memory and exclusive recorder.
     session: Option<crate::persistence::Session>,
     /// Duplicate registrations must fail even if the original is dropped.
@@ -85,6 +87,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     pub(crate) fn new(llm: C, model: String) -> Self {
         Self {
             delivery: EventDelivery::default(),
+            router: Arc::default(),
             session: None,
             duplicate_session: false,
             llm,
@@ -177,6 +180,13 @@ impl<C: LLMClient> AgentBuilder<C> {
         self
     }
 
+    /// Route user replies to the same router registered with approval hooks and tools.
+    /// Use a dedicated router for each agent so cancellation only releases its waiters.
+    pub fn response_router(mut self, router: Arc<super::ResponseRouter>) -> Self {
+        self.router = router;
+        self
+    }
+
     /// Override the default maximum loop iterations (default: `50`).
     ///
     /// When the agent reaches this many ReAct loop steps it returns
@@ -256,6 +266,7 @@ impl<C: LLMClient> AgentBuilder<C> {
             }
             None => EngineContext::builder(self.llm, memory, Arc::new(registry), self.model),
         }
+        .response_router(self.router)
         .hooks(self.hooks)
         .max_steps(self.max_steps)
         .max_retries(self.max_retries)
@@ -264,10 +275,8 @@ impl<C: LLMClient> AgentBuilder<C> {
         .build()?;
         if let Some(prompt) = self.system_prompt {
             context
-                .memory
-                .write()
-                .map_err(|_| crate::AgentError::Memory("memory lock poisoned".into()))?
-                .push(Message::new(Role::System, prompt));
+                .manager()
+                .seed_prompt(Message::new(Role::System, prompt))?;
         }
         Ok(Agent::new(context))
     }
@@ -415,10 +424,10 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(Arc::ptr_eq(
-            &agent.memory().read().unwrap(),
-            &mem.read().unwrap()
-        ));
+        assert_eq!(
+            mem.with_read(|memory| memory.context_id().clone()).unwrap(),
+            *agent.session_id()
+        );
         assert_eq!(
             agent.memory().read().expect("memory lock poisoned").len(),
             1

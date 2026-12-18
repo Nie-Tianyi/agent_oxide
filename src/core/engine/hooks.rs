@@ -19,7 +19,7 @@ use super::agent::{AgentError, RunOutcome};
 /// |--------|---------|
 /// | `on_<event>` | Pure notification — cannot intervene |
 /// | `before_<action>` | Can intervene — return `Err` to block |
-/// | `after_<action>` | Observe the result — cannot intervene |
+/// | `after_<action>` | Observe a result or return an edit where documented |
 ///
 /// ## Extension points
 ///
@@ -28,8 +28,8 @@ use super::agent::{AgentError, RunOutcome};
 /// | [`on_run_start`](Self::on_run_start) | When a new task begins | Run |
 /// | [`on_run_finish`](Self::on_run_finish) | When the task terminates | Run |
 /// | [`on_step_start`](Self::on_step_start) | Top of each ReAct loop iteration | Step |
-/// | [`on_llm_start`](Self::on_llm_start) | Before building context for LLM | LLM |
-/// | [`context_patch`](Self::context_patch) | Propose a versioned context edit | LLM |
+/// | [`before_llm_call`](Self::before_llm_call) | Edit before building the request | LLM |
+/// | [`after_llm_call`](Self::after_llm_call) | Edit after an ordinary response is committed | LLM |
 /// | [`on_llm_retry`](Self::on_llm_retry) | After backoff, before a retry | LLM |
 /// | [`on_llm_end`](Self::on_llm_end) | After LLM response (success) | LLM |
 /// | [`on_llm_error`](Self::on_llm_error) | When an LLM call fails | LLM |
@@ -62,7 +62,7 @@ pub trait AgentHook: Send + Sync {
     // ── Step lifecycle ───────────────────────────────────────────────────────
 
     /// Called at the top of each ReAct loop iteration, before
-    /// [`on_llm_start`](Self::on_llm_start) and before the `max_steps` check.
+    /// [`before_llm_call`](Self::before_llm_call).
     ///
     /// `step` is 1-indexed; `max_steps` is the configured limit.  Use this to
     /// track progress or emit early warnings when approaching the limit.
@@ -70,16 +70,25 @@ pub trait AgentHook: Send + Sync {
 
     // ── LLM lifecycle ────────────────────────────────────────────────────────
 
-    /// Called before building the context vector for each LLM call.
-    ///
-    /// Notification only. Propose changes through [Self::context_patch].
-    async fn on_llm_start(&self, _session_id: &str, _memory: &SharedMemory) {}
-
-    /// Propose an edit from this immutable snapshot. The engine confirms it
-    /// before the next hook runs. Errors stop dispatch to the provider.
-    async fn context_patch(
+    /// Propose an edit before building this step's request. Retries reuse the request.
+    /// Each hook sees the preceding confirmed edits. Return Ok(None) to leave memory
+    /// unchanged. Errors stop the run. Cancellation can drop a pending proposal.
+    async fn before_llm_call(
         &self,
-        _snapshot: &crate::Memory,
+        _session_id: &str,
+        _memory: &crate::Memory,
+    ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+        Ok(None)
+    }
+
+    /// Edit committed history after a final or length-limited reply. The original
+    /// answer and streamed tokens are unaffected. Errors stop the run without
+    /// undoing the reply. Tool requests skip this callback.
+    async fn after_llm_call(
+        &self,
+        _session_id: &str,
+        _response: &Message,
+        _memory: &crate::Memory,
     ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
         Ok(None)
     }

@@ -13,6 +13,9 @@ use thiserror::Error;
 /// trace to the root cause via [`std::error::Error::source`].
 #[derive(Debug, Error)]
 pub enum AgentError {
+    /// The managed conversation could not start, continue or close cleanly.
+    #[error("agent worker: {0}")]
+    Worker(String),
     /// A proposed edit or an ownership check failed.
     #[error(transparent)]
     Context(#[from] crate::memory::ContextError),

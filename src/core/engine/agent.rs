@@ -3,6 +3,7 @@
 //! persistent run requires recovery before the session can accept new work.
 
 mod dispatch;
+mod handle;
 mod protocol;
 mod session;
 mod stream;
@@ -16,9 +17,9 @@ mod replay_tests;
 mod test_support;
 
 use crate::engine::{AgentBuilder, EngineContext};
-use crate::events::{EventKind, MessageId, RecordedMessage, RunId, SessionId, collect_auxiliary};
+use crate::events::{EventKind, MessageId, RunId, SessionId, collect_auxiliary};
 use crate::memory::SharedMemory;
-use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role, Usage};
+use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role};
 use dispatch::{AcceptedResponse, CompletionAction};
 pub use protocol::{
     AgentError, AgentEvent, CallOrigin, InterventionRequest, InterventionResponse, RunOutcome,
@@ -30,7 +31,7 @@ pub struct Agent<C: LLMClient> {
     /// Model, memory, tools and event delivery for the active session.
     ctx: EngineContext<C>,
     /// A single owner sequences context changes, including non-persistent runs.
-    active: tokio::sync::Mutex<()>,
+    commands: super::AgentHandle,
 }
 
 impl<C: LLMClient> Agent<C> {
@@ -40,8 +41,12 @@ impl<C: LLMClient> Agent<C> {
     /// [`Agent::builder`] which provides a fluent API with sensible defaults.
     pub fn new(ctx: EngineContext<C>) -> Self {
         Self {
+            commands: super::AgentHandle::new(
+                ctx.memory.clone(),
+                ctx.pending_hints.clone(),
+                ctx.router.clone(),
+            ),
             ctx,
-            active: Default::default(),
         }
     }
 
@@ -113,7 +118,7 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         tx: Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<String, AgentError> {
-        let Ok(_active) = self.active.try_lock() else {
+        let Some(_active) = self.commands.begin(self.session_id()) else {
             let error = AgentError::Session(crate::persistence::StoreError::Busy(
                 self.session_id().clone(),
             ));
@@ -125,7 +130,15 @@ impl<C: LLMClient> Agent<C> {
             }
             return Err(error);
         };
-        // Keep identity local to the invocation even if futures interleave.
+        self.run_reserved(user_input, tx).await
+    }
+
+    /// Execute one turn while the direct caller or managed driver holds the run guard.
+    async fn run_reserved(
+        &self,
+        user_input: &str,
+        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<String, AgentError> {
         let run_id = RunId::fresh();
         if let Some(session) = &self.ctx.session
             && let Err(error) = session.enter()
@@ -151,12 +164,33 @@ impl<C: LLMClient> Agent<C> {
         confirmed
     }
 
+    /// Obtain a cloneable input handle before moving the agent into a task.
+    /// The handle accepts commands during run and run_with_events.
+    pub fn commands(&self) -> super::AgentHandle {
+        self.commands.clone()
+    }
+
+    /// Listen for either a user command or a legacy application stop signal.
+    /// Closing a legacy channel without requesting cancellation leaves commands active.
+    async fn cancelled(&self) {
+        if let Some(mut legacy) = self.ctx.cancellation.clone() {
+            tokio::select! {
+                () = self.commands.cancelled() => {},
+                Ok(_) = legacy.wait_for(|flag| *flag) => {},
+            }
+        } else {
+            self.commands.cancelled().await;
+        }
+    }
+
     /// Test the application stop flag without holding its watch guard across I/O.
     fn stopping(&self) -> bool {
-        self.ctx
-            .cancellation
-            .as_ref()
-            .is_some_and(|signal| *signal.borrow())
+        self.commands.stopping()
+            || self
+                .ctx
+                .cancellation
+                .as_ref()
+                .is_some_and(|signal| *signal.borrow())
     }
 
     /// Borrow the stable session identity used for all lifecycle callbacks.
@@ -182,11 +216,6 @@ impl<C: LLMClient> Agent<C> {
     /// Read the active context without taking ownership of its writer.
     pub fn memory(&self) -> &SharedMemory {
         &self.ctx.memory
-    }
-
-    /// Obtain the internal writer, reporting a poisoned publication slot.
-    fn lock_memory(&self) -> Result<crate::memory::Publication<'_>, AgentError> {
-        Ok(self.ctx.memory.write()?)
     }
 
     /// Record hook work independently from the model step it prepared.
@@ -238,12 +267,14 @@ impl<C: LLMClient> Agent<C> {
                 user_input: user_input.to_string(),
             });
         }
-        self.accept_input(run_id, Message::new(Role::User, user_input), false)
+        self.ctx
+            .manager()
+            .append_input(run_id, Message::new(Role::User, user_input), false)
             .await?;
         Ok(())
     }
 
-    /// Run step-level hooks (on_step_start + on_llm_start) and return the
+    /// Run step-level hooks (on_step_start + before_llm_call) and return the
     /// context vector for the LLM call.
     async fn prepare_llm_call(
         &self,
@@ -253,35 +284,53 @@ impl<C: LLMClient> Agent<C> {
         for hook in &self.ctx.hooks {
             hook.on_step_start(self.session_id().as_str(), steps, self.ctx.max_steps);
         }
+        let prepared = self.run_edit_hooks(run_id, None).await?;
+        // Async hooks may have taken time. Accept text up to this request boundary
+        // without rerunning hooks or sending a stale working copy.
+        if self.ctx.manager().drain_pending_hints(run_id).await? {
+            return self.ctx.manager().request_messages();
+        }
+        match prepared {
+            Some(memory) => Ok(memory.into_messages()),
+            None => self.ctx.manager().request_messages(),
+        }
+    }
+
+    /// Run pre-request hooks or, given a committed reply, post-response hooks.
+    /// Only this run can write. Reuse one detached copy until a patch invalidates it.
+    /// Return the still-current copy if available, avoiding a second request clone.
+    async fn run_edit_hooks(
+        &self,
+        run_id: RunId,
+        reply: Option<&Message>,
+    ) -> Result<Option<crate::Memory>, AgentError> {
+        let mut working = None;
         for hook in &self.ctx.hooks {
-            let ((), samples) =
-                collect_auxiliary(hook.on_llm_start(self.session_id().as_str(), &self.ctx.memory))
-                    .await;
-            self.publish_auxiliary(run_id, samples).await?;
-            let snapshot = self.memory().read()?;
-            // A proposal may wait on a summary model. Cancellation can drop
-            // that work safely until the first submission to the recorder.
-            let proposal = collect_auxiliary(hook.context_patch(&snapshot));
-            let (edit, samples) = if let Some(mut stop) = self.ctx.cancellation.clone() {
-                tokio::select! {
-                    biased;
-                    Ok(_) = stop.wait_for(|requested|*requested)=>return Err(AgentError::Cancelled),
-                    result=proposal=>result,
-                }
-            } else {
-                proposal.await
+            // Copy on demand, never carrying a synchronous guard into hook code.
+            let memory = match working.take() {
+                Some(current) => current,
+                None => self.memory().read()?,
+            };
+            let session = self.session_id().as_str();
+            let proposal = collect_auxiliary(match reply {
+                Some(response) => hook.after_llm_call(session, response, &memory),
+                None => hook.before_llm_call(session, &memory),
+            });
+            // Cancellation can interrupt a proposal but never a submitted commit.
+            let (edit, samples) = tokio::select! {
+                biased;
+                () = self.cancelled() => return Err(AgentError::Cancelled),
+                result = proposal => result,
             };
             self.publish_auxiliary(run_id, samples).await?;
             if let Some(patch) = edit? {
-                match self.commit_patch(run_id, patch).await {
-                    Err(AgentError::Context(crate::memory::ContextError::Stale)) => {
-                        tracing::warn!("discarded stale context edit")
-                    }
-                    result => result?,
-                }
+                drop(memory);
+                self.ctx.manager().apply_patch(run_id, patch).await?;
+            } else {
+                working = Some(memory);
             }
         }
-        Ok(self.memory().read()?.to_context_vec())
+        Ok(working)
     }
 
     /// Await finish hooks before confirming the terminal fact and reporting to UI.
@@ -358,56 +407,6 @@ impl<C: LLMClient> Agent<C> {
         confirmed
     }
 
-    /// Record one input before making it visible to the next provider request.
-    async fn accept_input(
-        &self,
-        run_id: RunId,
-        message: Message,
-        hint: bool,
-    ) -> Result<(), AgentError> {
-        let confirmed = if self.ctx.delivery.enabled() {
-            Some(
-                self.ctx
-                    .delivery
-                    .confirm(
-                        self.session_id(),
-                        run_id,
-                        EventKind::Input {
-                            hint,
-                            message: RecordedMessage::new(message.clone()),
-                        },
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
-        if let Some(crate::events::EngineEvent {
-            kind: EventKind::Input {
-                message: recorded, ..
-            },
-            ..
-        }) = &confirmed
-        {
-            self.lock_memory()?.push_with_id(recorded.id, message);
-        } else {
-            self.lock_memory()?.push(message);
-        }
-        if let Some(event) = confirmed {
-            self.ctx.delivery.observe(&event)
-        }
-        Ok(())
-    }
-
-    /// Move hints out of the queue before awaiting a commit. Preserve arrival order.
-    async fn drain_pending_hints(&self, run_id: RunId) -> Result<(), AgentError> {
-        let pending = self.ctx.pending_hints.drain(self.session_id())?;
-        for message in pending {
-            self.accept_input(run_id, message, true).await?;
-        }
-        Ok(())
-    }
-
     /// Drive the ReAct loop shared by streaming and non-streaming runs.
     ///
     /// # High-level flow
@@ -417,7 +416,7 @@ impl<C: LLMClient> Agent<C> {
     ///     │
     ///     ▼
     /// ┌─► drain_pending_hints
-    /// │   prepare_llm_call       ← run hooks, then snapshot memory
+    /// │   prepare_llm_call       ← run hooks, then build request messages
     /// │       │
     /// │       ├─ streaming ─────► stream_completion   ──┐
     /// │       └─ non-streaming ─► generate_completion ─┤
@@ -454,7 +453,7 @@ impl<C: LLMClient> Agent<C> {
                     .publish(self.session_id(), run_id, EventKind::StepStarted(step))
                     .await?;
             }
-            self.drain_pending_hints(run_id).await?;
+            self.ctx.manager().drain_pending_hints(run_id).await?;
             let messages = self.prepare_llm_call(run_id, step.get()).await?;
             let request = CompletionRequest::new(&self.ctx.model, messages)
                 .with_stream(self.ctx.streaming)
@@ -467,30 +466,13 @@ impl<C: LLMClient> Agent<C> {
                 action,
                 elapsed,
             } = self.dispatch_model(run_id, step.get(), request, tx).await?;
-            let confirmed = if self.ctx.delivery.enabled() {
-                let recorded = RecordedMessage::new(message.clone());
-                let id = recorded.id;
-                let event = self
-                    .ctx
-                    .delivery
-                    .confirm(
-                        self.session_id(),
-                        run_id,
-                        EventKind::LlmCompleted {
-                            elapsed: Some(elapsed),
-                            step: step.get(),
-                            reason,
-                            usage: usage.clone(),
-                            message: recorded,
-                        },
-                    )
-                    .await?;
-                Some((id, event))
-            } else {
-                None
-            };
+            let request_id = self
+                .ctx
+                .manager()
+                .accept_completion(run_id, step.get(), &message, reason, usage, elapsed)
+                .await?;
             if let Some(answer) = self
-                .handle_completion(run_id, confirmed, message, action, usage, tx)
+                .handle_completion(run_id, request_id, message, action, tx)
                 .await?
             {
                 return Ok(answer);
@@ -502,33 +484,21 @@ impl<C: LLMClient> Agent<C> {
         Err(AgentError::MaxStepsReached(self.ctx.max_steps))
     }
 
-    /// Commit a validated step. Only a final answer ends the run.
+    /// Notify hooks after confirmation, then edit ordinary replies or execute pending tools.
     async fn handle_completion(
         &self,
         run_id: RunId,
-        confirmed: Option<(MessageId, crate::events::EngineEvent)>,
+        request_id: Option<MessageId>,
         msg: Message,
         action: CompletionAction,
-        usage: Option<Usage>,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<Option<String>, AgentError> {
-        {
-            let mut memory = self.lock_memory()?;
-            memory.accept_usage(usage);
-            if !matches!(action, CompletionAction::ExecuteTools) {
-                if let Some((id, _)) = &confirmed {
-                    memory.push_with_id(*id, msg.clone())
-                } else {
-                    memory.push(msg.clone())
-                }
-            }
-        }
-        let request_id = confirmed.map(|(id, event)| {
-            self.ctx.delivery.observe(&event);
-            id
-        });
         for hook in &self.ctx.hooks {
             hook.on_llm_end(self.session_id().as_str(), &msg);
+        }
+
+        if !matches!(action, CompletionAction::ExecuteTools) {
+            self.run_edit_hooks(run_id, Some(&msg)).await?;
         }
 
         // Streaming already emitted previews while accumulating deltas.
@@ -642,8 +612,12 @@ mod tests {
                 .push(if self.first { "a-start" } else { "b-start" });
         }
 
-        async fn on_llm_start(&self, _: &str, memory: &SharedMemory) {
-            assert_eq!(memory.read().unwrap().messages().len(), 2);
+        async fn before_llm_call(
+            &self,
+            _: &str,
+            memory: &crate::Memory,
+        ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+            assert_eq!(memory.messages().len(), 2);
             if self.first {
                 tokio::task::yield_now().await;
             }
@@ -651,6 +625,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(if self.first { "a-llm" } else { "b-llm" });
+            Ok(None)
         }
 
         async fn on_run_finish(&self, _: &str, outcome: &RunOutcome, memory: &SharedMemory) {
@@ -845,11 +820,11 @@ mod tests {
 
     #[tokio::test]
     async fn hints_follow_all_tool_results_and_step_limit_is_inclusive() {
-        struct Hints(crate::memory::PendingHints);
+        struct Hints(crate::AgentHandle);
         impl AgentHook for Hints {
-            fn after_tool_call(&self, session: &str, _: &ToolCall, _: &str) {
+            fn after_tool_call(&self, _: &str, _: &ToolCall, _: &str) {
                 for text in ["first", "second"] {
-                    self.0.push(&session.parse().unwrap(), text).unwrap();
+                    assert!(self.0.send(crate::UserCommand::Run(text.into())).is_ok());
                 }
             }
         }
@@ -876,15 +851,12 @@ mod tests {
                     .tool(RecordingTool(executed.clone()))
                     .build()
                     .unwrap();
-                agent
-                    .ctx
-                    .hooks
-                    .push(Box::new(Hints(agent.ctx.pending_hints.clone())));
+                agent.ctx.hooks.push(Box::new(Hints(agent.commands())));
                 let result = agent.run("hi").await;
                 let restored = crate::persistence::restore_memory(store.as_ref(), id)
                     .await
                     .unwrap();
-                let mem = agent.memory().read().unwrap().clone();
+                let mem = agent.memory().read().unwrap();
                 assert_eq!(restored.messages(), mem.messages());
                 assert_eq!(executed.load(Ordering::SeqCst), limit > 0);
                 assert_eq!(agent.ctx.llm.steps.lock().unwrap().len(), 2 - limit);

@@ -321,9 +321,9 @@ impl Session {
         &self.memory
     }
     /// Obtain a read handle for hooks assembled before engine construction.
-    /// Empty until attached. Use [Self::memory] for the initial snapshot.
+    /// Empty until attached. Use [Self::memory] for the restored messages.
     /// Once attached, this handle follows the agent across future session
-    /// switches. Previously returned snapshots keep their original contents.
+    /// switches. Previously returned owned copies keep their original contents.
     pub fn shared_memory(&self) -> crate::SharedMemory {
         self.view.clone()
     }

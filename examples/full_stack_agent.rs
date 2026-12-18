@@ -244,7 +244,6 @@ fn prepare_demo_workspace() -> std::io::Result<PathBuf> {
 /// run can both read it.
 struct FullStack {
     agent: Agent<DeepSeekClient>,
-    router: Arc<ResponseRouter>,
     run_metrics: Arc<RunMetrics>,
     /// Sender half of the agent-event channel — the live run hands it to
     /// `run_with_events`; `SandboxHook` holds a clone of it.
@@ -344,6 +343,7 @@ async fn build_stack(
     let parent_tools: Vec<Arc<dyn agent_oxide::Tool>> =
         tools.iter().map(|(_, t)| t.clone()).collect();
     let mut builder = Agent::builder(client.clone(), MODEL)
+        .response_router(response_router)
         .session(session)
         .tools(parent_tools)
         .metrics(run_metrics.clone())
@@ -362,7 +362,7 @@ async fn build_stack(
 
     Ok(FullStack {
         agent: builder.build()?,
-        router: response_router,
+
         run_metrics,
         event_tx,
         tools,
@@ -399,9 +399,9 @@ fn print_assembly_report(stack: &FullStack) {
 
     println!("── Hook chain (registration order = policy order) ──");
     for (i, (name, callbacks)) in [
-        ("SkillHook", "context_patch"),
-        ("MicroCompactHook", "context_patch"),
-        ("MacroCompactHook", "on_run_start, context_patch"),
+        ("SkillHook", "before_llm_call"),
+        ("MicroCompactHook", "before_llm_call"),
+        ("MacroCompactHook", "on_run_start, before_llm_call"),
         (
             "SandboxHook",
             "on_run_start/finish, before_tool_call, after_tool_call, on_tool_failed/rejected",
@@ -511,14 +511,14 @@ async fn run_tool(registry: &ToolRegistry, name: &str, args: &str) -> Result<Str
 // ── Event stream: the UI half (phase-tagged, auto-approving) ─────────────────
 
 /// Drain `AgentEvent`s, print them phase-tagged, and answer intervention
-/// requests through the `ResponseRouter`.
+/// requests through the agent command handle.
 ///
 /// A real harness renders the prompt and waits for the human; this example
 /// auto-approves anything the sandbox asks about, so the demo never stalls.
 /// Ends on `AgentEvent::Done` (always the last event).
 async fn drain_events(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    router: Arc<ResponseRouter>,
+    commands: agent_oxide::AgentHandle,
 ) {
     let mut mid_line = false;
     while let Some(event) = rx.recv().await {
@@ -560,14 +560,16 @@ async fn drain_events(
                     "[P5 sandbox] intervention: {} ({})",
                     request.title, request.description
                 );
-                let delivered = router.route(
-                    &request.request_id,
-                    InterventionResponse {
-                        chosen: Some(0), // "Approve" — demo policy only
+                match commands.send(agent_oxide::UserCommand::InterventionResponse {
+                    request_id: request.request_id.clone(),
+                    response: InterventionResponse {
+                        chosen: Some(0), // Approve for this offline demo only.
                         custom_text: None,
                     },
-                );
-                println!("[P5 sandbox] auto-approved={delivered}");
+                }) {
+                    Ok(()) => println!("[P5 sandbox] auto-approved"),
+                    Err(error) => eprintln!("[P5 sandbox] approval failed: {error}"),
+                }
             }
             AgentEvent::RunCompleted { .. } | AgentEvent::RunFailed { .. } => {}
             AgentEvent::Cancelled => println!("[P7 run  ] cancelled"),
@@ -613,11 +615,9 @@ fn print_artifacts(stack: &FullStack) {
             audit.display()
         );
     }
-    if let Ok(mem) = stack.agent.memory().read() {
-        println!(
-            "[memory] {} messages in the transcript",
-            mem.messages().len()
-        );
+    match stack.agent.memory().with_read(|memory| memory.len()) {
+        Ok(count) => println!("[memory] {count} messages in the transcript"),
+        Err(error) => eprintln!("[memory] failed to read transcript length: {error}"),
     }
 }
 
@@ -644,7 +644,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("══ Live run ═════════════════════════════════════════════");
-    let printer = tokio::spawn(drain_events(event_rx, stack.router.clone()));
+    let printer = tokio::spawn(drain_events(event_rx, stack.agent.commands()));
     // The same channel the `SandboxHook` holds — the run and the hook feed
     // one event stream, which the printer consumes and phase-tags.
     let answer = stack

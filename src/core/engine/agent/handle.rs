@@ -1,0 +1,462 @@
+//! Long-lived conversation driver. The worker owns the agent between turns.
+//! A blocking worker runs each turn so synchronous approval hooks cannot stall
+//! command handling. Only the engine publishes changes to conversation memory.
+
+use super::{Agent, AgentError, AgentEvent};
+use crate::engine::{AgentHandle, UserCommand, commands::Worker};
+use crate::provider::LLMClient;
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+};
+
+/// A barrier that must take effect before the next submitted message.
+enum Boundary {
+    /// The turn finished without a pending barrier.
+    Next,
+    /// Clear messages and discard pending prompts at the idle boundary.
+    Clear,
+    /// Stop after draining a turn whose input queue failed.
+    Failed(AgentError),
+    /// Stop accepting commands and close storage.
+    Close,
+}
+
+impl<C: LLMClient + 'static> Agent<C> {
+    /// Start a managed conversation on the current Tokio runtime.
+    /// Each Run submits one prompt. Done ends one turn and leaves the receiver
+    /// available for later turns. Dropping all handles requests graceful shutdown.
+    /// Returns an error outside a Tokio runtime.
+    ///
+    /// ```no_run
+    /// # async fn example(agent: agent_oxide::Agent<agent_oxide::DeepSeekClient>)
+    /// # -> Result<(), Box<dyn std::error::Error>> {
+    /// use agent_oxide::{AgentEvent,UserCommand};
+    /// let (handle,mut events)=agent.spawn()?;
+    /// handle.send(UserCommand::Run("Hello".into()))?;
+    /// while let Some(event)=events.recv().await {
+    ///     if matches!(event,AgentEvent::Done) {break;}
+    /// }
+    /// handle.shutdown().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn spawn(self) -> Result<(AgentHandle, mpsc::UnboundedReceiver<AgentEvent>), AgentError> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        Ok((self.spawn_with_events(events)?, receiver))
+    }
+
+    /// Use an existing event channel shared with tools and approval hooks.
+    /// Fails if there is no Tokio runtime. Await handle shutdown before exiting.
+    pub fn spawn_with_events(
+        self,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<AgentHandle, AgentError> {
+        let runtime =
+            Handle::try_current().map_err(|error| AgentError::Worker(error.to_string()))?;
+        let (input, commands) = mpsc::unbounded_channel();
+        let (finish, finished) = watch::channel(None);
+        let mut handle = self.commands();
+        handle.worker = Some(Worker {
+            input: std::sync::Arc::new(std::sync::Mutex::new(Some(input))),
+            finished,
+        });
+        runtime.spawn(async move {
+            let result = self.drive(commands, events).await;
+            finish.send_replace(Some(result.map_err(|error| error.to_string())));
+        });
+        Ok(handle)
+    }
+
+    /// Serialize idle operations. A prompt left over after a final reply starts
+    /// the next turn without asking the user to submit it again.
+    async fn drive(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<UserCommand>,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        let mut next = None;
+        loop {
+            let input = match next.take() {
+                Some(prompt) => prompt,
+                None => match commands.recv().await {
+                    Some(UserCommand::Run(prompt)) => prompt,
+                    Some(UserCommand::ClearContext) => {
+                        self.clear_context().await?;
+                        continue;
+                    }
+                    Some(UserCommand::Shutdown) | None => break,
+                    // Replies bypass the mailbox. Idle cancellation has no effect.
+                    Some(
+                        UserCommand::CancelGeneration | UserCommand::InterventionResponse { .. },
+                    ) => continue,
+                },
+            };
+            let control = self.commands();
+            let session = self.session_id().clone();
+            // Reserve before dispatch so a cancellation right behind Run is observable.
+            let active = control
+                .begin(&session)
+                .ok_or_else(|| AgentError::Worker("agent already running".into()))?;
+            let runtime = Handle::current();
+            let output = events.clone();
+            let mut task = tokio::task::spawn_blocking(move || {
+                let result = runtime.block_on(self.run_reserved(&input, Some(output)));
+                (self, result)
+            });
+            let mut boundary = Boundary::Next;
+            let result = loop {
+                let command = tokio::select! {
+                    biased;
+                    completed = &mut task => break completed,
+                    command = commands.recv() => command,
+                };
+                match command {
+                    Some(UserCommand::Run(prompt)) => {
+                        // A cancelling turn still owns the agent until tools finish.
+                        if let Err(error) = control.enqueue(&session, prompt) {
+                            control.cancel();
+                            boundary = Boundary::Failed(error.into());
+                            break task.await;
+                        }
+                    }
+                    Some(UserCommand::CancelGeneration) => control.cancel(),
+                    Some(UserCommand::ClearContext) => {
+                        control.cancel();
+                        boundary = Boundary::Clear;
+                        break task.await;
+                    }
+                    Some(UserCommand::Shutdown) | None => {
+                        commands.close();
+                        control.cancel();
+                        boundary = Boundary::Close;
+                        break task.await;
+                    }
+                    // Replies are dispatched synchronously by AgentHandle::send.
+                    Some(UserCommand::InterventionResponse { .. }) => continue,
+                }
+            };
+            drop(active);
+            let outcome;
+            (self, outcome) = match result {
+                Ok(completed) => completed,
+                Err(_) => {
+                    // Never forward a panic payload containing application data.
+                    let error =
+                        AgentError::Worker("run task interrupted; reopen the session".into());
+                    let _ = events.send(AgentEvent::RunFailed {
+                        error: error.to_string(),
+                    });
+                    let _ = events.send(AgentEvent::Done);
+                    return Err(error);
+                }
+            };
+            // Ordinary failures have already emitted their terminal events. An
+            // uncertain recorder or session must never be reused by another turn.
+            if let Err(error @ (AgentError::Record(_) | AgentError::Session(_))) = outcome {
+                commands.close();
+                self.close().await?;
+                return Err(error);
+            }
+            match boundary {
+                Boundary::Close => break,
+                Boundary::Failed(error) => {
+                    self.close().await?;
+                    return Err(error);
+                }
+                Boundary::Clear => self.clear_context().await?,
+                Boundary::Next => next = self.ctx.pending_hints.next_prompt(&session)?,
+            }
+        }
+        self.close().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{
+        RecordingTool, ScriptedStreamClient, client, final_answer_chunks, tool_chunk,
+    };
+    use super::*;
+    use crate::{
+        PendingHints,
+        engine::AgentHook,
+        provider::{Message, Role},
+    };
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    /// Propagate setup and timeout failures without losing their cause.
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// Wait for the terminal marker without consuming the next turn's events.
+    async fn turn(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> TestResult<Vec<AgentEvent>> {
+        let mut received = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await? {
+            if matches!(event, AgentEvent::Done) {
+                return Ok(received);
+            }
+            received.push(event);
+        }
+        Err("worker closed before Done".into())
+    }
+
+    /// Pause the first reply after publication so input cannot join its request.
+    struct PauseReply(Arc<Notify>);
+    #[crate::async_trait]
+    impl AgentHook for PauseReply {
+        async fn after_llm_call(
+            &self,
+            _: &str,
+            response: &Message,
+            _: &crate::Memory,
+        ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+            if response.content == "first answer" {
+                self.0.notified().await;
+            }
+            Ok(None)
+        }
+    }
+
+    /// Wait for mailbox delivery, without relying on relative thread speed.
+    async fn buffered(hints: &PendingHints, count: usize) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hints.snapshot()?.len() < count {
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), crate::memory::ContextError>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    /// Messages submitted during the final reply must start a follow-up without
+    /// cancellation, extra Enter presses or duplicated user records.
+    #[tokio::test]
+    async fn late_prompts_start_one_follow_up_in_fifo_order() -> TestResult {
+        let gate = Arc::new(Notify::new());
+        let model = ScriptedStreamClient::new([
+            final_answer_chunks("first answer"),
+            final_answer_chunks("second answer"),
+        ]);
+        let agent = Agent::builder(model, "test")
+            .hook(PauseReply(gate.clone()))
+            .build()?;
+        let hints = agent.ctx.pending_hints.clone();
+        let (handle, mut events) = agent.spawn()?;
+        handle.send(UserCommand::Run("first".into()))?;
+        // A streaming preview proves that dispatch has already started.
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv()).await? {
+                Some(AgentEvent::Token(_)) => break,
+                None | Some(AgentEvent::Done) => return Err("missing preview".into()),
+                _ => {}
+            }
+        }
+        for text in ["second", "third"] {
+            handle.send(UserCommand::Run(text.into()))?;
+        }
+        buffered(&hints, 2).await?;
+        gate.notify_one();
+        assert!(matches!(
+            turn(&mut events).await?.last(),
+            Some(AgentEvent::RunCompleted { .. })
+        ));
+        let follow = turn(&mut events).await?;
+        assert!(
+            matches!(follow.first(),Some(AgentEvent::RunStarted{user_input,..}) if user_input=="second")
+        );
+        assert!(matches!(
+            follow.last(),
+            Some(AgentEvent::RunCompleted { .. })
+        ));
+        let copy = handle.memory().read()?;
+        assert_eq!(
+            copy.messages()
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "first answer", "second", "third", "second answer"]
+        );
+        handle.send(UserCommand::Shutdown)?;
+        assert!(matches!(
+            handle.send(UserCommand::Run("late".into())),
+            Err(crate::UserCommandError::Closed)
+        ));
+        handle.shutdown().await?;
+        assert!(events.recv().await.is_none());
+        Ok(())
+    }
+
+    /// Block approval on a dedicated thread until the UI answers or cancels.
+    struct Approval {
+        /// Dedicated router shared with the managed agent.
+        router: Arc<crate::ResponseRouter>,
+        /// Test notification after registering the blocking receiver.
+        ready: Arc<Notify>,
+    }
+    impl AgentHook for Approval {
+        fn before_tool_call(&self, _: &str, _: &crate::ToolCall) -> Result<(), AgentError> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            self.router.register("approve".into(), tx);
+            self.ready.notify_one();
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| AgentError::Cancelled)?;
+            Ok(())
+        }
+    }
+
+    /// Run on a single-thread Tokio executor to detect blocked command delivery.
+    #[tokio::test]
+    async fn commands_during_approval_preserve_tool_pairs_and_allow_reuse() -> TestResult {
+        for cancel in [false, true] {
+            let router = Arc::new(crate::ResponseRouter::new());
+            let ready = Arc::new(Notify::new());
+            let model = ScriptedStreamClient::new([
+                vec![Ok(tool_chunk(Some("tool_calls")))],
+                final_answer_chunks("done"),
+            ]);
+            let agent = Agent::builder(model, "test")
+                .response_router(router.clone())
+                .hook(Approval {
+                    router,
+                    ready: ready.clone(),
+                })
+                .tool(RecordingTool(Default::default()))
+                .build()?;
+            let hints = agent.ctx.pending_hints.clone();
+            let (handle, mut events) = agent.spawn()?;
+            handle.send(UserCommand::Run("first".into()))?;
+            tokio::time::timeout(Duration::from_secs(5), ready.notified()).await?;
+            if cancel {
+                handle.send(UserCommand::CancelGeneration)?;
+                assert!(matches!(
+                    turn(&mut events).await?.last(),
+                    Some(AgentEvent::Cancelled)
+                ));
+                handle.send(UserCommand::ClearContext)?;
+                handle.send(UserCommand::Run("fresh".into()))?;
+            } else {
+                handle.send(UserCommand::Run("extra".into()))?;
+                buffered(&hints, 1).await?;
+                assert_eq!(handle.memory().with_read(crate::Memory::len)?, 1);
+                handle.send(UserCommand::InterventionResponse {
+                    request_id: "approve".into(),
+                    response: crate::InterventionResponse {
+                        chosen: Some(0),
+                        custom_text: None,
+                    },
+                })?;
+            }
+            assert!(matches!(
+                turn(&mut events).await?.last(),
+                Some(AgentEvent::RunCompleted { .. })
+            ));
+            let copy = handle.memory().read()?;
+            if cancel {
+                assert_eq!(copy.len(), 2);
+                assert_eq!(copy.messages()[0].content, "fresh");
+            } else {
+                assert_eq!(copy.messages()[2].role, Role::Tool);
+                assert_eq!(copy.messages()[3].content, "extra");
+            }
+            handle.shutdown().await?;
+            handle.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// Hold request preparation open to exercise the last safe input boundary.
+    struct Preparing {
+        /// Signal that the initial user input is committed.
+        entered: Arc<Notify>,
+        /// Allow the test to release the hook or cancel it through the handle.
+        resume: Arc<Notify>,
+    }
+
+    #[crate::async_trait]
+    impl AgentHook for Preparing {
+        async fn before_llm_call(
+            &self,
+            _: &str,
+            _: &crate::Memory,
+        ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            Ok(None)
+        }
+    }
+
+    /// A prompt received during preparation belongs in this request. Shutdown
+    /// during the same wait must cancel promptly and release the session writer.
+    #[tokio::test]
+    async fn prepared_input_and_shutdown_replay_at_confirmed_boundaries() -> TestResult {
+        use crate::{in_ram::InRAMStore, persistence::Session};
+        for close in [false, true] {
+            let store = Arc::new(InRAMStore::new());
+            let session = Session::create(store.clone()).await?;
+            let id = session.id();
+            let entered = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            let model = client();
+            let requests = model.requests.clone();
+            let agent = Agent::builder(model, "m")
+                .session(session)
+                .hook(Preparing {
+                    entered: entered.clone(),
+                    resume: resume.clone(),
+                })
+                .build()?;
+            let hints = agent.ctx.pending_hints.clone();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let handle = agent.spawn_with_events(tx)?;
+            handle.send(UserCommand::Run("first".into()))?;
+            tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+            if close {
+                tokio::time::timeout(Duration::from_secs(5), handle.shutdown()).await??;
+                assert!(matches!(
+                    turn(&mut events).await?.last(),
+                    Some(AgentEvent::Cancelled)
+                ));
+                assert!(requests.lock().map_err(|_| "requests poisoned")?.is_empty());
+            } else {
+                handle.send(UserCommand::Run("second".into()))?;
+                buffered(&hints, 1).await?;
+                resume.notify_one();
+                assert!(matches!(
+                    turn(&mut events).await?.last(),
+                    Some(AgentEvent::RunCompleted { .. })
+                ));
+                handle.shutdown().await?;
+                let sent = requests.lock().map_err(|_| "requests poisoned")?;
+                assert_eq!(sent.len(), 1);
+                assert_eq!(
+                    sent[0]
+                        .iter()
+                        .map(|m| m.content.as_str())
+                        .collect::<Vec<_>>(),
+                    ["first", "second"]
+                );
+            }
+            let restored = Session::open(store, id).await?;
+            assert_eq!(
+                restored.memory().messages(),
+                handle.memory().read()?.messages()
+            );
+            restored.close().await?;
+        }
+        Ok(())
+    }
+
+    /// A worker must never hold its own mailbox open through an internal clone.
+    #[tokio::test]
+    async fn dropping_last_handle_closes_idle_worker() -> TestResult {
+        let (handle, mut events) = Agent::builder(client(), "test").build()?.spawn()?;
+        drop(handle);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}

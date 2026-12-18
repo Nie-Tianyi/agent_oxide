@@ -2,7 +2,7 @@
 //! them to readers and keep the replacement active if the old writer fails to close.
 
 use super::{Agent, AgentError};
-use crate::events::{EventKind, RunId};
+
 use crate::provider::LLMClient;
 
 impl<C: LLMClient> Agent<C> {
@@ -20,15 +20,7 @@ impl<C: LLMClient> Agent<C> {
         if self.ctx.session.is_none() {
             return Err(crate::persistence::StoreError::Invalid("no session attached").into());
         }
-        {
-            let mut memory = self.lock_memory()?;
-            self.ctx
-                .pending_hints
-                .bind(Some(self.session_id()), next.id(), || {
-                    next.shared_memory().follow(&self.ctx.memory)
-                })?;
-            *memory = std::mem::take(&mut next.memory);
-        }
+        self.ctx.manager().switch_session(&mut next)?;
         self.ctx.session_id = next.id();
         self.ctx.delivery.recorders = vec![next.recorder()];
         if let Some(previous) = self.ctx.session.replace(next) {
@@ -70,65 +62,27 @@ impl<C: LLMClient> Agent<C> {
         Ok(())
     }
 
-    /// Clear the active context without deleting history or changing the UUID.
-    /// Usage remains cumulative. The next run can re-seed dynamic system messages.
-    pub async fn clear_context(&mut self) -> Result<(), AgentError> {
-        let snapshot = self.memory().read()?;
-        if !snapshot.is_empty() {
-            let patch = snapshot.patch("clear", vec![crate::memory::ContextOperation::Clear])?;
-            self.apply_patch(patch).await?;
+    /// Borrow the idle agent exclusively for validated edits. No lock is held during I/O.
+    pub fn memory_mut(&mut self) -> crate::memory::MemoryEditor<'_> {
+        crate::memory::MemoryEditor {
+            manager: self.ctx.manager(),
+            session: self.ctx.session.as_ref(),
         }
-        self.ctx.pending_hints.drain(self.session_id())?;
-        Ok(())
     }
 
-    /// Apply an idle application edit such as a skill, clear or user action.
-    /// A stale snapshot or failed commit leaves the active context intact.
+    /// Clear messages and hints, retaining history and cumulative usage.
+    pub async fn clear_context(&mut self) -> Result<(), AgentError> {
+        self.memory_mut().clear().await
+    }
+
+    /// Apply one idle edit. Stale edits and failed confirmations leave memory intact.
     pub async fn apply_patch(
         &mut self,
         patch: crate::memory::ContextPatch,
     ) -> Result<(), AgentError> {
-        if let Some(session) = &self.ctx.session {
-            session.enter()?;
-        }
-        let outcome = self.commit_patch(RunId::fresh(), patch).await;
-        if let Some(session) = &self.ctx.session
-            && !matches!(outcome, Err(AgentError::Record(_)))
-        {
-            session.leave();
-        }
-        outcome
-    }
-
-    /// Validate before I/O and publish under the same exclusive run ownership.
-    pub(super) async fn commit_patch(
-        &self,
-        run: RunId,
-        patch: crate::memory::ContextPatch,
-    ) -> Result<(), AgentError> {
-        let (patch, candidate) = self.memory().read()?.prepare_edit(patch)?;
-        let confirmed = if self.ctx.delivery.enabled() {
-            Some(
-                self.ctx
-                    .delivery
-                    .confirm(
-                        self.session_id(),
-                        run,
-                        EventKind::ContextEdited(std::sync::Arc::new(patch)),
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
-        self.memory().publish(candidate)?;
-        if let Some(event) = confirmed {
-            self.ctx.delivery.observe(&event);
-        }
-        Ok(())
+        self.memory_mut().apply_patch(patch).await
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::test_support::client;
@@ -157,7 +111,7 @@ mod tests {
         Ok(())
     }
 
-    /// Retained snapshots stay fixed while both sets of readers follow later runs.
+    /// Detached copies stay fixed while both sets of readers follow later runs.
     #[tokio::test]
     async fn switching_sessions_preserves_readers_and_isolates_history()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -192,7 +146,10 @@ mod tests {
         ));
         hints.push(&next_id, "current")?;
         agent.run("second input").await?;
-        assert!(Arc::ptr_eq(&original_reader.read()?, &next_reader.read()?));
+        assert_eq!(
+            original_reader.read()?.messages(),
+            next_reader.read()?.messages()
+        );
         assert!(
             next_reader
                 .read()?
@@ -206,7 +163,7 @@ mod tests {
         let restored = Session::open(store.clone(), original_id).await?;
         assert_eq!(restored.memory().messages(), before.messages());
         agent.switch_session(restored).await?;
-        assert!(Arc::ptr_eq(&next_reader.read()?, &agent.memory().read()?));
+        assert_eq!(next_reader.read()?.context_id(), agent.session_id());
         assert_eq!(next_reader.read()?.messages(), before.messages());
         agent.close().await?;
         Ok(())

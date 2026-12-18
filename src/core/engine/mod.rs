@@ -29,6 +29,7 @@
 
 mod agent;
 mod builder;
+mod commands;
 mod context;
 mod hooks;
 pub mod intervention;
@@ -40,6 +41,7 @@ pub use agent::{
     RunOutcome,
 };
 pub use builder::AgentBuilder;
+pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender};
 pub use context::{EngineContext, EngineContextBuilder};
 pub use hooks::AgentHook;
 pub use panic::panic_message;

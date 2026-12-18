@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Agent::spawn()` and `spawn_with_events()` return a cloneable `AgentHandle`.
+  Use `UserCommand::Run(text)` for both new turns and follow-ups during a turn.
+  Pending input automatically starts a follow-up after a final reply. Both
+  builders accept `.response_router(...)` for approvals. Direct calls keep
+  their existing signatures and expose `Agent::commands()` for active runs.
+
 - Optional `persistence-sqlite` feature with `SqliteStore`, transactional
   session replay, cross-process writer locks and exact batch retries.
 
@@ -45,6 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking** Migrate `AgentHook::on_llm_start` and `context_patch` into
+  `before_llm_call(session_id, memory)`. Return `Ok(None)` for observation.
+  Stale proposals now fail the run. Use `after_llm_call` for committed text
+  replies. Tool requests skip this callback.
+- Use `agent.memory_mut().apply_patch(patch)` or `agent.memory_mut().clear()`
+  for idle edits. The existing Agent methods remain available.
+
 - **Breaking** Storage adapters must handle `SessionRecord::Seeded` and
   return `SessionMetadata::origin`. Existing v1 native creation records remain readable.
 
@@ -54,8 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   additional measurement fields in exhaustive matches. Replace
   `Memory::usage_history` with bounded `usage_totals` or read the trajectory.
 
-- **Breaking** `SharedMemory` now exposes immutable snapshots. Use
-  `Memory::messages()` and `AgentHook::context_patch` for versioned edits.
+- **Breaking** `SharedMemory::read()` now returns an owned `Memory` instead
+  of `Arc<Memory>`. Use `with_read` for short queries without copying messages.
+  Live updates no longer require copy-on-write. Session storage is unchanged.
+  Use `Memory::messages()` and `AgentHook::before_llm_call` for versioned edits.
   Queue hints with their originating session ID. Agent Kit accepts sessions.
 - Session replay now preserves pre-compaction bodies and records context
   versions, user tool requests and ordered edits. Exhaustive event matches

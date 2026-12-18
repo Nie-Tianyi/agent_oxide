@@ -112,19 +112,16 @@ impl<C: LLMClient> Agent<C> {
                 &body,
             )
             .await?;
-        let confirmed = if delivery.enabled() {
-            Some(
-                delivery
-                    .confirm(session, run, EventKind::ToolGroupCommitted(request.id))
-                    .await?,
+        self.ctx
+            .manager()
+            .commit_tool_group(
+                run,
+                delivery.enabled().then_some(request.id),
+                &request.body,
+                vec![(key, body)],
             )
-        } else {
-            None
-        };
-        self.lock_memory()?
-            .append_tool_group((request.id, (*request.body).clone()), vec![(key, body)]);
-        if let Some(event) = confirmed {
-            delivery.observe(&event);
+            .await?;
+        if delivery.enabled() {
             delivery
                 .publish(
                     session,
@@ -390,28 +387,10 @@ impl<C: LLMClient> Agent<C> {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| AgentError::Memory("missing tool result".into()))?;
-        let confirmed = if let Some(request) = request {
-            Some(
-                self.ctx
-                    .delivery
-                    .confirm(
-                        self.session_id(),
-                        run_id,
-                        EventKind::ToolGroupCommitted(request),
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
-        self.lock_memory()?.append_tool_group(
-            (request.unwrap_or_else(MessageId::fresh), assistant.clone()),
-            messages,
-        );
-        if let Some(event) = confirmed {
-            self.ctx.delivery.observe(&event)
-        }
-        Ok(())
+        self.ctx
+            .manager()
+            .commit_tool_group(run_id, request, assistant, messages)
+            .await
     }
 }
 
@@ -725,7 +704,7 @@ mod tests {
             ]
             .map(|(id, status)| (id.to_owned(), status))
         );
-        let memory = agent.memory().read().unwrap().clone();
+        let memory = agent.memory().read().unwrap();
         let results = &memory.messages()[2..8];
         assert_eq!(
             results

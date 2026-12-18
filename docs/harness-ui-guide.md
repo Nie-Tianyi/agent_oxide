@@ -3,7 +3,7 @@
 > **Goal:** build the two user-owned layers of the four-layer architecture —
 > the **Harness** (multi-agent orchestration, SKILLs, plugins) and the **UI**
 > (TUI / GUI / CLI / WebUI) — with the ordinary core APIs: `Agent::builder`,
-> hooks, the `AgentEvent` stream, and `ResponseRouter`. No proc macros
+> hooks, the `AgentEvent` stream, and `UserCommand`. No proc macros
 > involved.
 
 | Layer | Contents | Built here |
@@ -19,7 +19,7 @@ The core APIs you will use:
   an agent with tools, memory, hooks, and loop limits.
 - `AgentHook` — the 12-callback lifecycle interface.
 - `AgentEvent` — the streaming event channel that drives any UI.
-- `ResponseRouter` — routes user decisions back to blocking hooks/tools.
+- `UserCommand` — cancel, queue a hint or answer a pending intervention through `agent.commands()`.
 - `SkillRegistry` / `SubagentTool` / `SharedMemory` — harness building blocks.
 
 ## Part I — The Harness layer
@@ -50,8 +50,8 @@ implementations and can be registered independently.
 | -------- | -------------- |
 | `on_run_start` / `on_run_finish` | observe |
 | `on_step_start` | observe |
-| `on_llm_start` / `on_llm_retry` / `on_llm_end` / `on_llm_error` | observe |
-| `context_patch` | return a versioned edit or error |
+| `on_llm_retry` / `on_llm_end` / `on_llm_error` | observe |
+| `before_llm_call`, `after_llm_call` | return a versioned edit or error |
 | `before_tool_call` | **block** — return `Err` to reject the call |
 | `after_tool_call` / `on_tool_failed` / `on_tool_rejected` | observe |
 
@@ -59,7 +59,7 @@ Two rules to remember:
 
 - Hooks run in **registration order** — order matters when hooks depend on
   each other (e.g. run cheap policy checks before sandbox approval).
-- The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` one hook at a time.
+- The engine awaits `on_run_start`, the two editing callbacks and `on_run_finish` one hook at a time.
   Use `.await` for model calls and release any lock guards first.
 
 For run counters, register an `Arc<RunMetrics>` with `.metrics(metrics.clone())`.
@@ -86,7 +86,7 @@ wires the pieces together:
 
 1. **`SkillTool`** — the LLM calls `skill(name)` to activate one; it writes
    the content into the shared `ActiveSkills` state, and
-2. **`SkillHook`** proposes one versioned edit in `context_patch` when
+2. **`SkillHook`** proposes one versioned edit in `before_llm_call` when
    the active set changes. Restore its shared state from named skill blocks
    before starting the next turn.
 
@@ -145,7 +145,10 @@ recursion safety contract, and the 0.6.2 → 0.7.0 migration steps.
 **Collaboration** uses a single writer per session. To hand a conversation
 to another agent, close the owner, reopen by UUID, and pass the restored
 session to the next builder. For parallel child agents, use a read-only
-parent snapshot and a separate working context.
+parent handle. The subagent copies only the requested non-system messages.
+For UI counters use `reader.with_read(|memory| memory.len())?`. Keep the
+closure short and synchronous. Use `reader.read()?` to copy all messages
+when the view must survive across awaits.
 
 ### 4. A recommended full harness
 
@@ -222,8 +225,7 @@ The events you will render:
 ### 6. A minimal CLI
 
 ```rust,ignore
-use agent_oxide::prelude::*;
-use tokio::sync::mpsc;
+use agent_oxide::{prelude::*, AgentEvent, InterventionResponse};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -233,11 +235,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .system_prompt("You are a helpful assistant.")
         .build()?;
 
-    let router = Arc::new(ResponseRouter::new());
-    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (handle, mut rx) = agent.spawn()?;
+    let commands = handle.clone();
 
     // UI task — consumes events, never touches the agent.
-    let ui_router = Arc::clone(&router);
+
     let ui = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
@@ -254,10 +256,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line).ok();
                     let chosen = line.trim().parse::<usize>().ok();
-                    ui_router.route(
-                        &req.request_id,
-                        InterventionResponse { chosen, custom_text: None },
-                    );
+                    if let Err(error) = commands.send(UserCommand::InterventionResponse {
+                        request_id: req.request_id.clone(),
+                        response: InterventionResponse { chosen, custom_text: None },
+                    }) {
+                        eprintln!("Could not deliver reply: {error}");
+                    }
                 }
                 AgentEvent::RunCompleted { .. } => println!("\n[completed]"),
                 AgentEvent::Done => break,
@@ -266,17 +270,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Main task — runs the agent.
-    let answer = agent
-        .run_with_events("Draft a release checklist for v0.6.", tx)
-        .await?;
-    println!("\n{answer}");
+    handle.send(UserCommand::Run("Draft a release checklist.".into()))?;
     ui.await?;
+    handle.shutdown().await?;
     Ok(())
 }
 ```
 
 ### 7. How interventions work end to end
+
+Register the same dedicated router on the agent builder with
+`.response_router(router.clone())` and on every approval hook or tool.
+Use `agent.spawn_with_events(tx)?` when a hook already has an event sender.
+The UI sends every prompt as `UserCommand::Run(text)`. The worker accepts
+input before dispatch or buffers it while the model or tools are working.
+After the final answer it starts a follow-up for any unconsumed input.
+Keep receiving events after `Done` for multi-turn sessions. Send
+`UserCommand::CancelGeneration` only for an explicit stop.
+Await `handle.shutdown()` before exiting.
 
 When a hook or tool needs a decision (sandbox approval, an LLM question), it:
 
@@ -294,17 +305,17 @@ tx_events.send(AgentEvent::InterventionRequired(request)).ok();
 let response = rx_sync.recv(); // blocks until the UI routes a response
 
 // UI side:
-router.route(&request_id, InterventionResponse {
-    chosen: Some(2),           // index into request.options
-    custom_text: None,         // or Some(text) for a "…" option
-});
+commands.send(UserCommand::InterventionResponse {
+    request_id,
+    response: InterventionResponse { chosen: Some(2), custom_text: None },
+})?;
 ```
 
 ### 8. Rendering directions
 
 - **CLI** — `println!` over the stream, stdin for interventions (this guide).
 - **TUI** — render tokens into a text pane and tool progress into a status
-  bar (ratatui-style); route choices through the `ResponseRouter`.
+  bar (ratatui-style); send choices through `UserCommand`.
 - **WebUI** — forward events to the browser over WebSocket / SSE; the run
   task stays server-side, one event loop per session.
 - **GUI** — same stream, any widget framework; keep rendering in the UI
@@ -317,7 +328,7 @@ UI by replacing only the event consumer.
 
 - **Harness** = `Agent::builder` + hooks (plugins) + `SkillRegistry`
   (SKILLs) + `SubagentTool` / shared memory (multi-agent orchestration).
-- **UI** = `run_with_events` + `ResponseRouter` (interventions), a pure
+- **UI** = `run_with_events` + `UserCommand`, a pure
   consumer of `AgentEvent`.
 
 Both layers are consumer code on top of the core APIs — see

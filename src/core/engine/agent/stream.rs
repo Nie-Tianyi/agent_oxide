@@ -472,6 +472,20 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(120));
         assert_eq!(agent.memory().read().unwrap().len(), 1);
 
+        // A command interrupts a stalled provider without a separately wired watch.
+        // The next invocation should reach the provider and time out normally.
+        let commands = agent.commands();
+        let (cancelled, ()) = tokio::join!(agent.run("cancel"), async {
+            tokio::task::yield_now().await;
+            assert!(commands.send(crate::UserCommand::CancelGeneration).is_ok());
+        });
+        assert!(matches!(cancelled, Err(AgentError::Cancelled)));
+        assert!(commands.send(crate::UserCommand::CancelGeneration).is_ok());
+        assert!(matches!(
+            agent.run("again").await,
+            Err(AgentError::StreamTimeout)
+        ));
+
         use crate::persistence::{Session, load_trajectory};
         let entered = Arc::new(tokio::sync::Notify::new());
         let store = Arc::new(crate::in_ram::InRAMStore::new());

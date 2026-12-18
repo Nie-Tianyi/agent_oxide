@@ -1,0 +1,285 @@
+//! A single command interface for managed conversations and direct calls.
+//! Only external handles own mailbox senders so dropping them closes the worker.
+
+use super::{InterventionResponse, ResponseRouter};
+use crate::{PendingHints, SharedMemory, events::SessionId, memory::ContextError};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, watch};
+
+/// User input for a conversation. Each submitted prompt is delivered once.
+pub enum UserCommand {
+    /// Interrupt model waits, release pending approvals and drain dispatched tools.
+    CancelGeneration,
+    /// Submit text. A managed agent starts a turn if idle or buffers it while busy.
+    Run(String),
+    /// Stop active work and clear the conversation before processing later input.
+    ClearContext,
+    /// Drain active work and close the managed session.
+    Shutdown,
+    /// Answer a pending intervention exactly once.
+    InterventionResponse {
+        /// Identity from AgentEvent::InterventionRequired.
+        request_id: String,
+        /// Choice or free-form answer supplied by the user.
+        response: InterventionResponse,
+    },
+}
+
+/// Reason an in-process command could not be delivered.
+#[derive(Debug, thiserror::Error)]
+pub enum UserCommandError {
+    /// The worker has stopped accepting commands.
+    #[error("agent worker closed")]
+    Closed,
+    /// An idle operation requires a worker created by Agent::spawn.
+    #[error("command requires a spawned agent")]
+    NotSpawned,
+    /// The run has ended, is stopping, or has not started.
+    #[error("no running agent accepts this command")]
+    Inactive,
+    /// The intervention expired, already received a reply or disconnected.
+    #[error("intervention {0} is no longer pending")]
+    InterventionUnavailable(String),
+    /// The hint queue rejected the current session or could not be locked.
+    #[error("queue user hint: {0}")]
+    Hint(#[from] ContextError),
+}
+
+/// A single state transition reserves the writer and binds hints to its session.
+enum State {
+    /// No invocation owns the agent.
+    Idle,
+    /// The current run accepts hints and approvals.
+    Running(SessionId),
+    /// No more input until the current invocation releases ownership.
+    Cancelling,
+}
+
+/// Mailbox and shared completion receipt for all external handle clones.
+#[derive(Clone)]
+pub(super) struct Worker {
+    /// Take the only sender on shutdown so every clone rejects later submissions.
+    pub(super) input: Arc<Mutex<Option<mpsc::UnboundedSender<UserCommand>>>>,
+    /// Published after the writer has closed, including shutdown failures.
+    pub(super) finished: watch::Receiver<Option<Result<(), String>>>,
+}
+
+/// Compatibility name for controls obtained from Agent::commands.
+pub type UserCommandSender = AgentHandle;
+
+/// Clone this handle for UI tasks. Spawned agents accept new turns while idle.
+/// Direct callers retain ownership of starting and closing their agent.
+#[derive(Clone)]
+pub struct AgentHandle {
+    /// Only spawned handles schedule new turns.
+    pub(super) worker: Option<Worker>,
+    /// Read-only view shared with the agent.
+    memory: SharedMemory,
+    /// Wake asynchronous waits and serialize run transitions.
+    state: watch::Sender<State>,
+    /// Shared queue drained before preparing the next request.
+    hints: PendingHints,
+    /// The same router used by the application's hooks and tools.
+    router: Arc<ResponseRouter>,
+}
+
+impl AgentHandle {
+    /// Bind commands to the validated engine's existing resources.
+    pub(super) fn new(
+        memory: SharedMemory,
+        hints: PendingHints,
+        router: Arc<ResponseRouter>,
+    ) -> Self {
+        Self {
+            worker: None,
+            memory,
+            state: watch::channel(State::Idle).0,
+            hints,
+            router,
+        }
+    }
+
+    /// Inspect the conversation without owning the running agent.
+    pub fn memory(&self) -> &SharedMemory {
+        &self.memory
+    }
+
+    /// Enqueue a command or route an approval directly to its waiting tool.
+    /// A reply can block briefly on a rendezvous channel. A successful enqueue
+    /// does not imply completion. Direct handles only accept input during a run.
+    pub fn send(&self, command: UserCommand) -> Result<(), UserCommandError> {
+        if let Some(worker) = &self.worker {
+            // Linearize submissions with shutdown, releasing the lock before routing a reply.
+            let mut input = worker.input.lock().map_err(|_| UserCommandError::Closed)?;
+            let sender = input
+                .as_ref()
+                .filter(|tx| !tx.is_closed())
+                .ok_or(UserCommandError::Closed)?;
+            if matches!(command, UserCommand::Shutdown) {
+                input.take();
+                return Ok(());
+            }
+            if !matches!(command, UserCommand::InterventionResponse { .. }) {
+                return sender.send(command).map_err(|_| UserCommandError::Closed);
+            }
+        }
+        match command {
+            UserCommand::ClearContext | UserCommand::Shutdown => {
+                return Err(UserCommandError::NotSpawned);
+            }
+            UserCommand::CancelGeneration => {
+                self.cancel();
+            }
+            UserCommand::Run(text) => {
+                // Keep the session stable through the short synchronous enqueue.
+                let state = self.state.borrow();
+                let State::Running(session) = &*state else {
+                    return Err(UserCommandError::Inactive);
+                };
+                self.hints.push(session, text)?;
+            }
+            UserCommand::InterventionResponse {
+                request_id,
+                response,
+            } => {
+                if !matches!(*self.state.borrow(), State::Running(_)) {
+                    return Err(UserCommandError::Inactive);
+                }
+                // Release the state guard before a potentially blocking send.
+                if !self.router.route(&request_id, response) {
+                    return Err(UserCommandError::InterventionUnavailable(request_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Request shutdown and await the same close result from any handle clone.
+    /// Dropping this future does not interrupt shutdown once requested.
+    pub async fn shutdown(&self) -> Result<(), super::AgentError> {
+        let worker = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| super::AgentError::Worker("direct agents use Agent::close".into()))?;
+        let mut finished = worker.finished.clone();
+        // The mailbox may already be closed by an earlier shutdown or a fatal run.
+        let _ = self.send(UserCommand::Shutdown);
+        let receipt = finished.wait_for(Option::is_some).await.map_err(|_| {
+            super::AgentError::Worker("worker exited without a close receipt".into())
+        })?;
+        match receipt.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(super::AgentError::Worker(error.clone())),
+            None => Err(super::AgentError::Worker("missing close receipt".into())),
+        }
+    }
+
+    /// Queue accepted text during a managed turn, including its cancellation drain.
+    pub(super) fn enqueue(&self, session: &SessionId, text: String) -> Result<(), ContextError> {
+        self.hints.push(session, text)
+    }
+
+    /// Stop the current invocation once, releasing any pending approvals.
+    pub(super) fn cancel(&self) {
+        self.state.send_if_modified(|state| {
+            if !matches!(state, State::Running(_)) {
+                return false;
+            }
+            // Prevent a late registration from blocking after the signal.
+            self.router.suspend();
+            *state = State::Cancelling;
+            true
+        });
+    }
+    /// Reserve exclusive run ownership. Dropping the guard resets command state
+    /// even when the run future is abandoned. Session recovery is independent.
+    pub(super) fn begin(&self, session: &SessionId) -> Option<ActiveRun<'_>> {
+        self.state
+            .send_if_modified(|state| {
+                if !matches!(state, State::Idle) {
+                    return false;
+                }
+                *state = State::Running(session.clone());
+                true
+            })
+            .then(|| ActiveRun(self))
+    }
+
+    /// Check the current invocation without retaining a watch guard.
+    pub(super) fn stopping(&self) -> bool {
+        matches!(*self.state.borrow(), State::Cancelling)
+    }
+
+    /// Wake immediately on cancellation, including a signal sent before subscription.
+    pub(super) async fn cancelled(&self) {
+        let mut state = self.state.subscribe();
+        // This sender remains alive throughout the wait.
+        let _ = state
+            .wait_for(|state| matches!(state, State::Cancelling))
+            .await;
+    }
+}
+
+/// Release the run only after its terminal delivery, or on task cancellation.
+pub(super) struct ActiveRun<'a>(&'a AgentHandle);
+
+impl Drop for ActiveRun<'_> {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| {
+            if matches!(state, State::Cancelling) {
+                self.0.router.resume();
+            }
+            *state = State::Idle;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Buffered replies isolate routing from thread scheduling. A pending receiver
+    /// must disconnect on cancellation and a fresh run must accept new approvals.
+    #[test]
+    fn cancellation_releases_approvals_and_next_run_routes_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let router = Arc::new(ResponseRouter::new());
+        let commands = AgentHandle::new(
+            SharedMemory::default(),
+            PendingHints::default(),
+            router.clone(),
+        );
+        let session = SessionId::fresh();
+        assert!(matches!(
+            commands.send(UserCommand::Run("idle".into())),
+            Err(UserCommandError::Inactive)
+        ));
+        let run = commands.begin(&session).ok_or("first run busy")?;
+        let (pending, waiting) = std::sync::mpsc::sync_channel(1);
+        router.register("first".into(), pending);
+        commands.send(UserCommand::CancelGeneration)?;
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(commands.begin(&session).is_none());
+        drop(run);
+        let _next = commands.begin(&session).ok_or("next run busy")?;
+        let (response, received) = std::sync::mpsc::sync_channel(1);
+        router.register("next".into(), response);
+        let approve = || UserCommand::InterventionResponse {
+            request_id: "next".into(),
+            response: InterventionResponse {
+                chosen: Some(0),
+                custom_text: None,
+            },
+        };
+        commands.send(approve())?;
+        assert_eq!(received.try_recv()?.chosen, Some(0));
+        assert!(matches!(
+            commands.send(approve()),
+            Err(UserCommandError::InterventionUnavailable(_))
+        ));
+        Ok(())
+    }
+}

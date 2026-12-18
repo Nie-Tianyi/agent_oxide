@@ -9,7 +9,7 @@
 //! - An [`ActiveSkills`] type alias for tracking which skills are active
 //! - [`SkillTool`] — lets the LLM load a skill by name
 //! - [`SkillHook`] — injects active skills as System messages on every
-//!   `on_llm_start`
+//!   `before_llm_call`
 //!
 //! # Example
 //!

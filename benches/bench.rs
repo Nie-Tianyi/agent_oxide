@@ -63,8 +63,15 @@ fn memory_render(c: &mut Criterion) {
         ));
     }
     let mem = SharedMemory::from(guard);
+    // Contrast inspecting one scalar with copying the complete active context.
+    c.bench_function("memory/with_read_len_50", |b| {
+        b.iter(|| black_box(mem.with_read(Memory::len)));
+    });
+    c.bench_function("memory/read_owned_50", |b| {
+        b.iter(|| black_box(mem.read()));
+    });
     c.bench_function("memory/to_context_vec_50", |b| {
-        b.iter(|| black_box(mem.read().expect("lock poisoned").to_context_vec()));
+        b.iter(|| black_box(mem.with_read(Memory::to_context_vec)));
     });
 }
 

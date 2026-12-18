@@ -90,7 +90,7 @@ pub use deepseek::{DeepSeekClient, DeepSeekError, DeepSeekRequest, DeepSeekStrea
 
 /// Conversation memory management.
 pub use core::memory;
-pub use memory::{Memory, PendingHints, SharedMemory};
+pub use memory::{Memory, MemoryEditor, PendingHints, SharedMemory};
 
 /// Tool abstraction — `Tool` trait, `ToolRegistry`, and JSON Schema generation.
 pub use core::tools;
@@ -102,9 +102,9 @@ pub use async_trait::async_trait;
 /// Agent engine — ReAct loop, `AgentHook` lifecycle, `AgentEvent` streaming.
 pub use core::engine;
 pub use engine::{
-    Agent, AgentBuilder, AgentError, AgentEvent, AgentHook, CallOrigin, EngineContext,
+    Agent, AgentBuilder, AgentError, AgentEvent, AgentHandle, AgentHook, CallOrigin, EngineContext,
     EngineContextBuilder, InterventionRequest, InterventionResponse, ResponseRouter, RunOutcome,
-    next_request_id,
+    UserCommand, UserCommandError, UserCommandSender, next_request_id,
 };
 
 /// Shared workspace utilities.
@@ -145,9 +145,9 @@ pub mod prelude {
     #[cfg(feature = "persistence-sqlite")]
     pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
-        Agent, AgentBuilder, AgentHook, DeepSeekClient, LLMClient, Memory, Message, Role,
-        SharedMemory, Tool, ToolRegistry, agent_impl, agent_kit, compact, deepseek, engine, events,
-        in_ram, jsonl, memory, observability, persistence, provider, sandbox, skills, subagent,
-        tool, tools, util,
+        Agent, AgentBuilder, AgentHandle, AgentHook, DeepSeekClient, LLMClient, Memory, Message,
+        Role, SharedMemory, Tool, ToolRegistry, UserCommand, UserCommandError, UserCommandSender,
+        agent_impl, agent_kit, compact, deepseek, engine, events, in_ram, jsonl, memory,
+        observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
     };
 }

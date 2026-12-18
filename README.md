@@ -138,7 +138,7 @@ Every feature is a module of `agent_oxide`:
 | ------ | ---- |
 | `provider` | `LLMClient` trait and shared types (`Message`, `ToolCall`, …) |
 | `deepseek` | DeepSeek API client |
-| `memory` | Read-only context snapshots, revisions and validated edits |
+| `memory` | Shared reads, independent copies and validated edits |
 | `tools` | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
 | `events` | Run identities, execution facts, observers and commit receipts |
 | `in_ram` | Process-local session history and exclusive writers |
@@ -227,20 +227,30 @@ identifies unresolved calls. Never retry tools automatically on recovery.
 
 ### Versioned context edits
 
-`agent.memory().read()?` returns an immutable snapshot. Its `messages()` and
-`references()` have the same order. Each reference pairs a stable message ID
-with a revision. A snapshot remains valid across awaits without holding a lock.
+The engine writes one live `Memory`. Choose a short read for status displays
+or an explicit copy for work that spans an await.
+
+```rust
+let count = agent.memory().with_read(|memory| memory.len())?;
+let copy: Memory = agent.memory().read()?;
+```
+
+`with_read` borrows the context under a read lock. Keep the closure short
+and synchronous, and avoid re-entering the handle. `read` clones the whole
+conversation. Changes to that copy stay local. Each entry in `messages()`
+has a matching ID and revision in `references()` for edits and replay.
+
 A shared handle may be attached to one engine. Give hooks and subagents
 `session.shared_memory()` when assembling a session-backed agent.
 After attachment, readers from either session follow the agent across
-`switch_session` calls. Previously acquired snapshots stay immutable.
+`switch_session` calls. Earlier copies remain independent.
 A failed hint queue binding leaves fresh memory available for another build.
 A successful build reserves its memory permanently, even after shutdown.
 
-Propose changes in `AgentHook::context_patch`. Each hook sees the preceding
+Return a patch from an editing callback such as `AgentHook::before_llm_call`. Async hooks share a working copy until a patch changes the context. Each hook sees the preceding
 hook's confirmed changes. The engine validates the session ID, version,
 references and complete tool groups before writing a delta. Failed writes
-stop dispatch. Stale proposals are discarded. A request records the version
+stop dispatch. Stale proposals return `ContextError::Stale`. A request records the version
 actually used. An unchanged marked block produces no event.
 
 ```rust
@@ -250,7 +260,7 @@ struct WorkspacePrompt;
 
 #[agent_oxide::async_trait]
 impl AgentHook for WorkspacePrompt {
-    async fn context_patch(&self, snapshot: &Memory)
+    async fn before_llm_call(&self, _: &str, snapshot: &Memory)
         -> Result<Option<ContextPatch>, AgentError>
     {
         Ok(snapshot.system_patch(
@@ -260,10 +270,10 @@ impl AgentHook for WorkspacePrompt {
 }
 ```
 
-For idle application actions use `agent.apply_patch(patch).await?`.
-`agent.clear_context().await?` retires active references and keeps the
+For idle application actions use `agent.memory_mut().apply_patch(patch).await?`.
+`agent.memory_mut().clear().await?` retires active references and keeps the
 history. Creating a new session allocates a different UUID. Use
-`PendingHints::push` with the originating session ID to queue user text.
+`handle.send(UserCommand::Run(text))?` during a run.
 Agent Kit accepts a prepared session through `BuildConfig::session`. Seed
 the blueprint prompt when creating it. Restored sessions own their prompt.
 
@@ -287,10 +297,10 @@ A writer reopening a valid prefix saves any unterminated final fragment to a
 unique `.partial` file before truncation. A corrupt complete frame stops
 recovery. Preserve the file for diagnosis.
 
-For cooperative cancellation, pass a boolean watch receiver to
-`EngineContextBuilder::cancellation`. Signal true, suspend outstanding approvals
-with `ResponseRouter::suspend`, then wait for tools and the run to finish.
-Reset the signal and resume the router before starting another run.
+Send `UserCommand::CancelGeneration` and await the run before reusing the
+agent. The command cancels model waits, releases registered approvals and
+allows dispatched tools to finish. Its state resets automatically. The older
+`EngineContextBuilder::cancellation` signal still requires a caller reset.
 Use `Agent::switch_session` only after draining old work. It replaces shared
 memory, clears pending hints and awaits the previous writer's close.
 A close error at that point leaves the new session installed.
@@ -511,14 +521,15 @@ All have default no-ops. Naming convention:
 | ------ | ------- |
 | `on_<event>` | Pure notification — cannot intervene |
 | `before_<action>` | Can intervene — return `Err` to block |
-| `after_<action>` | Observe result — cannot intervene |
+| `after_<action>` | Observe a completed operation or propose an edit at a documented boundary |
 
 Lifecycle notifications and tool callbacks receive a session ID.
 
 - `on_run_start(&str, user_input: &str, memory: &SharedMemory)`
 - `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
 - `on_step_start(&str, step: usize, max_steps: usize)`
-- `on_llm_start(&str, memory: &SharedMemory)`
+- `before_llm_call(&str, &Memory)` runs once per step before request construction.
+- `after_llm_call(&str, &Message, &Memory)` runs after a final or length-limited reply enters memory.
 - `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (first retry is attempt 2).
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
@@ -527,10 +538,13 @@ Lifecycle notifications and tool callbacks receive a session ID.
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
-After each `on_llm_start`, the engine awaits that hook's
-`context_patch(&Memory) -> Result<Option<ContextPatch>, AgentError>`.
-Run start, model start and run finish notifications are also awaited.
-The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
+The two editing callbacks above return `Result<Option<ContextPatch>, AgentError>`.
+Return `Ok(None)` to skip an edit. The engine awaits each hook and confirms
+its patch before the next hook reads memory. Errors stop the run. Editing
+history leaves streamed tokens and the answer returned by `run` unchanged.
+`on_llm_end` still observes every successful model response immediately.
+Individual tool callbacks retain their approval and notification roles.
+Run start and finish are also asynchronous. Release lock guards before awaiting I/O.
 
 #### `AgentEvent` stream
 
@@ -649,6 +663,47 @@ registers compaction hooks and awaits writer shutdown.
 paradigm onto the core API: class doc = system prompt, sync methods =
 tools, async methods = LLM generations, Pydantic-style returns = structured
 output. See the NOOA section above and `docs/agent-kit-guide.md`.
+
+#### User commands
+
+See the [two-turn example](examples/agent_handle.rs). Start a managed conversation with `agent.spawn()?`. Give a clone of the
+handle to the UI. Every submitted prompt uses `Run`, even during generation.
+
+```rust
+let (handle, mut events) = agent.spawn()?;
+handle.send(UserCommand::Run("Review the project".into()))?;
+while let Some(event) = events.recv().await {
+    match event {
+        AgentEvent::Token(text) => print!("{text}"),
+        AgentEvent::Done => break, // End of this turn only.
+        _ => {}
+    }
+}
+handle.shutdown().await?;
+```
+
+| Input | Effect |
+| --- | --- |
+| `UserCommand::Run(text)` | Start a turn when idle. During a turn, accept messages in order at the next safe request boundary. |
+| `UserCommand::CancelGeneration` | Stop model waits, release approvals and drain dispatched tools. |
+| `UserCommand::InterventionResponse { request_id, response }` | Answer one pending approval or question. |
+| `UserCommand::ClearContext` | Stop the current turn and clear messages and pending input before later commands. |
+| `UserCommand::Shutdown` | Stop accepting input and drain the worker. Await `handle.shutdown()` for the close result. |
+
+Messages received during inference never interrupt the model or split tool groups.
+After a final answer, the oldest pending prompt starts another turn automatically.
+Other queued messages join it in FIFO order. A successful send acknowledges
+submission. Read the event stream through successive `Done` markers for outcomes.
+Dropping all handles also requests shutdown.
+
+For an existing event channel, use `agent.spawn_with_events(tx)?`. Direct
+`run` and `run_with_events` callers retain control of starting turns. Their
+`agent.commands()` handle can queue text during a run but cannot start a
+background worker, clear context or shut down a caller-owned agent.
+
+Use a dedicated `Arc<ResponseRouter>` per agent and pass the same router to
+approval hooks and `.response_router(router)` on either builder. A reply can
+block briefly until the requester receives it. See `examples/full_stack_agent.rs`.
 
 #### `ResponseRouter`
 

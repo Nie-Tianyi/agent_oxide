@@ -125,7 +125,7 @@ async fn validate_context(agent: &NoteTakingAgent) {
     assert_eq!(hooks.len(), 1, "one hook for the notes field");
     let mem = agent_oxide::Memory::new();
     let patch = hooks[0]
-        .context_patch(&mem)
+        .before_llm_call(mem.context_id().as_str(), &mem)
         .await
         .expect("valid edit")
         .expect("notes");

@@ -306,23 +306,23 @@ fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) 
     if let Some(n) = config.inherit_context_messages
         && n > 0
     {
-        let Ok(parent) = parent_memory.read() else {
-            tracing::warn!(
-                "parent memory lock poisoned — subagent starts without inherited context"
-            );
-            // Skip inheritance entirely — the subagent runs on a fresh
-            // memory seeded with its system prompt.
-            return memory.into();
-        };
-        // Collect all non-System messages, then take the last `n`.
-        let all_non_system: Vec<&Message> = parent
-            .messages()
-            .iter()
-            .filter(|m| m.role != Role::System)
-            .collect();
-        let start = all_non_system.len().saturating_sub(n);
-        for msg in &all_non_system[start..] {
-            memory.push((*msg).clone());
+        // Walk backwards to find the requested suffix, copying only inherited bodies.
+        match parent_memory.with_read(|parent| {
+            parent
+                .messages()
+                .iter()
+                .rev()
+                .filter(|msg| msg.role != Role::System)
+                .take(n)
+                .cloned()
+                .collect::<Vec<_>>()
+        }) {
+            Ok(recent) => {
+                for message in recent.into_iter().rev() {
+                    memory.push(message);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "subagent starts without inherited context"),
         }
     }
 

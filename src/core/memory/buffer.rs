@@ -1,16 +1,11 @@
 //! # Memory — Conversation History
 //!
 //! Holds the active message revisions and usage. A single engine publishes
-//! confirmed state. Readers clone an immutable snapshot without retaining
+//! confirmed state. Readers inspect live data or take independent copies without retaining
 //! lock guards. The session store owns earlier revisions.
 
 use super::patch::MessageRef;
 use crate::events::{MessageId, SessionId};
-use std::sync::{
-    Arc, OnceLock, RwLock, RwLockWriteGuard,
-    atomic::{AtomicBool, Ordering},
-};
-
 use crate::provider::{Message, Usage};
 
 // ── Memory ────────────────────────────────────────────────────────────────────
@@ -43,160 +38,6 @@ impl Default for Memory {
             last_usage: None,
             usage_totals: Default::default(),
         }
-    }
-}
-
-/// Stable publication slot shared by the agent and attached session readers.
-type SnapshotSlot = Arc<RwLock<Arc<Memory>>>;
-
-/// Read-only handle. Snapshots can outlive a callback without holding a lock.
-/// Only one engine may ever claim a handle, including via cloned builders.
-#[derive(Clone, Debug, Default)]
-pub struct SharedMemory {
-    /// Copy on write when an observer retains a previous snapshot.
-    inner: SnapshotSlot,
-    /// A replacement session follows the original agent slot on every later switch.
-    attached: Arc<OnceLock<SnapshotSlot>>,
-    /// Prevent attaching a clone to another engine as writable initial state.
-    claimed: Arc<AtomicBool>,
-}
-impl From<Memory> for SharedMemory {
-    fn from(memory: Memory) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(Arc::new(memory))),
-            claimed: Arc::default(),
-            attached: Arc::default(),
-        }
-    }
-}
-impl SharedMemory {
-    /// Take a consistent immutable snapshot. Reports a poisoned writer.
-    pub fn read(&self) -> Result<Arc<Memory>, super::ContextError> {
-        self.attached
-            .get()
-            .unwrap_or(&self.inner)
-            .read()
-            .map(|m| m.clone())
-            .map_err(|_| super::ContextError::Invalid("poisoned context"))
-    }
-    /// Connect an incoming session's prebuilt readers directly to the agent's
-    /// permanent slot. The caller holds that slot for writing during handoff.
-    pub(crate) fn follow(&self, agent: &Self) -> Result<(), super::ContextError> {
-        self.attached
-            .set(agent.inner.clone())
-            .map_err(|_| super::ContextError::Invalid("session already attached"))
-    }
-
-    /// Reserve the sole writer during construction.
-    pub(crate) fn claim(&self) -> Result<(), super::ContextError> {
-        self.claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| super::ContextError::Invalid("context already owned"))
-    }
-    /// Swap a fully validated state without copying the departing snapshot.
-    pub(in crate::core) fn publish(&self, candidate: Memory) -> Result<(), super::ContextError> {
-        *self
-            .inner
-            .write()
-            .map_err(|_| super::ContextError::Invalid("poisoned context"))? = Arc::new(candidate);
-        Ok(())
-    }
-    /// Acquire the engine's internal publication guard. Never await while held.
-    pub(crate) fn write(&self) -> Result<Publication<'_>, super::ContextError> {
-        self.inner
-            .write()
-            .map(Publication)
-            .map_err(|_| super::ContextError::Invalid("poisoned context"))
-    }
-}
-
-/// Exclusive internal publication guard.
-pub(crate) struct Publication<'a>(RwLockWriteGuard<'a, Arc<Memory>>);
-impl std::ops::Deref for Publication<'_> {
-    type Target = Memory;
-    fn deref(&self) -> &Memory {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for Publication<'_> {
-    fn deref_mut(&mut self) -> &mut Memory {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-/// Queue for user hints injected during an active agent run.
-///
-/// Hints are drained into the conversation at the start of each
-/// ReAct loop iteration to avoid breaking the API message-ordering
-/// constraint: an assistant message with `tool_calls` must be
-/// immediately followed by tool-result messages for every
-/// `tool_call_id`.  No other role message may appear between them.
-#[derive(Clone, Debug, Default)]
-pub struct PendingHints(Arc<std::sync::Mutex<HintQueue>>);
-
-/// Only the engine may bind or switch a queue.
-#[derive(Debug, Default)]
-struct HintQueue {
-    /// Destination of the next drain.
-    owner: Option<SessionId>,
-    /// Ordered plain user text, never unpaired tool results.
-    messages: Vec<Message>,
-}
-
-impl PendingHints {
-    /// Surface poisoning without exposing a mutable queue.
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, HintQueue>, super::ContextError> {
-        self.0
-            .lock()
-            .map_err(|_| super::ContextError::Invalid("hint queue poisoned"))
-    }
-
-    /// Queue a user hint only if its originating session is still current.
-    pub fn push(
-        &self,
-        session: &SessionId,
-        text: impl Into<String>,
-    ) -> Result<(), super::ContextError> {
-        let mut queue = self.lock()?;
-        if queue.owner.as_ref() != Some(session) {
-            return Err(super::ContextError::Stale);
-        }
-        queue.messages.push(Message::new(crate::Role::User, text));
-        Ok(())
-    }
-
-    /// Inspect a copy of queued hints without holding a lock.
-    pub fn snapshot(&self) -> Result<Vec<Message>, super::ContextError> {
-        Ok(self.lock()?.messages.clone())
-    }
-
-    /// Bind once, or discard hints belonging to the departing context.
-    pub(crate) fn bind(
-        &self,
-        previous: Option<&SessionId>,
-        next: SessionId,
-        prepare: impl FnOnce() -> Result<(), super::ContextError>,
-    ) -> Result<(), super::ContextError> {
-        let mut queue = self.lock()?;
-        if queue.owner.as_ref() != previous {
-            return Err(super::ContextError::Stale);
-        }
-        // Only a successful reservation may change ownership or discard hints.
-        // The callback performs a nonblocking claim or a one-time slot binding.
-        prepare()?;
-        queue.owner = Some(next);
-        queue.messages.clear();
-        Ok(())
-    }
-
-    /// Take pending input at a safe boundary after all tool results.
-    pub(crate) fn drain(&self, owner: &SessionId) -> Result<Vec<Message>, super::ContextError> {
-        let mut queue = self.lock()?;
-        if queue.owner.as_ref() != Some(owner) {
-            return Err(super::ContextError::Stale);
-        }
-        Ok(std::mem::take(&mut queue.messages))
     }
 }
 
@@ -307,6 +148,11 @@ impl Memory {
         &self.messages
     }
 
+    /// Transfer a detached working copy into the provider request without cloning bodies.
+    pub(in crate::core) fn into_messages(self) -> Vec<Message> {
+        self.messages
+    }
+
     pub fn to_context_vec(&self) -> Vec<Message> {
         self.messages.clone()
     }
@@ -336,6 +182,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SharedMemory;
     use crate::provider::Role;
 
     fn user_msg(content: &str) -> Message {

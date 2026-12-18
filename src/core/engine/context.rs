@@ -28,6 +28,8 @@ pub struct EngineContext<C: LLMClient> {
     pub(crate) cancellation: Option<tokio::sync::watch::Receiver<bool>>,
     /// Validated observers and optional recorder.
     pub(crate) delivery: EventDelivery,
+    /// Approval endpoint shared by tools and the command sender.
+    pub(super) router: Arc<super::ResponseRouter>,
     /// LLM provider implementation.
     pub llm: C,
     /// Shared conversation memory.
@@ -53,6 +55,16 @@ impl<C: LLMClient> EngineContext<C> {
     /// Read-only context handle for observers and UI components.
     pub fn memory(&self) -> &SharedMemory {
         &self.memory
+    }
+
+    /// Borrow the current session bindings for a serialized memory operation.
+    pub(super) fn manager(&self) -> crate::memory::MemoryManager<'_> {
+        crate::memory::MemoryManager {
+            memory: &self.memory,
+            id: &self.session_id,
+            delivery: &self.delivery,
+            hints: &self.pending_hints,
+        }
     }
 
     /// Build from a restored session instead of accepting unrelated initial memory.
@@ -100,6 +112,7 @@ impl<C: LLMClient> EngineContext<C> {
                 session: None,
                 cancellation: None,
                 delivery: EventDelivery::default(),
+                router: Arc::default(),
                 llm,
                 memory,
                 tools,
@@ -134,6 +147,13 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     /// Register multiple lifecycle hooks at once.
     pub fn hooks(mut self, hooks: impl IntoIterator<Item = Box<dyn AgentHook>>) -> Self {
         self.inner.hooks.extend(hooks);
+        self
+    }
+
+    /// Route user replies to the same router registered with approval hooks and tools.
+    /// Use a dedicated router for each agent so cancellation only releases its waiters.
+    pub fn response_router(mut self, router: Arc<super::ResponseRouter>) -> Self {
+        self.inner.router = router;
         self
     }
 
@@ -206,10 +226,7 @@ impl<C: LLMClient> EngineContextBuilder<C> {
                 return Err(AgentError::DuplicateRecorder);
             }
             self.inner.session_id = session.id();
-            self.inner.memory = session.shared_memory();
-            self.inner
-                .memory
-                .publish(std::mem::take(&mut session.memory))?;
+            self.inner.memory = crate::memory::MemoryManager::attach(session)?;
             self.inner.delivery.recorders.push(session.recorder());
         }
         if self.inner.delivery.recorders.len() > 1 {
@@ -219,10 +236,8 @@ impl<C: LLMClient> EngineContextBuilder<C> {
             self.inner.session_id = self
                 .inner
                 .memory
-                .read()
-                .map_err(|_| AgentError::Memory("memory lock poisoned".into()))?
-                .context_id()
-                .clone();
+                .with_read(|memory| memory.context_id().clone())
+                .map_err(|_| AgentError::Memory("memory lock poisoned".into()))?;
         }
         self.inner
             .pending_hints

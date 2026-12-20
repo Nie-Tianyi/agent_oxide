@@ -428,6 +428,33 @@ async fn session_rejects_conflicting_memory_prompt_or_recorder() {
     ));
 }
 
+/// Session ownership must survive delegation regardless of setter order.
+#[tokio::test]
+async fn simple_builder_rejects_duplicate_sessions_and_session_recorders()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{in_ram::InRAMStore, persistence::Session};
+    let store = Arc::new(InRAMStore::new());
+    let first = Session::create(store.clone()).await?;
+    let second = Session::create(store.clone()).await?;
+    assert!(matches!(
+        Agent::builder(client(), "model")
+            .session(first)
+            .session(second)
+            .build(),
+        Err(AgentError::Session(_))
+    ));
+
+    let session = Session::create(store).await?;
+    assert!(matches!(
+        Agent::builder(client(), "model")
+            .recorder(Arc::new(Writer::default()))
+            .session(session)
+            .build(),
+        Err(AgentError::DuplicateRecorder)
+    ));
+    Ok(())
+}
+
 /// The first model request keeps each builder prompt ahead of the user input.
 #[tokio::test]
 async fn repeated_system_prompts_reach_the_model_in_order() -> Result<(), Box<dyn std::error::Error>>

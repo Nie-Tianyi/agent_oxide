@@ -33,7 +33,7 @@
 //!     .build()?;
 //! ```
 
-use crate::events::{EventDelivery, EventObserver, EventRecorder};
+use crate::events::{EventObserver, EventRecorder};
 use std::sync::Arc;
 
 use crate::memory::SharedMemory;
@@ -41,8 +41,8 @@ use crate::provider::{LLMClient, Message, Role};
 use crate::tools::{Tool, ToolRegistry};
 
 use super::agent::Agent;
-use super::context::EngineContext;
-use super::hooks::{AgentHook, HookRegistration};
+use super::context::EngineContextBuilder;
+use super::hooks::AgentHook;
 
 /// Fluent builder for [`Agent`].
 ///
@@ -63,43 +63,24 @@ use super::hooks::{AgentHook, HookRegistration};
 /// | [`max_retries`](Self::max_retries) | `3` |
 /// | [`streaming`](Self::streaming) | `true` |
 pub struct AgentBuilder<C: LLMClient> {
-    /// Registrations passed through to the advanced builder for validation.
-    delivery: EventDelivery,
-    /// Approval endpoint shared by tools and the command sender.
-    pub(super) router: Arc<super::ResponseRouter>,
-    /// Session supplies both initial memory and exclusive recorder.
-    session: Option<crate::persistence::Session>,
-    /// Duplicate registrations must fail even if the original is dropped.
+    /// Owns all engine settings and validates them before prompt insertion.
+    inner: EngineContextBuilder<C>,
+    /// Duplicate session registrations must fail even if the first session was dropped.
     duplicate_session: bool,
-    llm: C,
-    model: String,
-    memory: Option<SharedMemory>,
+    /// Preserve registration order until the final registry is built.
     tools: Vec<Arc<dyn Tool>>,
-    hooks: Vec<HookRegistration>,
     /// Separate system messages in registration order.
     system_prompts: Vec<Message>,
-    max_steps: usize,
-    max_retries: usize,
-    streaming: bool,
 }
 
 impl<C: LLMClient> AgentBuilder<C> {
     /// Internal constructor — use [`Agent::builder`](crate::Agent::builder) instead.
     pub(crate) fn new(llm: C, model: String) -> Self {
         Self {
-            delivery: EventDelivery::default(),
-            router: Arc::default(),
-            session: None,
+            inner: EngineContextBuilder::new(llm, model),
             duplicate_session: false,
-            llm,
-            model,
-            memory: None,
             tools: Vec::new(),
-            hooks: Vec::new(),
             system_prompts: Vec::new(),
-            max_steps: crate::engine::DEFAULT_MAX_STEPS,
-            max_retries: crate::engine::DEFAULT_MAX_RETRIES,
-            streaming: crate::engine::DEFAULT_STREAMING,
         }
     }
 
@@ -116,7 +97,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// let agent = Agent::builder(client, "m").memory(mem.clone()).build()?;
     /// ```
     pub fn memory(mut self, memory: SharedMemory) -> Self {
-        self.memory = Some(memory);
+        self.inner.memory = Some(memory);
         self
     }
 
@@ -160,7 +141,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Hooks are called in registration order for each lifecycle event.
     /// See [`AgentHook`] for the available events.
     pub fn hook(mut self, hook: impl AgentHook + 'static) -> Self {
-        self.hooks.push(HookRegistration::new(hook));
+        self.inner = self.inner.hook(hook);
         self
     }
 
@@ -171,7 +152,7 @@ impl<C: LLMClient> AgentBuilder<C> {
         hook: impl AgentHook + 'static,
         client: impl LLMClient + 'static,
     ) -> Self {
-        self.hooks.push(HookRegistration::with_client(hook, client));
+        self.inner = self.inner.hook_with_client(hook, client);
         self
     }
 
@@ -196,7 +177,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Override the router shared by the agent handle and each tool context.
     /// Use a dedicated router for each agent so cancellation only releases its waiters.
     pub fn response_router(mut self, router: Arc<super::ResponseRouter>) -> Self {
-        self.router = router;
+        self.inner = self.inner.response_router(router);
         self
     }
 
@@ -205,7 +186,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// When the agent reaches this many ReAct loop steps it returns
     /// [`AgentError::MaxStepsReached`](crate::AgentError::MaxStepsReached).
     pub fn max_steps(mut self, max_steps: usize) -> Self {
-        self.max_steps = max_steps;
+        self.inner = self.inner.max_steps(max_steps);
         self
     }
 
@@ -214,7 +195,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Transient LLM provider failures are retried with exponential
     /// backoff up to this many times.
     pub fn max_retries(mut self, max_retries: usize) -> Self {
-        self.max_retries = max_retries;
+        self.inner = self.inner.max_retries(max_retries);
         self
     }
 
@@ -226,14 +207,14 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// `LLMClient::generate()` and emits a single [`crate::AgentEvent::Token`]
     /// with the full response.
     pub fn streaming(mut self, streaming: bool) -> Self {
-        self.streaming = streaming;
+        self.inner = self.inner.streaming(streaming);
         self
     }
 
     /// Attach a new or restored session. Seed prompts via Session::create_with_messages.
     /// Explicit memory, prompt, recorder or a second session will fail validation.
     pub fn session(mut self, session: crate::persistence::Session) -> Self {
-        self.duplicate_session = self.session.replace(session).is_some();
+        self.duplicate_session = self.inner.session.replace(session).is_some();
         self
     }
 
@@ -244,13 +225,13 @@ impl<C: LLMClient> AgentBuilder<C> {
 
     /// Add a short synchronous observer in registration order.
     pub fn observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
-        self.delivery.observers.push(observer);
+        self.inner = self.inner.observer(observer);
         self
     }
 
     /// Install one reliable recorder. Duplicate registrations fail at build time.
     pub fn recorder(mut self, recorder: Arc<dyn EventRecorder>) -> Self {
-        self.delivery.recorders.push(recorder);
+        self.inner = self.inner.recorder(recorder);
         self
     }
 
@@ -258,35 +239,21 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// # Errors
     /// Configuration and lock errors are reported before seeding the prompt.
-    pub fn build(self) -> Result<Agent<C>, crate::AgentError> {
+    pub fn build(mut self) -> Result<Agent<C>, crate::AgentError> {
         if self.duplicate_session
-            || (self.session.is_some()
-                && (self.memory.is_some() || !self.system_prompts.is_empty()))
+            || (self.inner.session.is_some()
+                && (self.inner.memory.is_some() || !self.system_prompts.is_empty()))
         {
             return Err(crate::AgentError::Session(
                 crate::persistence::StoreError::Invalid("session already owns its initial context"),
             ));
         }
-        // Resolve memory and tools without mutating caller-owned history.
-        let memory = self.memory.unwrap_or_default();
         let mut registry = ToolRegistry::new();
         for tool in self.tools {
             registry.register(tool);
         }
-        // Both builder paths validate before any prompt is inserted.
-        let context = match self.session {
-            Some(session) => {
-                EngineContext::from_session(self.llm, session, Arc::new(registry), self.model)
-            }
-            None => EngineContext::builder(self.llm, memory, Arc::new(registry), self.model),
-        }
-        .response_router(self.router)
-        .registrations(self.hooks)
-        .max_steps(self.max_steps)
-        .max_retries(self.max_retries)
-        .streaming(self.streaming)
-        .delivery(self.delivery)
-        .build()?;
+        self.inner.tools = Some(Arc::new(registry));
+        let context = self.inner.build()?;
         if !self.system_prompts.is_empty() {
             context.manager().seed_prompts(self.system_prompts)?;
         }

@@ -1,3 +1,6 @@
+//! Both builder APIs share the same settings and validation. Memory ownership
+//! and session identity are resolved once, when the context is built.
+
 use crate::persistence::Session;
 use std::sync::Arc;
 
@@ -18,7 +21,7 @@ use crate::events::{EventDelivery, EventObserver, EventRecorder, SessionId};
 /// macro-compaction (LLM summarisation) are provided as hooks in the
 /// `compact` crate — register [`MicroCompactHook`](crate::compact::MicroCompactHook)
 /// and [`MacroCompactHook`](crate::compact::MacroCompactHook) via
-/// [`hooks()`](Self::hooks).
+/// [`EngineContextBuilder::hooks`].
 pub struct EngineContext<C: LLMClient> {
     /// Stable identity shared by all invocations of this context.
     pub(crate) session_id: SessionId,
@@ -74,9 +77,11 @@ impl<C: LLMClient> EngineContext<C> {
         tools: Arc<ToolRegistry>,
         model: impl Into<String>,
     ) -> EngineContextBuilder<C> {
-        let mut builder = Self::builder(llm, SharedMemory::default(), tools, model);
-        builder.inner.session = Some(session);
-        builder
+        EngineContextBuilder {
+            session: Some(session),
+            tools: Some(tools),
+            ..EngineContextBuilder::new(llm, model.into())
+        }
     }
 
     /// Create a new [`EngineContextBuilder`] with the four **required**
@@ -107,22 +112,9 @@ impl<C: LLMClient> EngineContext<C> {
         model: impl Into<String>,
     ) -> EngineContextBuilder<C> {
         EngineContextBuilder {
-            inner: EngineContext {
-                session_id: SessionId::fresh(),
-                session: None,
-                cancellation: None,
-                delivery: EventDelivery::default(),
-                router: Arc::default(),
-                llm,
-                memory,
-                tools,
-                model: model.into(),
-                hooks: Vec::new(),
-                max_steps: crate::engine::DEFAULT_MAX_STEPS,
-                max_retries: crate::engine::DEFAULT_MAX_RETRIES,
-                streaming: crate::engine::DEFAULT_STREAMING,
-                pending_hints: PendingHints::default(),
-            },
+            memory: Some(memory),
+            tools: Some(tools),
+            ..EngineContextBuilder::new(llm, model.into())
         }
     }
 }
@@ -134,13 +126,57 @@ impl<C: LLMClient> EngineContext<C> {
 /// Created via [`EngineContext::builder`].  Call [`build`](Self::build) to
 /// produce the final [`EngineContext`].
 pub struct EngineContextBuilder<C: LLMClient> {
-    inner: EngineContext<C>,
+    /// Provider used by the main loop.
+    llm: C,
+    /// Default model for the main conversation.
+    model: String,
+    /// Explicit history, mutually exclusive with a session.
+    pub(super) memory: Option<SharedMemory>,
+    /// A session supplies its own history, identifier and recorder.
+    pub(super) session: Option<Session>,
+    /// Shared registry, supplied at build time by the simple builder.
+    pub(super) tools: Option<Arc<ToolRegistry>>,
+    /// Ordered hooks with optional client overrides.
+    hooks: Vec<HookRegistration>,
+    /// Reply routing shared by tool contexts and the command handle.
+    router: Arc<super::ResponseRouter>,
+    /// Registrations awaiting recorder validation.
+    delivery: EventDelivery,
+    /// Maximum steps in one run.
+    max_steps: usize,
+    /// Maximum retries for one model call.
+    max_retries: usize,
+    /// Whether model responses are streamed.
+    streaming: bool,
+    /// Queue for input received during a run.
+    pending_hints: PendingHints,
+    /// Optional application-owned stop signal.
+    cancellation: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<C: LLMClient> EngineContextBuilder<C> {
+    /// Set common defaults without allocating placeholder memory or a registry.
+    pub(super) fn new(llm: C, model: String) -> Self {
+        Self {
+            llm,
+            model,
+            memory: None,
+            session: None,
+            tools: None,
+            hooks: Vec::new(),
+            router: Arc::default(),
+            delivery: EventDelivery::default(),
+            max_steps: super::DEFAULT_MAX_STEPS,
+            max_retries: super::DEFAULT_MAX_RETRIES,
+            streaming: super::DEFAULT_STREAMING,
+            pending_hints: PendingHints::default(),
+            cancellation: None,
+        }
+    }
+
     /// Register a single lifecycle hook.
     pub fn hook(mut self, hook: impl AgentHook + 'static) -> Self {
-        self.inner.hooks.push(HookRegistration::new(hook));
+        self.hooks.push(HookRegistration::new(hook));
         self
     }
 
@@ -151,48 +187,45 @@ impl<C: LLMClient> EngineContextBuilder<C> {
         hook: impl AgentHook + 'static,
         client: impl LLMClient + 'static,
     ) -> Self {
-        self.inner
-            .hooks
-            .push(HookRegistration::with_client(hook, client));
+        self.hooks.push(HookRegistration::with_client(hook, client));
         self
     }
 
     /// Register multiple lifecycle hooks at once.
     pub fn hooks(mut self, hooks: impl IntoIterator<Item = Box<dyn AgentHook>>) -> Self {
-        self.inner
-            .hooks
+        self.hooks
             .extend(hooks.into_iter().map(HookRegistration::from));
         self
     }
 
     /// Preserve overrides when forwarding registrations from another builder.
     pub(crate) fn registrations(mut self, hooks: Vec<HookRegistration>) -> Self {
-        self.inner.hooks.extend(hooks);
+        self.hooks.extend(hooks);
         self
     }
 
     /// Override the router shared by the agent handle and each tool context.
     /// Use a dedicated router for each agent so cancellation only releases its waiters.
     pub fn response_router(mut self, router: Arc<super::ResponseRouter>) -> Self {
-        self.inner.router = router;
+        self.router = router;
         self
     }
 
     /// Override the default maximum loop iterations (default: `50`).
     pub fn max_steps(mut self, max_steps: usize) -> Self {
-        self.inner.max_steps = max_steps;
+        self.max_steps = max_steps;
         self
     }
 
     /// Override the default maximum retry attempts (default: `3`).
     pub fn max_retries(mut self, max_retries: usize) -> Self {
-        self.inner.max_retries = max_retries;
+        self.max_retries = max_retries;
         self
     }
 
     /// Enable or disable SSE streaming (default: `true`).
     pub fn streaming(mut self, streaming: bool) -> Self {
-        self.inner.streaming = streaming;
+        self.streaming = streaming;
         self
     }
 
@@ -203,14 +236,14 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     /// iteration — after tool results from the previous step are
     /// committed, before building context for the next LLM call.
     pub fn pending_hints(mut self, pending_hints: PendingHints) -> Self {
-        self.inner.pending_hints = pending_hints;
+        self.pending_hints = pending_hints;
         self
     }
 
     /// Stop model waits on true and drain dispatched tools before finishing.
     /// The caller resets the signal only after the previous run returns.
     pub fn cancellation(mut self, receiver: tokio::sync::watch::Receiver<bool>) -> Self {
-        self.inner.cancellation = Some(receiver);
+        self.cancellation = Some(receiver);
         self
     }
 
@@ -221,19 +254,13 @@ impl<C: LLMClient> EngineContextBuilder<C> {
 
     /// Add a short synchronous observer in registration order.
     pub fn observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
-        self.inner.delivery.observers.push(observer);
+        self.delivery.observers.push(observer);
         self
     }
 
     /// Install one reliable recorder. Duplicate registrations fail at build time.
     pub fn recorder(mut self, recorder: Arc<dyn EventRecorder>) -> Self {
-        self.inner.delivery.recorders.push(recorder);
-        self
-    }
-
-    /// Transfer registrations collected by the simple builder.
-    pub(super) fn delivery(mut self, delivery: EventDelivery) -> Self {
-        self.inner.delivery = delivery;
+        self.delivery.recorders.push(recorder);
         self
     }
 
@@ -242,34 +269,46 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     /// # Errors
     /// Reject multiple recorders and previously poisoned shared memory.
     pub fn build(mut self) -> Result<EngineContext<C>, AgentError> {
-        if let Some(session) = self.inner.session.as_mut() {
-            if !self.inner.delivery.recorders.is_empty() {
-                return Err(AgentError::DuplicateRecorder);
-            }
-            self.inner.session_id = session.id();
-            self.inner.memory = crate::memory::MemoryManager::attach(session)?;
-            self.inner.delivery.recorders.push(session.recorder());
-        }
-        if self.inner.delivery.recorders.len() > 1 {
+        // A session already owns a recorder. Validate before attaching its memory.
+        let recorders = self.delivery.recorders.len() + usize::from(self.session.is_some());
+        if recorders > 1 {
             return Err(AgentError::DuplicateRecorder);
         }
-        if self.inner.session.is_none() {
-            self.inner.session_id = self
-                .inner
-                .memory
+        let (session_id, memory) = if let Some(session) = self.session.as_mut() {
+            let memory = crate::memory::MemoryManager::attach(session)?;
+            self.delivery.recorders.push(session.recorder());
+            (session.id(), memory)
+        } else {
+            let memory = self.memory.unwrap_or_default();
+            let id = memory
                 .with_read(|memory| memory.context_id().clone())
                 .map_err(|_| AgentError::Memory("memory lock poisoned".into()))?;
-        }
-        self.inner
-            .pending_hints
-            .bind(None, self.inner.session_id.clone(), || {
-                // Sessions reserve their view at creation. For detached memory,
-                // claim only after every other fallible validation has passed.
-                if self.inner.session.is_none() {
-                    self.inner.memory.claim()?;
-                }
-                Ok(())
-            })?;
-        Ok(self.inner)
+            (id, memory)
+        };
+
+        // Sessions reserve their view at creation. Claim detached memory only
+        // once the remaining configuration has passed validation.
+        self.pending_hints.bind(None, session_id.clone(), || {
+            if self.session.is_none() {
+                memory.claim()?;
+            }
+            Ok(())
+        })?;
+        Ok(EngineContext {
+            session_id,
+            memory,
+            llm: self.llm,
+            model: self.model,
+            session: self.session,
+            tools: self.tools.unwrap_or_default(),
+            hooks: self.hooks,
+            router: self.router,
+            delivery: self.delivery,
+            max_steps: self.max_steps,
+            max_retries: self.max_retries,
+            streaming: self.streaming,
+            pending_hints: self.pending_hints,
+            cancellation: self.cancellation,
+        })
     }
 }

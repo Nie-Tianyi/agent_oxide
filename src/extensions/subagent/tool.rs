@@ -238,9 +238,7 @@ async fn run_subagent<C: LLMClient + 'static>(
     let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
 
     // 4. Notify the parent: task started.
-    let _ = progress_tx.send(Progress::InProgress(format!(
-        "⚙ Starting sub-agent: {description}"
-    )));
+    let _ = progress_tx.send(progress_line("Task", &description, ""));
 
     // 5. Spawn the agent loop in its own task.
     let agent_handle = tokio::spawn(async move { agent.run_with_events(&prompt, sub_tx).await });
@@ -341,27 +339,26 @@ fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) 
 
 // ── Event forwarding ─────────────────────────────────────────────────────────
 
-/// Map a sub-agent [`crate::engine::AgentEvent`] to a [`Progress`] event.
-///
-/// Non-terminal events emit `Progress::InProgress` so the parent TUI
-/// shows the sub-agent's activity in real time.  Terminal events
-/// (`RunCompleted`, `RunFailed`, `Cancelled`, `Done`) are NOT forwarded
-/// to progress — the caller handles those to produce the final
-/// `Progress::Done`.
+/// Align short status labels and leave indentation to the parent display.
+fn progress_line(status: &str, subject: &str, detail: &str) -> Progress {
+    let mut line = format!("{status:<8}  {subject}");
+    if !detail.is_empty() {
+        line.push_str("  ");
+        line.push_str(detail);
+    }
+    Progress::InProgress(line)
+}
+
+/// Forward tool activity while the parent is listening. The caller sends
+/// the final answer separately, so tokens and terminal events stay local.
 fn forward_event_to_progress(
     event: crate::engine::AgentEvent,
     tx: &mpsc::UnboundedSender<Progress>,
 ) {
     use crate::engine::AgentEvent;
 
-    match event {
-        // Token streaming is intentionally NOT forwarded — sub-agent
-        // output would flood the parent conversation.  The final answer
-        // is delivered via Progress::Done in run_subagent().
-        AgentEvent::Token(_) | AgentEvent::ReasoningToken(_) => {}
-        AgentEvent::ToolCallStart { name, .. } => {
-            let _ = tx.send(Progress::InProgress(format!("🔧 {name}")));
-        }
+    let progress = match event {
+        AgentEvent::ToolCallStart { name, .. } => progress_line("Starting", &name, ""),
         AgentEvent::ToolCall {
             name, arguments, ..
         } => {
@@ -371,27 +368,26 @@ fn forward_event_to_progress(
             } else {
                 arguments
             };
-            let _ = tx.send(Progress::InProgress(format!("🔧 {name}({args_summary})")));
+            progress_line("Running", &name, &args_summary)
         }
         AgentEvent::ToolProgress { name, message, .. } => {
-            let _ = tx.send(Progress::InProgress(format!("  {name}: {message}")));
+            progress_line("Progress", &name, &message)
         }
         AgentEvent::ToolSuccessful { name, output, .. } => {
-            let summary = summarize_output(&output);
-            let _ = tx.send(Progress::InProgress(format!("  ✓ {name}: {summary}")));
+            progress_line("Done", &name, &summarize_output(&output))
         }
-        AgentEvent::ToolFailure { name, error, .. } => {
-            let _ = tx.send(Progress::InProgress(format!("  ✗ {name}: {error}")));
-        }
-        AgentEvent::ToolRejected { name, reason, .. } => {
-            let _ = tx.send(Progress::InProgress(format!(
-                "  ⊘ {name} rejected: {reason}"
-            )));
-        }
-        // Terminal events — the caller produces the final Done from these.
-        AgentEvent::RunCompleted { .. } | AgentEvent::RunFailed { .. } | AgentEvent::Cancelled => {}
-        AgentEvent::Done | AgentEvent::RunStarted { .. } | AgentEvent::InterventionRequired(_) => {}
-    }
+        AgentEvent::ToolFailure { name, error, .. } => progress_line("Failed", &name, &error),
+        AgentEvent::ToolRejected { name, reason, .. } => progress_line("Rejected", &name, &reason),
+        AgentEvent::Token(_)
+        | AgentEvent::ReasoningToken(_)
+        | AgentEvent::RunCompleted { .. }
+        | AgentEvent::RunFailed { .. }
+        | AgentEvent::Cancelled
+        | AgentEvent::Done
+        | AgentEvent::RunStarted { .. }
+        | AgentEvent::InterventionRequired(_) => return,
+    };
+    let _ = tx.send(progress);
 }
 
 /// Produce a one-line summary of a tool result for progress display.
@@ -413,6 +409,22 @@ fn summarize_output(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tool name starts in the same column with and without details.
+    #[test]
+    fn progress_aligns_statuses_without_trailing_spaces() {
+        for (status, detail, expected) in [
+            ("Starting", "", "Starting  read"),
+            ("Running", "file.txt", "Running   read  file.txt"),
+            ("Done", "内容", "Done      read  内容"),
+            ("Failed", "missing", "Failed    read  missing"),
+            ("Rejected", "denied", "Rejected  read  denied"),
+        ] {
+            assert!(
+                matches!(progress_line(status, "read", detail), Progress::InProgress(line) if line == expected)
+            );
+        }
+    }
 
     #[test]
     fn summarize_truncates_long_output() {

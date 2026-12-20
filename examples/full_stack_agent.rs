@@ -491,21 +491,20 @@ async fn audit_without_llm(stack: &FullStack) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Execute a registered tool and collect its final `Progress::Done` output.
+/// Forward progress until the tool succeeds, fails or closes unexpectedly.
 async fn run_tool(registry: &ToolRegistry, name: &str, args: &str) -> Result<String, String> {
-    let stream = registry
+    let mut stream = registry
         .execute_stream(name, args, &agent_oxide::ToolContext::default())
         .ok_or_else(|| format!("tool `{name}` is not registered"))?
         .map_err(|e| e.to_string())?;
-    let mut stream = Box::pin(stream);
-    let mut output = String::new();
     while let Some(progress) = stream.next().await {
         match progress {
             Progress::InProgress(msg) => println!("    [progress] {msg}"),
-            Progress::Done(done) => output = done,
+            Progress::Done(done) => return Ok(done),
+            Progress::Failed(message) => return Err(message),
         }
     }
-    Ok(output)
+    Err("Tool stream ended without a terminal event".into())
 }
 
 // ── Event stream: the UI half (phase-tagged, auto-approving) ─────────────────

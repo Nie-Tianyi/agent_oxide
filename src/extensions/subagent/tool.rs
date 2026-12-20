@@ -225,7 +225,7 @@ async fn run_subagent<C: LLMClient + 'static>(
         Ok(context) => Agent::new(context),
         Err(error) => {
             if progress_tx
-                .send(Progress::Done(format!("Sub-agent error: {error}")))
+                .send(Progress::Failed(format!("Sub-agent error: {error}")))
                 .is_err()
             {
                 tracing::debug!("sub-agent progress receiver disconnected");
@@ -270,7 +270,7 @@ async fn run_subagent<C: LLMClient + 'static>(
                 agent_handle.abort();
                 let _ = agent_handle.await;
 
-                let _ = progress_tx.send(Progress::Done(format!(
+                let _ = progress_tx.send(Progress::Failed(format!(
                     "Sub-agent timed out after {:.0}s",
                     timeout.as_secs_f64()
                 )));
@@ -279,24 +279,23 @@ async fn run_subagent<C: LLMClient + 'static>(
         }
     };
 
-    // Closing the stream makes the final counters visible to the parent.
+    // The child has stopped updating metrics before the parent sees the terminal event.
     match result {
         Ok(Ok(answer)) => {
             let _ = progress_tx.send(Progress::Done(answer));
         }
         Ok(Err(e)) => {
-            let _ = progress_tx.send(Progress::Done(format!("Sub-agent error: {e}")));
+            let _ = progress_tx.send(Progress::Failed(format!("Sub-agent error: {e}")));
         }
         Err(join_err) => {
             // The agent task panicked.
-            let msg = if let Ok(reason) = join_err.try_into_panic() {
-                let reason = crate::engine::panic_message(&*reason);
-                format!("Sub-agent panicked: {reason}")
+            let msg = if join_err.is_panic() {
+                "Sub-agent panicked"
             } else {
-                "Sub-agent task was cancelled".into()
+                "Sub-agent task was cancelled"
             };
-            tracing::error!("sub-agent task panicked");
-            let _ = progress_tx.send(Progress::Done(msg));
+            tracing::error!("{msg}");
+            let _ = progress_tx.send(Progress::Failed(msg.into()));
         }
     }
 }
@@ -803,8 +802,16 @@ mod tests {
             .await;
             let mut answers = vec![];
             while let Some(event) = rx.recv().await {
-                if let Progress::Done(answer) = event {
-                    answers.push(answer);
+                match event {
+                    Progress::InProgress(_) => continue,
+                    Progress::Done(answer) => {
+                        assert_eq!(case, "success");
+                        answers.push(answer);
+                    }
+                    Progress::Failed(error) => {
+                        assert_ne!(case, "success");
+                        answers.push(error);
+                    }
                 }
             }
             assert_eq!(answers.len(), 1, "{case}");

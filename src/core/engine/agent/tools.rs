@@ -390,17 +390,20 @@ async fn execute_one_tool(
         .execute_stream(&tc.function.name, &tc.function.arguments, context)
         .ok_or_else(|| format!("Tool not found: {}", tc.function.name))?
         .map_err(|err| err.to_string())?;
-    let mut final_output = String::new();
-    while let Some(progress) = stream.next().await {
-        match progress {
-            Progress::InProgress(msg) => {
+    // A sender may outlive the operation. Stop at the first terminal event
+    // and collect child usage on both success and failure before returning.
+    let result = loop {
+        match stream.next().await {
+            Some(Progress::InProgress(msg)) => {
                 context.events.tool_progress(tc, msg);
             }
-            Progress::Done(output) => final_output = output,
+            Some(Progress::Done(output)) => break Ok(output),
+            Some(Progress::Failed(message)) => break Err(message),
+            None => break Err("Tool stream ended without a terminal event".into()),
         }
-    }
+    };
     execution.child = stream.child_summary();
-    Ok(final_output)
+    result
 }
 
 /// Keep the original call identity when either a synchronous tool or its stream panics.
@@ -442,6 +445,99 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    /// Emit a scripted sequence, including malformed streams from third-party tools.
+    struct ScriptedProgress {
+        /// Events in producer order, with optional updates after a terminal.
+        events: Vec<Progress>,
+    }
+
+    impl crate::tools::Tool for ScriptedProgress {
+        fn name(&self) -> &str {
+            "script"
+        }
+        fn description(&self) -> &str {
+            "Replay tool progress"
+        }
+        fn parameter_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        fn execute_stream(
+            &self,
+            _: &str,
+            _: &ToolContext,
+        ) -> Result<crate::ProgressStream, ToolError> {
+            let updates = futures_util::stream::iter(self.events.clone());
+            Ok(crate::ProgressStream::new(Box::pin(updates)))
+        }
+    }
+
+    /// The first terminal wins. A missing terminal fails only the tool, so the
+    /// scripted second model response must still complete the run.
+    #[tokio::test]
+    async fn terminal_or_premature_close_controls_ui_memory_and_metrics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let premature = "Tool stream ended without a terminal event";
+        let update = Progress::InProgress("working".into());
+        let failure = Progress::Failed("custom failure".into());
+        let empty = Progress::Done(String::new());
+        for (events, expected) in [
+            (vec![], Err(premature)),
+            (vec![update.clone()], Err(premature)),
+            (
+                vec![update, failure.clone(), empty.clone()],
+                Err("custom failure"),
+            ),
+            (vec![empty, failure], Ok("")),
+        ] {
+            let call = ToolCall {
+                index: 0,
+                id: "call".into(),
+                kind: ToolCallKind::Function,
+                function: ToolCallFunction {
+                    name: "script".into(),
+                    arguments: "{}".into(),
+                },
+            };
+            let client = ScriptedClient {
+                responses: Mutex::new(VecDeque::from([
+                    assistant_with_tool_calls(call),
+                    plain_response("done"),
+                ])),
+            };
+            let metrics = Arc::new(crate::observability::RunMetrics::new());
+            let agent = Agent::builder(client, "model")
+                .streaming(false)
+                .metrics(metrics.clone())
+                .tool(ScriptedProgress { events })
+                .build()?;
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            assert_eq!(agent.run_with_events("input", sender).await?, "done");
+            let mut outcomes = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                match event {
+                    AgentEvent::ToolSuccessful { output, .. } => outcomes.push(Ok(output)),
+                    AgentEvent::ToolFailure { error, .. } => outcomes.push(Err(error)),
+                    _ => {}
+                }
+            }
+            assert_eq!(outcomes, [expected.map(String::from).map_err(String::from)]);
+            assert_eq!(
+                metrics.snapshot().tool_errors,
+                usize::from(expected.is_err())
+            );
+            let memory = agent.memory().read()?;
+            let observation = memory
+                .messages()
+                .iter()
+                .find(|message| message.role == Role::Tool);
+            assert_eq!(
+                observation.map(|message| message.content.as_str()),
+                Some(expected.unwrap_or_else(|error| error))
+            );
+        }
+        Ok(())
+    }
 
     /// Records every `on_tool_rejected` notification it receives.
     struct RecordingHook {

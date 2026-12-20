@@ -196,11 +196,19 @@ impl Tool for ShellTool {
                             "timed out — killed by watchdog".into(),
                         ));
                     }
-                    let _ = progress_tx.send(Progress::Done(render_output(&output)));
+                    // Normal exit codes are command observations, including nonzero
+                    // codes. Preserve partial output when execution was interrupted.
+                    let observation = render_output(&output);
+                    let terminal = if output.timed_out || output.exit_code.is_none() {
+                        Progress::Failed(observation)
+                    } else {
+                        Progress::Done(observation)
+                    };
+                    let _ = progress_tx.send(terminal);
                 }
                 Err(e) => {
                     let _ =
-                        progress_tx.send(Progress::Done(format!("shell execution failed: {e}")));
+                        progress_tx.send(Progress::Failed(format!("shell execution failed: {e}")));
                 }
             }
         });
@@ -336,18 +344,24 @@ mod tests {
         assert!(done.contains("[exit code: 0]"), "got: {done}");
     }
 
+    /// The slow fixture must reach the watchdog and fail the tool call.
     #[test]
-    fn timeout_marks_observation() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn timeout_fails_with_partial_observation() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
         let command = serde_json::json!({"command": crate::sandbox::shell_runner::SLOW_COMMAND, "timeout_secs": 1});
-        let mut stream = tool
-            .execute_stream(&command.to_string(), &crate::ToolContext::default())
-            .unwrap();
-        let done = drive_to_done(&mut stream);
-        assert!(
-            done.contains("timed out"),
-            "observation must report the timeout: {done}"
+        let stream = tool.execute_stream(&command.to_string(), &crate::ToolContext::default())?;
+        // Ignore live updates and verify the watchdog verdict in the terminal event.
+        let terminal = futures_executor::block_on(
+            stream
+                .filter(|event| {
+                    futures_util::future::ready(!matches!(event, Progress::InProgress(_)))
+                })
+                .next(),
         );
+        assert!(
+            matches!(terminal, Some(Progress::Failed(message)) if message.contains("timed out"))
+        );
+        Ok(())
     }
 }

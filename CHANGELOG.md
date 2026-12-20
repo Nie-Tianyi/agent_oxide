@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Handle `Progress::Failed(String)` in exhaustive matches. Tools can use
+  `ProgressStream::failed(message)` for a single failure. The engine stops
+  at the first terminal event and treats premature closure as a tool failure.
+  Shell interruptions and runner errors, plus subagent errors and timeouts,
+  now trigger failure hooks and count as tool errors.
+
 - Replace `agent_kit::Strategy` with `agent_kit::GenerationStrategy`.
   Update the macros crate alongside the framework. The `#[strategy(...)]`
   attribute keeps its existing syntax.

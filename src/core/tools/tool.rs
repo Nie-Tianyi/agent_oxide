@@ -32,7 +32,7 @@ use super::progress::ProgressStream;
 /// [`Stream`](futures_core::Stream) of [`crate::tools::Progress`] events.  Short-lived
 /// tools (calculator, file ops) emit a single [`crate::tools::Progress::Done`] event.
 /// Long-running tools (shell) emit [`crate::tools::Progress::InProgress`] updates
-/// followed by [`crate::tools::Progress::Done`].
+/// followed by [`crate::tools::Progress::Done`] or [`crate::tools::Progress::Failed`].
 pub trait Tool: Send + Sync {
     /// Tool name — used as `function.name` in API requests.
     fn name(&self) -> &str;
@@ -47,7 +47,9 @@ pub trait Tool: Send + Sync {
     /// Clone the context into asynchronous streams and join workers before completion.
     /// Return a tool error if the operation cannot start.
     ///
-    /// The final event in the stream **must** be [`crate::tools::Progress::Done`].
+    /// Emit exactly one terminal event after cleanup. The engine stops polling
+    /// at the first [`crate::tools::Progress::Done`] or [`crate::tools::Progress::Failed`].
+    /// Ending the stream without either event fails this call.
     fn execute_stream(
         &self,
         args: &str,

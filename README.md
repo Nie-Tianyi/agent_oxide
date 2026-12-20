@@ -487,10 +487,14 @@ Implement this trait to support a new provider.
 
 #### `Tool` trait
 
-Sync and object-safe. `execute_stream()` returns `ProgressStream` — short
-tools emit a single `Progress::Done`, long-running tools (shell) emit
-`Progress::InProgress` updates then `Progress::Done`. Use
-`tokio::sync::mpsc` from a spawned thread for async I/O.
+The synchronous, object-safe `execute_stream()` returns `Err(ToolError)` if
+the tool cannot start. Once started, emit zero or more `Progress::InProgress`
+updates and finish cleanup before sending exactly one `Progress::Done(String)`
+or `Progress::Failed(String)`. The engine stops at the first terminal event.
+Closing early fails the call. Empty success output is valid. Failure text
+reaches the model, UI and configured recorders, so omit sensitive details.
+Shell reports normal exit codes (including nonzero codes) as observations.
+Timeouts, signal termination and runner errors fail the call.
 
 Each call has its own `ToolContext`. The engine passes the same context to
 `AgentHook::before_tool_call` and `Tool::execute_stream`. Use

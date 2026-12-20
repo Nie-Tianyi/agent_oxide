@@ -16,9 +16,11 @@ pub enum Progress {
     /// Intermediate update — the tool is still running.  The TUI renders this
     /// under the tool's header line.
     InProgress(String),
-    /// Final result — tool execution is complete.  This is pushed to memory
-    /// and returned to the LLM as the tool observation.
+    /// Successful terminal observation. Empty output is valid.
     Done(String),
+    /// Terminal failure visible to the model, UI and configured recorders.
+    /// Supply a useful explanation without credentials or private diagnostics.
+    Failed(String),
 }
 
 /// A boxed, `Send`-able stream of [`Progress`] events.
@@ -59,6 +61,25 @@ impl ProgressStream {
             Progress::Done(result)
         })))
     }
+
+    /// Emit one terminal failure with a model-visible explanation.
+    /// Use `Err(ToolError)` when a tool cannot start.
+    ///
+    /// ```
+    /// use agent_oxide::tools::{Progress, ProgressStream};
+    /// use futures_util::StreamExt;
+    /// # async fn example() {
+    /// let mut stream = ProgressStream::failed("Export interrupted".into());
+    /// assert!(matches!(stream.next().await, Some(Progress::Failed(_))));
+    /// assert!(stream.next().await.is_none());
+    /// # }
+    /// # futures_executor::block_on(example());
+    /// ```
+    pub fn failed(message: String) -> Self {
+        Self::new(Box::pin(futures_util::stream::once(async move {
+            Progress::Failed(message)
+        })))
+    }
 }
 
 impl Stream for ProgressStream {
@@ -91,13 +112,14 @@ impl From<Pin<Box<dyn Stream<Item = Progress> + Send + 'static>>> for ProgressSt
 impl ProgressStream {
     /// Block on the stream and return the first [`Progress::Done`] payload.
     ///
-    /// Panics if the stream produces [`Progress::InProgress`] or nothing.
+    /// Panics if the first item is missing, an update or a failure.
     /// This is a convenience for tests — production code should use
     /// `stream.next().await` in an async context.
     pub fn poll_done(&mut self) -> String {
         use futures_util::StreamExt;
         match futures_executor::block_on(self.next()) {
             Some(Progress::Done(output)) => output,
+            Some(Progress::Failed(_)) => panic!("expected Progress::Done, got Failed"),
             Some(Progress::InProgress(msg)) => {
                 panic!("expected Progress::Done, got InProgress({msg:?})")
             }

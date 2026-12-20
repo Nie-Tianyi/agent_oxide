@@ -37,8 +37,8 @@ mod panic;
 mod response_router;
 
 pub use agent::{
-    Agent, AgentError, AgentEvent, CallOrigin, InterventionRequest, InterventionResponse,
-    RunOutcome,
+    Agent, AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
+    InterventionResponse, RunOutcome,
 };
 pub use builder::AgentBuilder;
 pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender};

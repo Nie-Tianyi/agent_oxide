@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Intervention options are now `InterventionOption::Choice` or `TextInput`.
+  Render `option.label()` and request text only for `TextInput`.
+
 - Construct `MicroCompactHook` with `new` and an application-defined tool set.
   The hook now uses a generic placeholder by default. Supply a description
   via `with_formatter` to retain tool details. The framework no longer exports

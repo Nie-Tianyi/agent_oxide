@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use super::response_router::{ResponseRouter, next_request_id};
-use super::{AgentEvent, InterventionRequest, InterventionResponse};
+use super::{AgentEvent, InterventionOption, InterventionRequest, InterventionResponse};
 use crate::events::{Intervention, InterventionOutcome};
 
 /// Errors that can occur during an intervention request.
@@ -64,7 +64,7 @@ impl ToolContext {
         &self,
         title: String,
         description: String,
-        options: Vec<String>,
+        options: Vec<InterventionOption>,
         timeout: Duration,
     ) -> Result<InterventionResponse, InterventionError> {
         let request_id = next_request_id();
@@ -146,7 +146,7 @@ pub fn request_intervention(
     agent_tx: &mpsc::UnboundedSender<AgentEvent>,
     title: String,
     description: String,
-    options: Vec<String>,
+    options: Vec<InterventionOption>,
     timeout: Duration,
 ) -> Result<InterventionResponse, InterventionError> {
     ToolContext::new(response_router.clone(), Some(agent_tx.clone())).request_intervention(

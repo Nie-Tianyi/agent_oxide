@@ -247,16 +247,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AgentEvent::InterventionRequired(req) => {
                     println!("\n{0}: {1}", req.title, req.description);
                     for (i, option) in req.options.iter().enumerate() {
-                        println!("  {i}. {option}");
+                        println!("  {i}. {}", option.label());
                     }
                     // Read the user's choice on stdin, then route it back
                     // (shown simplified; a real CLI validates the input).
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line).ok();
                     let chosen = line.trim().parse::<usize>().ok();
+                    let custom_text = match chosen.and_then(|i| req.options.get(i)) {
+                        Some(agent_oxide::InterventionOption::TextInput(_)) => {
+                            line.clear();
+                            std::io::stdin().read_line(&mut line).ok();
+                            Some(line.trim_end().to_owned())
+                        }
+                        _ => None,
+                    };
                     if let Err(error) = commands.send(UserCommand::InterventionResponse {
                         request_id: req.request_id.clone(),
-                        response: InterventionResponse { chosen, custom_text: None },
+                        response: InterventionResponse { chosen, custom_text },
                     }) {
                         eprintln!("Could not deliver reply: {error}");
                     }
@@ -292,10 +300,14 @@ call blocks until the UI replies, the router cancels the request or the
 timeout expires. A missing or closed channel fails immediately. The engine
 includes the outcome in the tool result.
 
+Display `option.label()` for each option. `InterventionOption::Choice` submits
+its index directly. `InterventionOption::TextInput` also requests free-form
+text for `custom_text`. Punctuation in a label has no effect.
+
 ```rust,ignore
 // In a hook or tool on the worker thread
 let reply = ctx.request_intervention(
-    "Continue?".into(), String::new(), vec!["Yes".into(), "No".into()],
+    "Continue?".into(), String::new(), vec!["Yes".into(), "No".into(), agent_oxide::InterventionOption::TextInput("Explain".into())],
     std::time::Duration::from_secs(60),
 );
 let approved = matches!(reply, Ok(response) if response.chosen == Some(0));

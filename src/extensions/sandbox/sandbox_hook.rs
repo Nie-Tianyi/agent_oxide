@@ -9,11 +9,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::ToolContext;
 use crate::engine::intervention::InterventionError;
 use crate::engine::{AgentError, AgentHook, RunOutcome};
 use crate::memory::SharedMemory;
 use crate::provider::ToolCall;
+use crate::{InterventionOption, ToolContext};
 
 use super::audit_logger::AuditLogger;
 use super::resource_tracker::{OperationSlot, ResourceTracker};
@@ -85,7 +85,11 @@ impl SandboxHook {
         let response = ctx.request_intervention(
             "Approve shell command?".into(),
             command.to_string(),
-            vec!["Approve".into(), "Deny".into(), "Deny with reason…".into()],
+            vec![
+                "Approve".into(),
+                "Deny".into(),
+                InterventionOption::TextInput("Deny with reason…".into()),
+            ],
             Duration::from_secs(120),
         );
 
@@ -317,8 +321,11 @@ mod tests {
             };
             assert_eq!(
                 request.options,
-                ["Approve", "Deny", "Deny with reason…"],
-                "option labels drive the TUI rendering"
+                [
+                    "Approve".into(),
+                    "Deny".into(),
+                    InterventionOption::TextInput("Deny with reason…".into())
+                ]
             );
             assert!(
                 router.route(&request.request_id, response),

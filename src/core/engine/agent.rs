@@ -22,7 +22,8 @@ use crate::memory::SharedMemory;
 use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role};
 use dispatch::{AcceptedResponse, CompletionAction};
 pub use protocol::{
-    AgentError, AgentEvent, CallOrigin, InterventionRequest, InterventionResponse, RunOutcome,
+    AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
+    InterventionResponse, RunOutcome,
 };
 use tokio::sync::mpsc;
 

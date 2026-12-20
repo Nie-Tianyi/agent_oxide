@@ -109,8 +109,9 @@ pub use async_trait::async_trait;
 pub use core::engine;
 pub use engine::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentHandle, AgentHook, CallOrigin, EngineContext,
-    EngineContextBuilder, HookContext, InterventionRequest, InterventionResponse, ResponseRouter,
-    RunOutcome, UserCommand, UserCommandError, UserCommandSender, next_request_id,
+    EngineContextBuilder, HookContext, InterventionOption, InterventionRequest,
+    InterventionResponse, ResponseRouter, RunOutcome, UserCommand, UserCommandError,
+    UserCommandSender, next_request_id,
 };
 
 /// Shared workspace utilities.

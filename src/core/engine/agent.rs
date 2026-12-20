@@ -24,7 +24,7 @@ use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Ro
 use dispatch::{AcceptedCompletion, CompletionAction};
 pub use protocol::{
     AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
-    InterventionResponse, RunOutcome,
+    InterventionResponse, RunOutcome, ToolOutcome,
 };
 use tokio::sync::mpsc;
 
@@ -820,7 +820,8 @@ mod tests {
     async fn hints_follow_all_tool_results_and_step_limit_is_inclusive() {
         struct Hints(crate::AgentHandle);
         impl AgentHook for Hints {
-            fn after_tool_call(&self, _: &str, _: &ToolCall, _: &str) {
+            fn on_tool_finish(&self, _: &str, _: &ToolCall, outcome: ToolOutcome<'_>) {
+                assert!(matches!(outcome, ToolOutcome::Success(_)));
                 for text in ["first", "second"] {
                     assert!(self.0.send(crate::UserCommand::Run(text.into())).is_ok());
                 }

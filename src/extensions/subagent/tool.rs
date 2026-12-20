@@ -818,9 +818,15 @@ mod tests {
             assert!(answers[0].starts_with(prefix), "{case}: {answers:?}");
             let m = child.snapshot();
             assert_eq!((m.steps, m.llm_calls, m.attempts), (2, 2, 3), "{case}");
+            // Both calls were requested, but only "read" has an execution body.
             assert_eq!(
-                (m.tool_calls, m.tool_errors, m.tool_rejections),
-                (2, 1, 0),
+                (
+                    m.tool_requests,
+                    m.tool_calls,
+                    m.tool_errors,
+                    m.tool_rejections
+                ),
+                (2, 1, 0, 0),
                 "{case}"
             );
             assert_eq!(m.direct.total, tokens, "{case}");

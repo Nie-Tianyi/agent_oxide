@@ -106,6 +106,7 @@ impl AuditLogger {
             "allowed" | "success" => "succeeded",
             "blocked" | "user_denied" | "hook_rejected" | "quota_exceeded" => "rejected",
             "tool_failed" | "error" => "failed",
+            "tool_aborted" => "aborted",
             "cancelled" => "cancelled",
             _ => "",
         }

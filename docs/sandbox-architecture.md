@@ -104,7 +104,13 @@ ShellTool.execute_stream
 
 ---
 
-## Step 3: SandboxHook::after_tool_call()
+## Step 3: SandboxHook::on_tool_finish()
+
+Entering `execute_stream` consumes an operation, including argument errors
+and panics. A later veto (`Rejected`) or an approved call that never starts
+(`Aborted`) refunds the operation and any shell slot. The audit log uses
+`hook_rejected` and `tool_aborted` respectively. A hook that rejects its own
+request releases its reservation before returning the error.
 
 The sandbox audit file and UI history contain the timestamp, session ID,
 tool name, decision and a fixed outcome code. The legacy `command` field

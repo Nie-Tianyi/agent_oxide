@@ -542,7 +542,7 @@ JSON Schema is lazily generated from `ArgsType` via `schemars`.
 > Generated tool implementations use `::agent_oxide::tools` and
 > `::agent_oxide::serde_json` from the direct dependency.
 
-#### `AgentHook` trait — 12 lifecycle callbacks
+#### `AgentHook` trait — 10 lifecycle callbacks
 
 All have default no-ops. Naming convention:
 
@@ -563,9 +563,23 @@ Lifecycle notifications and tool callbacks receive a session ID.
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
 - `async fn before_tool_call(&self, session_id: &str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
-- `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
-- `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
-- `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
+- `on_tool_finish(&str, tool_call: &ToolCall, outcome: ToolOutcome<'_>)`
+
+Each hook that approves a call receives one synchronous finish notification
+on normal completion, cooperative cancellation or recorder failure. A hook
+that vetoes a call handles its own cleanup. Later hooks are skipped. Dropping
+the run future can prevent cleanup, so use cooperative cancellation.
+
+| Outcome | Meaning | Sandbox quota |
+| --- | --- | --- |
+| `Success(output)` | The tool returned a successful observation | Charge |
+| `Failed(error)` | The tool entered `execute_stream` and failed or panicked | Charge |
+| `Rejected(reason)` | A later hook denied approval | Refund |
+| `Aborted(reason)` | The approved call never entered the tool | Refund |
+
+An unknown tool counts as a request but contributes no execution time,
+call count or execution error. Confirmed intents still receive paired
+results. A pre-execution abort uses `ToolStatus::Failed` with no elapsed time.
 
 The two editing callbacks above return `Result<Option<ContextPatch>, AgentError>`.
 Return `Ok(None)` to skip an edit. The engine awaits each hook and confirms

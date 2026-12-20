@@ -1,7 +1,7 @@
 //! Approve and confirm the entire batch before starting any tool.
 //! Record results as they arrive, then commit the complete group in request order.
 
-use super::{Agent, AgentError, EventSender};
+use super::{Agent, AgentError, EventSender, ToolOutcome};
 use crate::ToolContext;
 use crate::events::{EventKind, MessageId, RecordedMessage, RunId, ToolExecution, ToolStatus};
 use crate::provider::{LLMClient, Message, ToolCall};
@@ -68,7 +68,7 @@ impl<C: LLMClient> Agent<C> {
         let mut execution_batch = ToolExecutionBatch::new(self, run_id, request, calls, events);
         execution_batch.notify_calls();
         if let Err(error) = execution_batch.prepare().await {
-            execution_batch.release_approvals("dispatch cancelled before execution");
+            execution_batch.abort_approved("tool preparation failed before dispatch");
             return Err(error);
         }
 
@@ -170,9 +170,11 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             {
                 let reason = error.to_string();
                 for previous in &hooks[..position] {
-                    previous
-                        .hook
-                        .on_tool_rejected(session, execution_slot.call, &reason);
+                    previous.hook.on_tool_finish(
+                        session,
+                        execution_slot.call,
+                        ToolOutcome::Rejected(&reason),
+                    );
                 }
                 return Err(reason);
             }
@@ -195,14 +197,14 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
     }
 
     /// Release all reservations before a cancellation write can fail.
-    fn release_approvals(&self, reason: &str) {
+    fn abort_approved(&self, reason: &str) {
         for index in self.approved_indices() {
             let execution_slot = &self.execution_slots[index];
             for registration in &self.agent.ctx.hooks {
-                registration.hook.on_tool_failed(
+                registration.hook.on_tool_finish(
                     self.agent.session_id().as_str(),
                     execution_slot.call,
-                    reason,
+                    ToolOutcome::Aborted(reason),
                 );
             }
         }
@@ -210,7 +212,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
 
     /// Confirmed intents require failure results even when no tool has started.
     async fn cancel_approved(&mut self) -> Result<(), AgentError> {
-        self.release_approvals("cancelled before dispatch");
+        self.abort_approved("cancelled before dispatch");
         for index in 0..self.execution_slots.len() {
             if !self.execution_slots[index].is_approved() {
                 continue;
@@ -251,7 +253,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             let execution_slot = &self.execution_slots[index];
             let (result, execution) =
                 execute_guarded(tools, execution_slot.call, &execution_slot.context).await;
-            let result = self.notify_hooks(index, result);
+            let result = self.notify_hooks(index, result, &execution);
             return self.finish_tool(index, result, execution).await;
         }
 
@@ -281,7 +283,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             let index = positions
                 .remove(&task_id)
                 .ok_or_else(|| AgentError::Memory("untracked tool task".into()))?;
-            let result = self.notify_hooks(index, result);
+            let result = self.notify_hooks(index, result, &execution);
             if saved.is_ok() {
                 saved = self.finish_tool(index, result, execution).await;
             }
@@ -291,7 +293,12 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
 
     /// Filter failures once before notifying hooks. Return the same observation
     /// for persistence, UI delivery and the next model request.
-    fn notify_hooks(&self, index: usize, result: Result<String, String>) -> Result<String, String> {
+    fn notify_hooks(
+        &self,
+        index: usize,
+        result: Result<String, String>,
+        execution: &ToolExecution,
+    ) -> Result<String, String> {
         let session = self.agent.session_id().as_str();
         let call = self.execution_slots[index].call;
         let result = result.map_err(|error| {
@@ -302,11 +309,15 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tool.filter_error(error)))
                 .unwrap_or_else(|_| "Tool execution failed. Error details withheld.".into())
         });
+        // Missing tools and cancelled startup jobs never entered execute_stream.
+        // Use the same start marker as the persisted execution and live metrics.
+        let outcome = match &result {
+            Ok(output) => ToolOutcome::Success(output),
+            Err(error) if execution.elapsed.is_some() => ToolOutcome::Failed(error),
+            Err(error) => ToolOutcome::Aborted(error),
+        };
         for registration in &self.agent.ctx.hooks {
-            match &result {
-                Ok(output) => registration.hook.after_tool_call(session, call, output),
-                Err(error) => registration.hook.on_tool_failed(session, call, error),
-            }
+            registration.hook.on_tool_finish(session, call, outcome);
         }
         result
     }
@@ -395,6 +406,7 @@ async fn execute_one_tool(
     tc: &ToolCall,
     context: &ToolContext,
     execution: &mut ToolExecution,
+    started_at: &mut Option<Instant>,
 ) -> Result<String, String> {
     // Keep synchronous tool startup off Tokio workers. Direct callers using
     // a standalone executor can still run synchronous tools without Tokio.
@@ -405,16 +417,22 @@ async fn execute_one_tool(
         let tool = tool.clone();
         let arguments = tc.function.arguments.clone();
         let context = context.clone();
-        match runtime
-            .spawn_blocking(move || tool.execute_stream(&arguments, &context))
+        // Return the actual start instant even on panic. A cancelled queue entry
+        // never runs this closure and must leave its reservation refundable.
+        let (start, result) = runtime
+            .spawn_blocking(move || {
+                let start = Instant::now();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tool.execute_stream(&arguments, &context)
+                }));
+                (start, result)
+            })
             .await
-        {
-            Ok(result) => result,
-            // Preserve the existing panic boundary and per-call failure reporting.
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => return Err("Tool startup cancelled".into()),
-        }
+            .map_err(|_| "Tool startup cancelled".to_owned())?;
+        *started_at = Some(start);
+        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     } else {
+        *started_at = Some(Instant::now());
         tool.execute_stream(&tc.function.arguments, context)
     };
     let mut stream = started.map_err(|err| err.to_string())?;
@@ -441,22 +459,27 @@ async fn execute_guarded(
     context: &ToolContext,
 ) -> (Result<String, String>, ToolExecution) {
     use futures_util::FutureExt;
-    // Time inside the task, excluding approval, queueing and join order.
-    let started = Instant::now();
+    // Lookup and queueing alone do not establish an execution attempt.
+    let mut started_at = None;
     let mut execution = unstarted_execution();
-    let result =
-        std::panic::AssertUnwindSafe(execute_one_tool(tools, call, context, &mut execution))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|payload| {
-                // Preserve diagnostics for model recovery by default. Payloads can
-                // contain secrets. Apply the tool filter before sharing this text.
-                Err(format!(
-                    "Tool task panicked: {}",
-                    crate::engine::panic_message(&*payload)
-                ))
-            });
-    execution.elapsed = Some(started.elapsed());
+    let result = std::panic::AssertUnwindSafe(execute_one_tool(
+        tools,
+        call,
+        context,
+        &mut execution,
+        &mut started_at,
+    ))
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|payload| {
+        // Preserve diagnostics for model recovery by default. Payloads can
+        // contain secrets. Apply the tool filter before sharing this text.
+        Err(format!(
+            "Tool task panicked: {}",
+            crate::engine::panic_message(&*payload)
+        ))
+    });
+    execution.elapsed = started_at.map(|start| start.elapsed());
     (result, execution)
 }
 
@@ -606,8 +629,8 @@ mod tests {
     }
 
     impl AgentHook for CheckFailure {
-        fn on_tool_failed(&self, _: &str, _: &ToolCall, error: &str) {
-            assert_eq!(error, self.expected);
+        fn on_tool_finish(&self, _: &str, _: &ToolCall, outcome: ToolOutcome<'_>) {
+            assert_eq!(outcome, ToolOutcome::Failed(self.expected));
         }
     }
 
@@ -664,13 +687,21 @@ mod tests {
         Ok(())
     }
 
-    /// Records every `on_tool_rejected` notification it receives.
+    /// Records every `ToolOutcome::Rejected` notification it receives.
     struct RecordingHook {
         rejections: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl AgentHook for RecordingHook {
-        fn on_tool_rejected(&self, _session_id: &str, tool_call: &ToolCall, error: &str) {
+        fn on_tool_finish(
+            &self,
+            _session_id: &str,
+            tool_call: &ToolCall,
+            outcome: ToolOutcome<'_>,
+        ) {
+            let ToolOutcome::Rejected(error) = outcome else {
+                panic!("expected rejection by a later hook");
+            };
             self.rejections
                 .lock()
                 .unwrap()
@@ -718,11 +749,11 @@ mod tests {
     }
 
     /// End-to-end: a tool call rejected by a later hook must deliver
-    /// `on_tool_rejected` to every hook that approved it beforehand —
+    /// `ToolOutcome::Rejected` to every hook that approved it beforehand —
     /// the terminal-callback pairing guarantee that keeps hook side
     /// effects (quota slots, timing records) from leaking.
     #[test]
-    fn test_hooks_before_rejector_get_on_tool_rejected() {
+    fn earlier_hooks_receive_rejection_reason_once() {
         let tc = ToolCall {
             index: 0,
             id: "call_1".into(),
@@ -761,8 +792,78 @@ mod tests {
                 "call_1".to_string(),
                 "tool 'shell' rejected: blocked by test hook".to_string()
             )],
-            "hooks before the rejector must receive on_tool_rejected with the full error"
+            "hooks before the rejector must receive Rejected with the full error"
         );
+    }
+
+    /// Cancel after approval. The hook must receive one abort and the model
+    /// history must still pair the confirmed intent with a tool result.
+    #[tokio::test]
+    async fn cancellation_after_approval_aborts_without_starting_the_tool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        /// Signal cancellation just before the approval chain returns.
+        struct Stop {
+            /// Run cancellation observed before dispatch.
+            signal: tokio::sync::watch::Sender<bool>,
+            /// Detect missing or duplicate callbacks.
+            aborts: Arc<AtomicUsize>,
+        }
+        #[crate::async_trait]
+        impl AgentHook for Stop {
+            async fn before_tool_call(
+                &self,
+                _: &str,
+                _: &ToolCall,
+                _: &ToolContext,
+            ) -> Result<(), AgentError> {
+                self.signal.send_replace(true);
+                Ok(())
+            }
+            fn on_tool_finish(&self, _: &str, _: &ToolCall, outcome: ToolOutcome<'_>) {
+                assert!(matches!(outcome, ToolOutcome::Aborted(_)));
+                self.aborts.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (signal, cancellation) = tokio::sync::watch::channel(false);
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(super::super::test_support::RecordingTool(
+            started.clone(),
+        )));
+        let metrics = Arc::new(crate::observability::RunMetrics::new());
+        let client = super::super::test_support::ScriptedStreamClient::new([vec![Ok(
+            super::super::test_support::tool_chunk(Some("tool_calls")),
+        )]]);
+        let agent = Agent::new(
+            crate::EngineContext::builder(client, Default::default(), Arc::new(tools), "test")
+                .hook(Stop {
+                    signal,
+                    aborts: aborts.clone(),
+                })
+                .cancellation(cancellation)
+                .metrics(metrics.clone())
+                .build()?,
+        );
+        assert!(matches!(
+            agent.run("stop").await,
+            Err(AgentError::Cancelled)
+        ));
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(aborts.load(Ordering::SeqCst), 1);
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            (
+                snapshot.tool_requests,
+                snapshot.tool_calls,
+                snapshot.tool_errors
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(agent.memory().read()?.messages()[2].role, Role::Tool);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -842,6 +943,16 @@ mod tests {
         struct Reject;
         #[crate::async_trait]
         impl AgentHook for Reject {
+            fn on_tool_finish(&self, _: &str, call: &ToolCall, outcome: ToolOutcome<'_>) {
+                // This hook rejects "reject" itself, so it must receive no callback for it.
+                match call.id.as_str() {
+                    "missing" => assert!(matches!(outcome, ToolOutcome::Aborted(_))),
+                    "fail" | "panic" => assert!(matches!(outcome, ToolOutcome::Failed(_))),
+                    "fast" | "slow" => assert!(matches!(outcome, ToolOutcome::Success(_))),
+                    _ => panic!("unexpected terminal callback"),
+                }
+            }
+
             async fn before_tool_call(
                 &self,
                 s: &str,
@@ -972,7 +1083,7 @@ mod tests {
                 live.tool_rejections,
                 live.tool_errors
             ),
-            (6, 5, 1, 3)
+            (6, 4, 1, 2)
         );
         assert_eq!(live.tool_elapsed, Duration::from_millis(80));
         assert_eq!(live.interventions, 3);

@@ -404,7 +404,7 @@ fn print_assembly_report(stack: &FullStack) {
         ("MacroCompactHook", "on_run_start, before_llm_call"),
         (
             "SandboxHook",
-            "on_run_start/finish, before_tool_call, after_tool_call, on_tool_failed/rejected",
+            "on_run_start/finish, before_tool_call, on_tool_finish",
         ),
     ]
     .iter()
@@ -421,7 +421,7 @@ fn print_assembly_report(stack: &FullStack) {
         "3  before LLM call   Skill(inject) → MicroCompact(clear) → MacroCompact(summarise) → provider timer",
         "4  LLM responds      Observability(duration, tokens, retries)",
         "5  before tool call  Sandbox(quota, classify, prompt, audit) → intent confirmation → tool timer",
-        "6  tool result       Sandbox(slot commit/release) + Observability(metrics)   [after_tool_call / on_tool_failed / on_tool_rejected]",
+        "6  tool result       Sandbox(slot commit/release) + Observability(metrics)   [on_tool_finish]",
         "7  run ends          Sandbox(backstop + audit) · Session(confirm) · Observability(final metrics)",
     ] {
         println!("  {line}");

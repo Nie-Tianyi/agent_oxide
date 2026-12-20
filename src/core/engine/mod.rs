@@ -39,7 +39,7 @@ mod response_router;
 
 pub use agent::{
     Agent, AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
-    InterventionResponse, RunOutcome,
+    InterventionResponse, RunOutcome, ToolOutcome,
 };
 pub use builder::AgentBuilder;
 pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender};

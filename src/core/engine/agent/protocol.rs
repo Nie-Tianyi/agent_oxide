@@ -139,6 +139,22 @@ pub struct InterventionResponse {
     pub custom_text: Option<String>,
 }
 
+/// Final disposition of an approved tool call, borrowed for the duration of
+/// [`AgentHook::on_tool_finish`](crate::AgentHook::on_tool_finish).
+/// Treat all payloads as potentially sensitive. Only started calls consume quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolOutcome<'a> {
+    /// Execution finished successfully with this model-visible observation.
+    Success(&'a str),
+    /// Execution started and failed. The tool's error filter has already run.
+    Failed(&'a str),
+    /// A later approval hook vetoed the call with this reason.
+    Rejected(&'a str),
+    /// The engine stopped the call before entering the tool, e.g. on cancellation,
+    /// missing registration or a failed dispatch confirmation.
+    Aborted(&'a str),
+}
+
 // ── RunOutcome ────────────────────────────────────────────────────────────────
 
 /// Describes how an agent run terminated.

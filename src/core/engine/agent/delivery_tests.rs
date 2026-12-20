@@ -302,12 +302,16 @@ async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> R
     struct Terminal {
         /// Every approval must be released even if the first write fails.
         callbacks: Arc<AtomicUsize>,
+        /// Only failed intent writes prevent the tool body from starting.
+        expect_abort: bool,
     }
     impl AgentHook for Terminal {
-        fn after_tool_call(&self, _session: &str, _call: &ToolCall, _output: &str) {
-            self.callbacks.fetch_add(1, Ordering::SeqCst);
-        }
-        fn on_tool_failed(&self, _session: &str, _call: &ToolCall, _error: &str) {
+        fn on_tool_finish(&self, _: &str, _: &ToolCall, outcome: crate::ToolOutcome<'_>) {
+            if self.expect_abort {
+                assert!(matches!(outcome, crate::ToolOutcome::Aborted(_)));
+            } else {
+                assert_eq!(outcome, crate::ToolOutcome::Success("ok"));
+            }
             self.callbacks.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -333,6 +337,7 @@ async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> R
                 .tool(RecordingTool(executed.clone()))
                 .hook(Terminal {
                     callbacks: terminals.clone(),
+                    expect_abort: fail_at <= last_intent,
                 })
                 .recorder(Arc::new(Writer {
                     log: log.clone(),

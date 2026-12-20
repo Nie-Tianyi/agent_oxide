@@ -53,7 +53,7 @@ implementations and can be registered independently.
 | `on_llm_retry` / `on_llm_end` / `on_llm_error` | observe |
 | `before_llm_call`, `after_llm_call` | return a versioned edit or error |
 | `before_tool_call` | Await approval and return `Err` to reject the call |
-| `after_tool_call` / `on_tool_failed` / `on_tool_rejected` | observe |
+| `on_tool_finish` | Match `ToolOutcome::Success`, `Failed`, `Rejected` or `Aborted` for calls this hook approved |
 
 Two rules to remember:
 

@@ -8,7 +8,7 @@ use crate::provider::{
 };
 use futures_util::future::BoxFuture;
 
-use super::agent::{AgentError, RunOutcome};
+use super::agent::{AgentError, RunOutcome, ToolOutcome};
 
 /// Erase only the non-streaming request used by hooks. Main-loop dispatch
 /// continues to use the provider's native future without boxing it.
@@ -174,9 +174,7 @@ impl<'a> HookContext<'a> {
 /// | [`on_llm_end`](Self::on_llm_end) | After LLM response (success) | LLM |
 /// | [`on_llm_error`](Self::on_llm_error) | When an LLM call fails | LLM |
 /// | [`before_tool_call`](Self::before_tool_call) | Before tool execution | Tool |
-/// | [`after_tool_call`](Self::after_tool_call) | After tool execution (success) | Tool |
-/// | [`on_tool_failed`](Self::on_tool_failed) | When tool execution fails | Tool |
-/// | [`on_tool_rejected`](Self::on_tool_rejected) | When a later hook rejects the call | Tool |
+/// | [`on_tool_finish`](Self::on_tool_finish) | Final disposition of each approved call | Tool |
 #[crate::async_trait]
 pub trait AgentHook: Send + Sync {
     /// Label auxiliary calls in metrics and replay. Override for a stable name
@@ -288,37 +286,15 @@ pub trait AgentHook: Send + Sync {
         Ok(())
     }
 
-    /// Called after a tool has been executed successfully, with its
-    /// observation output.
-    fn after_tool_call(&self, _session_id: &str, _tool_call: &ToolCall, _observation: &str) {}
-
-    /// Called when a tool execution fails — the tool returned an error
-    /// or was not found in the registry.
+    /// Finalize resources reserved by [`Self::before_tool_call`].
     ///
-    /// Pairs with [`after_tool_call`](Self::after_tool_call) which fires
-    /// only on success.  Use this to distinguish failures in audit logs
-    /// and track per-tool error rates.
-    /// Execution errors include raw panic text by default. Avoid logging bodies.
-    /// This notification receives the tool filter's output when configured.
-    fn on_tool_failed(&self, _session_id: &str, _tool_call: &ToolCall, _error: &str) {}
-
-    /// Called when a tool call is rejected **after this hook's
-    /// [`before_tool_call`](Self::before_tool_call) returned `Ok`** —
-    /// i.e. a later hook in the chain blocked it, or the engine refused
-    /// it before execution.
+    /// During normal execution, cooperative cancellation and recorder errors,
+    /// each hook that returned `Ok` gets exactly one notification in registration
+    /// order. A rejecting hook cleans up its own resources. Hooks after it are
+    /// skipped. Dropping a run future can prevent finalization.
     ///
-    /// ## Terminal-callback pairing guarantee
-    ///
-    /// For each tool call, a hook receives **exactly one** terminal
-    /// callback — [`after_tool_call`](Self::after_tool_call),
-    /// [`on_tool_failed`](Self::on_tool_failed), or this method — **iff**
-    /// its `before_tool_call` returned `Ok` for that call.  Hooks that
-    /// run before the rejecting hook in the chain get
-    /// [`on_tool_rejected`](Self::on_tool_rejected); hooks after it
-    /// never saw the call and get no terminal callback.
-    ///
-    /// Use this to roll back side effects taken in `before_tool_call`
-    /// (quota slots, timing records, …) when some *other* hook rejects
-    /// the call — the rejector itself must clean up its own state.
-    fn on_tool_rejected(&self, _session_id: &str, _tool_call: &ToolCall, _error: &str) {}
+    /// Commit reservations on success or failure and refund them on rejection
+    /// or abort. Error text can contain sensitive data even after filtering.
+    /// This synchronous callback runs before result persistence and UI delivery.
+    fn on_tool_finish(&self, _session_id: &str, _tool_call: &ToolCall, _outcome: ToolOutcome<'_>) {}
 }

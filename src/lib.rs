@@ -110,7 +110,7 @@ pub use core::engine;
 pub use engine::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentHandle, AgentHook, CallOrigin, EngineContext,
     EngineContextBuilder, HookContext, InterventionOption, InterventionRequest,
-    InterventionResponse, ResponseRouter, RunOutcome, UserCommand, UserCommandError,
+    InterventionResponse, ResponseRouter, RunOutcome, ToolOutcome, UserCommand, UserCommandError,
     UserCommandSender, next_request_id,
 };
 
@@ -153,9 +153,9 @@ pub mod prelude {
     pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
         Agent, AgentBuilder, AgentHandle, AgentHook, DeepSeekClient, HookContext, LLMClient,
-        Memory, Message, Role, SharedMemory, Tool, ToolContext, ToolRegistry, UserCommand,
-        UserCommandError, UserCommandSender, agent_impl, agent_kit, compact, deepseek, engine,
-        events, in_ram, jsonl, memory, observability, persistence, provider, sandbox, skills,
-        subagent, tool, tools, util,
+        Memory, Message, Role, SharedMemory, Tool, ToolContext, ToolOutcome, ToolRegistry,
+        UserCommand, UserCommandError, UserCommandSender, agent_impl, agent_kit, compact, deepseek,
+        engine, events, in_ram, jsonl, memory, observability, persistence, provider, sandbox,
+        skills, subagent, tool, tools, util,
     };
 }

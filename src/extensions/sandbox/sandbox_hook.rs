@@ -1,7 +1,7 @@
 //! Sandbox approvals and per-session tool reservations.
 //!
 //! Each call reserves quota before shell policy or user intervention. Rejections
-//! refund the guard locally or through a later hook's rejection callback.
+//! and pre-execution aborts refund the guard locally or via on_tool_finish.
 //! Run boundaries drain only abandoned reservations for the affected session.
 //! Audit records carry decisions and statuses, never tool inputs or outputs.
 
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::engine::intervention::InterventionError;
-use crate::engine::{AgentError, AgentHook, RunOutcome};
+use crate::engine::{AgentError, AgentHook, RunOutcome, ToolOutcome};
 use crate::memory::SharedMemory;
 use crate::provider::ToolCall;
 use crate::{InterventionOption, ToolContext};
@@ -217,11 +217,29 @@ impl AgentHook for SandboxHook {
         Ok(())
     }
 
-    /// Charge a completed call without recording the observation body.
-    fn after_tool_call(&self, session_id: &str, tool_call: &ToolCall, _observation: &str) {
-        self.commit_reservation(session_id, &tool_call.id);
+    /// Charge attempts that entered the tool. Drop unused reservations to
+    /// refund capacity before auditing the outcome without its payload.
+    fn on_tool_finish(&self, session_id: &str, tool_call: &ToolCall, outcome: ToolOutcome<'_>) {
+        let verdict = match outcome {
+            ToolOutcome::Success(_) => {
+                self.commit_reservation(session_id, &tool_call.id);
+                "allowed"
+            }
+            ToolOutcome::Failed(_) => {
+                self.commit_reservation(session_id, &tool_call.id);
+                "tool_failed"
+            }
+            ToolOutcome::Rejected(_) => {
+                drop(self.take_reservation(session_id, &tool_call.id));
+                "hook_rejected"
+            }
+            ToolOutcome::Aborted(_) => {
+                drop(self.take_reservation(session_id, &tool_call.id));
+                "tool_aborted"
+            }
+        };
         self.audit_logger
-            .record(session_id, &tool_call.function.name, "allowed");
+            .record(session_id, &tool_call.function.name, verdict);
     }
 
     /// Recover reservations if a previous run was dropped before its finish hook.
@@ -251,20 +269,6 @@ impl AgentHook for SandboxHook {
         };
         self.audit_logger
             .record(session_id, "__run_finish__", verdict);
-    }
-
-    /// A subsequent hook vetoed this call before execution. Refund its approval.
-    fn on_tool_rejected(&self, session_id: &str, tool_call: &ToolCall, _error: &str) {
-        drop(self.take_reservation(session_id, &tool_call.id));
-        self.audit_logger
-            .record(session_id, &tool_call.function.name, "hook_rejected");
-    }
-
-    /// Failed attempts count towards the limit. Error bodies can contain credentials.
-    fn on_tool_failed(&self, session_id: &str, tool_call: &ToolCall, _error: &str) {
-        self.commit_reservation(session_id, &tool_call.id);
-        self.audit_logger
-            .record(session_id, &tool_call.function.name, "tool_failed");
     }
 }
 
@@ -368,7 +372,7 @@ mod tests {
         let allowed = shell_tool_call("allowed");
         hook.before_tool_call("s", &allowed, &ToolContext::default())
             .await?;
-        hook.after_tool_call("s", &allowed, "ok");
+        hook.on_tool_finish("s", &allowed, ToolOutcome::Success("ok"));
         Ok(())
     }
 
@@ -494,11 +498,11 @@ mod tests {
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
         ));
         // A later hook rejects the read, so its replacement can use the last slot.
-        hook.on_tool_rejected("s", &read, "policy");
+        hook.on_tool_finish("s", &read, ToolOutcome::Rejected("policy"));
         hook.before_tool_call("s", &extra, &ToolContext::default())
             .await?;
-        hook.on_tool_failed("s", &shell, "failed");
-        hook.after_tool_call("s", &extra, "ok");
+        hook.on_tool_finish("s", &shell, ToolOutcome::Failed("failed"));
+        hook.on_tool_finish("s", &extra, ToolOutcome::Success("ok"));
         assert!(
             hook.before_tool_call("s", &read, &ToolContext::default())
                 .await
@@ -525,13 +529,13 @@ mod tests {
             hook.before_tool_call("s", &second, &ToolContext::default()).await,
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("concurrent shells")
         ));
-        hook.after_tool_call("s", &first, "ok");
+        hook.on_tool_finish("s", &first, ToolOutcome::Success("ok"));
         hook.before_tool_call("s", &second, &ToolContext::default())
             .await?;
-        hook.on_tool_failed("s", &second, "failed");
+        hook.on_tool_finish("s", &second, ToolOutcome::Failed("failed"));
         hook.before_tool_call("s", &third, &ToolContext::default())
             .await?;
-        hook.after_tool_call("s", &third, "ok");
+        hook.on_tool_finish("s", &third, ToolOutcome::Success("ok"));
         assert!(matches!(
             hook.before_tool_call("s", &read_call("fourth"), &ToolContext::default()).await,
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
@@ -551,7 +555,7 @@ mod tests {
 
         hook.before_tool_call("s", &read, &ToolContext::default())
             .await?;
-        hook.on_tool_failed("s", &read, "failed");
+        hook.on_tool_finish("s", &read, ToolOutcome::Failed("failed"));
         hook.before_tool_call("s", &shell, &ToolContext::default())
             .await?;
         // Cancellation leaves the shell without a terminal callback.
@@ -566,7 +570,7 @@ mod tests {
             .await;
         hook.before_tool_call("s", &shell, &ToolContext::default())
             .await?;
-        hook.after_tool_call("s", &shell, "ok");
+        hook.on_tool_finish("s", &shell, ToolOutcome::Success("ok"));
         hook.on_run_finish(
             "s",
             &RunOutcome::Success {
@@ -585,7 +589,7 @@ mod tests {
         );
         hook.before_tool_call("other", &read, &ToolContext::default())
             .await?;
-        hook.after_tool_call("other", &read, "ok");
+        hook.on_tool_finish("other", &read, ToolOutcome::Success("ok"));
         hook.resource_tracker.finish_session("s");
         hook.before_tool_call("s", &read, &ToolContext::default())
             .await?;
@@ -631,16 +635,19 @@ mod tests {
 
         hook.before_tool_call("s", &shell, &ToolContext::default())
             .await?;
-        hook.after_tool_call("s", &shell, "private-shell-output");
+        hook.on_tool_finish("s", &shell, ToolOutcome::Success("private-shell-output"));
         hook.before_tool_call("s", &read, &ToolContext::default())
             .await?;
-        hook.after_tool_call("s", &read, "private-output");
+        hook.on_tool_finish("s", &read, ToolOutcome::Success("private-output"));
         hook.before_tool_call("s", &read, &ToolContext::default())
             .await?;
-        hook.on_tool_failed("s", &read, "private-error");
+        hook.on_tool_finish("s", &read, ToolOutcome::Failed("private-error"));
         hook.before_tool_call("s", &read, &ToolContext::default())
             .await?;
-        hook.on_tool_rejected("s", &read, "private-rejection");
+        hook.on_tool_finish("s", &read, ToolOutcome::Rejected("private-rejection"));
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
+        hook.on_tool_finish("s", &read, ToolOutcome::Aborted("private-abort"));
         shell.function.arguments = r#"{"command":"sudo private-blocked"}"#.into();
         assert!(
             hook.before_tool_call("s", &shell, &ToolContext::default())
@@ -659,12 +666,39 @@ mod tests {
             "allowed",
             "tool_failed",
             "hook_rejected",
+            "tool_aborted",
             "blocked",
         ] {
             assert!(recent.iter().any(|entry| entry.verdict == verdict));
         }
         assert!(!serde_json::to_string(&recent)?.contains("private-"));
         assert!(!persisted.contains("private-"));
+        Ok(())
+    }
+
+    /// One operation and one shell slot are available. An abort must release
+    /// both immediately, while a started failure consumes the operation.
+    #[tokio::test]
+    async fn aborted_shell_refunds_quota_before_run_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 1);
+        let shell = shell_tool_call("first");
+        hook.before_tool_call("s", &shell, &ToolContext::default())
+            .await?;
+        hook.on_tool_finish("s", &shell, ToolOutcome::Aborted("cancelled"));
+        assert!(
+            matches!(hook.audit_logger.recent(1).as_slice(), [entry] if entry.outcome == "aborted")
+        );
+        let retry = shell_tool_call("retry");
+        hook.before_tool_call("s", &retry, &ToolContext::default())
+            .await?;
+        hook.on_tool_finish("s", &retry, ToolOutcome::Failed("execution error"));
+        assert!(
+            hook.before_tool_call("s", &read_call("extra"), &ToolContext::default())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -680,10 +714,14 @@ mod tests {
             .unwrap();
 
         // A later hook rejects the call — the engine notifies us via
-        // on_tool_rejected.  Without the slot release, every subsequent
+        // on_tool_finish with Rejected.  Without the slot release, every subsequent
         // shell call in this session would fail with "too many
         // concurrent shells" forever (the pre-fix bug).
-        hook.on_tool_rejected("s", &shell_tool_call("call_1"), "blocked by policy hook");
+        hook.on_tool_finish(
+            "s",
+            &shell_tool_call("call_1"),
+            ToolOutcome::Rejected("blocked by policy hook"),
+        );
 
         // The slot is free again.
         hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())

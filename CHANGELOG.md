@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Replace `after_tool_call`, `on_tool_failed` and `on_tool_rejected` with
+  `AgentHook::on_tool_finish(&self, session_id: &str, call: &ToolCall, outcome: ToolOutcome<'_>)`.
+  Match `Success`, `Failed`, `Rejected` and `Aborted` on the borrowed payload.
+  Only hooks that approved the call receive this notification.
+
 - Await both forms of `request_intervention` with Tokio timers enabled.
   Implement `AgentHook::before_tool_call` as `async fn` with
   `#[agent_oxide::async_trait]`. In synchronous tools, clone the context
@@ -69,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bodies and the history's message ID set.
 
 ### Fixed
+
+- Refund sandbox reservations when an approved tool never starts, including
+  cancellation before dispatch, intent recording failure and missing tools.
+  Missing tools count as requests only. Actual executions start at `execute_stream`.
 
 - Agent Kit now stops before model dispatch if a static or dynamic context
   field fails JSON serialization. Generated agents expose

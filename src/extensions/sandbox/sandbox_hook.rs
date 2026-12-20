@@ -219,12 +219,24 @@ impl AgentHook for SandboxHook {
     }
 
     /// Recover reservations if a previous run was dropped before its finish hook.
-    async fn on_run_start(&self, session_id: &str, _user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(
+        &self,
+        session_id: &str,
+        _user_input: &str,
+        _memory: &SharedMemory,
+        _ctx: &mut crate::HookContext<'_>,
+    ) {
         self.release_pending(session_id);
     }
 
     /// Refund unpaired approvals and retain completed operations across runs.
-    async fn on_run_finish(&self, session_id: &str, outcome: &RunOutcome, _memory: &SharedMemory) {
+    async fn on_run_finish(
+        &self,
+        session_id: &str,
+        outcome: &RunOutcome,
+        _memory: &SharedMemory,
+        _ctx: &mut crate::HookContext<'_>,
+    ) {
         self.release_pending(session_id);
         let verdict = match outcome {
             RunOutcome::Success { .. } => "success",
@@ -523,9 +535,15 @@ mod tests {
         hook.on_tool_failed("s", &read, "failed");
         hook.before_tool_call("s", &shell, &ToolContext::default())?;
         // Cancellation leaves the shell without a terminal callback.
-        hook.on_run_finish("s", &RunOutcome::Cancelled, &memory)
+        hook.on_run_finish(
+            "s",
+            &RunOutcome::Cancelled,
+            &memory,
+            &mut crate::HookContext::default(),
+        )
+        .await;
+        hook.on_run_start("s", "retry", &memory, &mut crate::HookContext::default())
             .await;
-        hook.on_run_start("s", "retry", &memory).await;
         hook.before_tool_call("s", &shell, &ToolContext::default())?;
         hook.after_tool_call("s", &shell, "ok");
         hook.on_run_finish(
@@ -534,9 +552,11 @@ mod tests {
                 answer: "done".into(),
             },
             &memory,
+            &mut crate::HookContext::default(),
         )
         .await;
-        hook.on_run_start("s", "again", &memory).await;
+        hook.on_run_start("s", "again", &memory, &mut crate::HookContext::default())
+            .await;
         assert!(
             hook.before_tool_call("s", &read, &ToolContext::default())
                 .is_err()
@@ -556,8 +576,13 @@ mod tests {
         let call = shell_tool_call("shared");
         hook.before_tool_call("live", &call, &ToolContext::default())?;
         hook.before_tool_call("abandoned", &call, &ToolContext::default())?;
-        hook.on_run_start("abandoned", "retry", &make_memory())
-            .await;
+        hook.on_run_start(
+            "abandoned",
+            "retry",
+            &make_memory(),
+            &mut crate::HookContext::default(),
+        )
+        .await;
         hook.before_tool_call("abandoned", &call, &ToolContext::default())?;
         assert!(
             hook.before_tool_call("live", &shell_tool_call("extra"), &ToolContext::default())
@@ -635,6 +660,7 @@ mod tests {
                 answer: "done".into(),
             },
             &make_memory(),
+            &mut crate::HookContext::default(),
         )
         .await;
         hook.before_tool_call("s", &shell_tool_call("call_3"), &ToolContext::default())
@@ -684,6 +710,7 @@ mod tests {
                 error: "boom".into(),
             },
             &make_memory(),
+            &mut crate::HookContext::default(),
         )
         .await;
 

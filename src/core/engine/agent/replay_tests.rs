@@ -15,6 +15,169 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+/// Exercise both registration paths together. The two scripts have different
+/// provider types and replies, so a leaked override cannot pass unnoticed.
+#[tokio::test]
+async fn dedicated_hook_client_does_not_replace_the_default_client()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{HookContext, ToolRegistry, observability::RunMetrics};
+
+    /// Check the provider reply from a post-response callback.
+    struct Probe {
+        /// Expected answer identifies the client that handled the request.
+        expected: &'static str,
+    }
+    #[crate::async_trait]
+    impl AgentHook for Probe {
+        async fn after_llm_call(
+            &self,
+            _: &str,
+            _: &Message,
+            _: &crate::Memory,
+            ctx: &mut HookContext<'_>,
+        ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
+            let reply = ctx
+                .generate(CompletionRequest::new("flash", Vec::new()))
+                .await?;
+            let text = reply
+                .choices
+                .first()
+                .and_then(|choice| choice.message.content.as_deref());
+            assert_eq!(text, Some(self.expected));
+            Ok(None)
+        }
+    }
+
+    let main = ScriptedStreamClient::new([
+        final_answer_chunks("answer"),
+        vec![Ok(delta(
+            serde_json::json!({"content":"shared"}),
+            Some("stop"),
+        ))],
+    ]);
+    let dedicated = ScriptedClient {
+        responses: Mutex::new([plain_response("dedicated")].into()),
+    };
+    let metrics = Arc::new(RunMetrics::new());
+    let context = EngineContext::builder(
+        main,
+        SharedMemory::default(),
+        Arc::new(ToolRegistry::new()),
+        "pro",
+    )
+    .hook_with_client(
+        Probe {
+            expected: "dedicated",
+        },
+        dedicated,
+    )
+    .hook(Probe { expected: "shared" })
+    .metrics(metrics.clone())
+    .streaming(true)
+    .build()?;
+    let agent = Agent::new(context);
+    assert_eq!(agent.run("input").await?, "answer");
+    assert_eq!(metrics.snapshot().auxiliary_calls, 2);
+    agent.close().await?;
+    Ok(())
+}
+
+/// Measure setup and teardown independently of the single allowed model step.
+/// A failed auxiliary request is still observable when the hook handles it.
+#[tokio::test]
+async fn auxiliary_calls_preserve_order_usage_and_failure_on_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        HookContext,
+        in_ram::InRAMStore,
+        observability::{RunMetrics, RunSnapshot},
+        persistence::{Session, load_trajectory},
+    };
+
+    /// Complete two startup requests and one failed profile request.
+    struct BackgroundCalls;
+    #[crate::async_trait]
+    impl AgentHook for BackgroundCalls {
+        async fn on_run_start(
+            &self,
+            _: &str,
+            _: &str,
+            _: &SharedMemory,
+            ctx: &mut HookContext<'_>,
+        ) {
+            for model in ["first", "second"] {
+                let request = CompletionRequest::new(model, Vec::new());
+                assert!(ctx.generate(request).await.is_ok());
+            }
+        }
+
+        async fn on_run_finish(
+            &self,
+            _: &str,
+            _: &RunOutcome,
+            _: &SharedMemory,
+            ctx: &mut HookContext<'_>,
+        ) {
+            let request = CompletionRequest::new("small", Vec::new());
+            assert!(matches!(
+                ctx.generate(request).await,
+                Err(ProviderError::InsufficientSystemResource)
+            ));
+        }
+    }
+
+    // Each successful auxiliary response reports three tokens.
+    let auxiliary = ScriptedStreamClient::new([
+        vec![Ok(usage_only())],
+        vec![Ok(usage_only())],
+        vec![Err(ProviderError::InsufficientSystemResource)],
+    ]);
+    let store = Arc::new(InRAMStore::new());
+    let session = Session::create(store.clone()).await?;
+    let session_id = session.id();
+    let metrics = Arc::new(RunMetrics::new());
+    let client = ScriptedStreamClient::new([final_answer_chunks("done")]);
+    let agent = Agent::builder(client, "main")
+        .streaming(true)
+        .max_steps(1)
+        .session(session)
+        .metrics(metrics.clone())
+        .hook_with_client(BackgroundCalls, auxiliary)
+        .build()?;
+    assert_eq!(agent.run("input").await?, "done");
+    agent.close().await?;
+
+    let history = load_trajectory(store.as_ref(), session_id).await?;
+    let calls: Vec<_> = history
+        .events()
+        .filter_map(|(_, event)| match &event.kind {
+            EventKind::Auxiliary(call) => {
+                assert_eq!(call.purpose, std::any::type_name::<BackgroundCalls>());
+                Some((call.model.as_str(), call.failed))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("first", false), ("second", false), ("small", true)]
+    );
+    let live = metrics.snapshot();
+    assert_eq!(
+        (live.steps, live.llm_calls, live.auxiliary_calls),
+        (1, 1, 3)
+    );
+    assert_eq!(
+        (live.direct.total, live.auxiliary.total, live.totals().total),
+        (0, 6, 6)
+    );
+    assert_eq!(
+        live,
+        RunSnapshot::from_events(history.events().map(|(_, event)| event))
+    );
+    Ok(())
+}
+
 /// Drop the run at two safe boundaries without giving the engine a
 /// cancellation signal. Neither a summary nor a terminal may be invented.
 #[tokio::test]
@@ -47,7 +210,13 @@ async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
     }
     #[crate::async_trait]
     impl AgentHook for Gate {
-        async fn on_run_finish(&self, _: &str, _: &RunOutcome, _: &SharedMemory) {
+        async fn on_run_finish(
+            &self,
+            _: &str,
+            _: &RunOutcome,
+            _: &SharedMemory,
+            _ctx: &mut crate::HookContext<'_>,
+        ) {
             self.0.notify_one();
             std::future::pending().await
         }
@@ -67,7 +236,7 @@ async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
             .streaming(true);
         let gate = Gate(entered.clone());
         let agent = if summary {
-            builder.hook(MacroCompactHook::new("summary".into(), 1, 1, gate))
+            builder.hook_with_client(MacroCompactHook::new("summary", 1, 1), gate)
         } else {
             builder.hook(gate)
         }
@@ -88,6 +257,11 @@ async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
         let store = Arc::new(JsonlStore::new(root.path()));
         let history = load_trajectory(store.as_ref(), id.clone()).await?;
         assert_eq!(history.unfinished_runs().len(), 1);
+        assert!(
+            !history
+                .events()
+                .any(|(_, event)| matches!(event.kind, EventKind::Auxiliary(_)))
+        );
         assert_eq!(before.messages().len(), 2);
         for _ in 0..2 {
             let restored = Session::open(store.clone(), id.clone()).await?;
@@ -137,7 +311,7 @@ async fn cold_replay_preserves_original_tools_and_every_compacted_request()
             };
             builder = builder
                 .hook(MicroCompactHook::new(0, ["echo".to_owned()].into()))
-                .hook(MacroCompactHook::new("cheap".into(), 1, 1, summaries));
+                .hook_with_client(MacroCompactHook::new("cheap", 1, 1), summaries);
         }
         let agent = builder.build().unwrap();
         assert_eq!(agent.run("input").await.unwrap(), "done");
@@ -159,6 +333,10 @@ async fn cold_replay_preserves_original_tools_and_every_compacted_request()
         let mut dispatch = 0;
         for (seq, event) in history.events() {
             match &event.kind {
+                EventKind::Auxiliary(call) => {
+                    assert_eq!(call.purpose, "compaction");
+                    assert_eq!(call.model, "cheap");
+                }
                 EventKind::ToolResult { message, .. } => {
                     assert_eq!(message.body.content, "ok");
                     original += 1;
@@ -340,6 +518,7 @@ impl AgentHook for MarkReply {
         _: &str,
         response: &Message,
         memory: &crate::Memory,
+        _ctx: &mut crate::HookContext<'_>,
     ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
         // Only the final reply reaches this callback, never the pending tool request.
         assert_eq!(response.content, "done");

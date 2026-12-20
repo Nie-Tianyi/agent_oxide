@@ -280,13 +280,14 @@ creating the session. Call `engine_agent.close().await?` before reopening it.
 let config = agent_oxide::agent_kit::BuildConfig::default()
     .max_steps(50)
     .max_retries(3)
-    .hook(SandboxHook::new(...))          // any AgentHook + 'static
+    .hook(SandboxHook::new(...))          // uses the main client
+    .hook_with_client(summary_hook, summary_client)
     .session(session) // seed the blueprint prompt at session creation
     .streaming(true);
 
 // Style 2: struct literal.
 let config = agent_oxide::agent_kit::BuildConfig {
-    extra_hooks: vec![Box::new(MyLogHook)],
+    extra_hooks: vec![agent_oxide::engine::HookRegistration::new(MyLogHook)],
     ..Default::default()
 };
 

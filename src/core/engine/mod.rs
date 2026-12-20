@@ -43,7 +43,7 @@ pub use agent::{
 pub use builder::AgentBuilder;
 pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender};
 pub use context::{EngineContext, EngineContextBuilder};
-pub use hooks::AgentHook;
+pub use hooks::{AgentHook, HookContext, HookRegistration};
 pub use panic::panic_message;
 pub use response_router::{ResponseRouter, next_request_id};
 

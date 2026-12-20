@@ -26,9 +26,12 @@ impl MemoryManager<'_> {
         Ok(view)
     }
 
-    /// Seed a validated detached context during construction.
-    pub(in crate::core) fn seed_prompt(&self, prompt: Message) -> Result<(), AgentError> {
-        self.memory.acquire()?.push(prompt);
+    /// Append initial prompts under one write lock so readers see the full group.
+    pub(in crate::core) fn seed_prompts(&self, prompts: Vec<Message>) -> Result<(), AgentError> {
+        let mut memory = self.memory.acquire()?;
+        for prompt in prompts {
+            memory.push(prompt);
+        }
         Ok(())
     }
 

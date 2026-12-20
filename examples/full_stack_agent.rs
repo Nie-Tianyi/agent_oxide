@@ -328,10 +328,9 @@ async fn build_stack(
 
     // 5. Macro compaction — LLM summarisation above the token threshold.
     let macro_compact = MacroCompactHook::new(
-        CHEAP_MODEL.to_string(),
+        CHEAP_MODEL,
         DEFAULT_COMPACT_TOKEN_LIMIT,
         DEFAULT_KEEP_LAST_N,
-        client.clone(),
     );
 
     // 6. Sandbox — quotas + shell approval + audit log.

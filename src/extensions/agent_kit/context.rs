@@ -211,6 +211,7 @@ impl AgentHook for ContextBlockHook {
         &self,
         _session_id: &str,
         mem: &crate::Memory,
+        _ctx: &mut crate::HookContext<'_>,
     ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
         let contents = self.messages()?;
         Ok(mem.system_patch("agent_kit", "[CONTEXT:", contents)?)

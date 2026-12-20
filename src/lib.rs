@@ -109,8 +109,8 @@ pub use async_trait::async_trait;
 pub use core::engine;
 pub use engine::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentHandle, AgentHook, CallOrigin, EngineContext,
-    EngineContextBuilder, InterventionRequest, InterventionResponse, ResponseRouter, RunOutcome,
-    UserCommand, UserCommandError, UserCommandSender, next_request_id,
+    EngineContextBuilder, HookContext, InterventionRequest, InterventionResponse, ResponseRouter,
+    RunOutcome, UserCommand, UserCommandError, UserCommandSender, next_request_id,
 };
 
 /// Shared workspace utilities.
@@ -151,9 +151,10 @@ pub mod prelude {
     #[cfg(feature = "persistence-sqlite")]
     pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
-        Agent, AgentBuilder, AgentHandle, AgentHook, DeepSeekClient, LLMClient, Memory, Message,
-        Role, SharedMemory, Tool, ToolContext, ToolRegistry, UserCommand, UserCommandError,
-        UserCommandSender, agent_impl, agent_kit, compact, deepseek, engine, events, in_ram, jsonl,
-        memory, observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
+        Agent, AgentBuilder, AgentHandle, AgentHook, DeepSeekClient, HookContext, LLMClient,
+        Memory, Message, Role, SharedMemory, Tool, ToolContext, ToolRegistry, UserCommand,
+        UserCommandError, UserCommandSender, agent_impl, agent_kit, compact, deepseek, engine,
+        events, in_ram, jsonl, memory, observability, persistence, provider, sandbox, skills,
+        subagent, tool, tools, util,
     };
 }

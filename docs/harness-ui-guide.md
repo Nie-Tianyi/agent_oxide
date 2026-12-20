@@ -60,6 +60,7 @@ Two rules to remember:
 - Hooks run in **registration order** — order matters when hooks depend on
   each other (e.g. run cheap policy checks before sandbox approval).
 - The engine awaits `on_run_start`, the two editing callbacks and `on_run_finish` one hook at a time.
+- These four callbacks receive a final `&mut HookContext<'_>`. Use `ctx.generate(request).await` to include a model call in auxiliary usage without advancing the step counter. Use `.hook_with_client(hook, client)` for a dedicated provider.
   Use `.await` for model calls and release any lock guards first.
 
 For run counters, register an `Arc<RunMetrics>` with `.metrics(metrics.clone())`.

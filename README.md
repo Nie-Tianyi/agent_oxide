@@ -259,13 +259,13 @@ stop dispatch. Stale proposals return `ContextError::Stale`. A request records t
 actually used. An unchanged marked block produces no event.
 
 ```rust
-use agent_oxide::{AgentError, AgentHook, Memory, memory::ContextPatch};
+use agent_oxide::{AgentError, AgentHook, HookContext, Memory, memory::ContextPatch};
 
 struct WorkspacePrompt;
 
 #[agent_oxide::async_trait]
 impl AgentHook for WorkspacePrompt {
-    async fn before_llm_call(&self, _: &str, snapshot: &Memory)
+    async fn before_llm_call(&self, _: &str, snapshot: &Memory, _ctx: &mut HookContext<'_>)
         -> Result<Option<ContextPatch>, AgentError>
     {
         Ok(snapshot.system_patch(
@@ -522,11 +522,11 @@ All have default no-ops. Naming convention:
 
 Lifecycle notifications and tool callbacks receive a session ID.
 
-- `on_run_start(&str, user_input: &str, memory: &SharedMemory)`
-- `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
+- `on_run_start(&str, user_input: &str, memory: &SharedMemory, ctx: &mut HookContext<'_>)`
+- `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory, ctx: &mut HookContext<'_>)`
 - `on_step_start(&str, step: usize, max_steps: usize)`
-- `before_llm_call(&str, &Memory)` runs once per step before request construction.
-- `after_llm_call(&str, &Message, &Memory)` runs after a final or length-limited reply enters memory.
+- `before_llm_call(&str, &Memory, &mut HookContext<'_>)` runs once per step before request construction.
+- `after_llm_call(&str, &Message, &Memory, &mut HookContext<'_>)` runs after a final or length-limited reply enters memory.
 - `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (first retry is attempt 2).
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
@@ -636,8 +636,35 @@ tools. A declined request contributes only to requests and rejections.
 `direct`, `auxiliary` and `children` separate main model, hook and child
 usage. Each category tracks missing samples. A failed connection with no
 response has no usage sample. Child summaries travel with the parent tool
-result. Hook authors can use `events::generate_auxiliary` for independent
-model calls awaited inside a hook.
+result. Each asynchronous callback receives its own `&mut HookContext<'_>`.
+Call `ctx.generate(request).await` to use the registered client. The framework
+measures each completed request, including provider errors, without consuming
+a main-loop step. Await requests in sequence. Cancelling the callback discards
+its unpublished records. Direct calls to an unrelated SDK bypass this tracking.
+
+The request chooses the model. The registration chooses the client. For example,
+both of these agents use Pro for the main dialogue and Flash for summaries.
+
+```rust,ignore
+use agent_oxide::{Agent, compact::MacroCompactHook};
+
+let shared = Agent::builder(main_client, "deepseek-v4-pro")
+    .hook(MacroCompactHook::new("deepseek-v4-flash", 100_000, 10))
+    .build()?;
+
+let separate = Agent::builder(another_main_client, "deepseek-v4-pro")
+    .hook_with_client(
+        MacroCompactHook::new("deepseek-v4-flash", 100_000, 10),
+        summary_client,
+    )
+    .build()?;
+```
+
+Both builders and Agent Kit's `BuildConfig` support `hook_with_client`.
+The override stays with that hook in registration order. Override
+`AgentHook::name` for a stable purpose label such as `"compaction"`.
+The default uses the Rust type name. For standalone hook tests, pass
+`&mut HookContext::new(&client)` to supply a mock provider.
 
 Add `.observer(Arc::new(TracingObserver))` separately for structured lifecycle
 logs. The application installs the subscriber. The adapter omits message text,

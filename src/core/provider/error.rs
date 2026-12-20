@@ -21,6 +21,9 @@ pub enum ProviderError {
     /// The provider terminated generation due to resource exhaustion.
     #[error("insufficient system resources")]
     InsufficientSystemResource,
+    /// A standalone request was attempted without a configured client.
+    #[error("no model client configured")]
+    ClientUnavailable,
     /// Streaming is not supported by this provider.
     #[error("provider does not support streaming")]
     StreamingNotSupported,

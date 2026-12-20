@@ -589,15 +589,21 @@ mod tests {
             .insert((1, 2), 3);
         assert!(matches!(agent.answer().await,
             Err(GenerationError::Run(AgentError::Memory(reason))) if reason.contains("live")));
-        assert!(matches!(hook.before_llm_call(session_id, &memory).await,
-            Err(AgentError::Memory(reason)) if reason.contains("live")));
+        assert!(
+            matches!(hook.before_llm_call(session_id, &memory, &mut crate::HookContext::default()).await,
+            Err(AgentError::Memory(reason)) if reason.contains("live"))
+        );
         assert!(memory.is_empty());
         agent
             .live
             .write()
             .map_err(|_| "fixture lock poisoned")?
             .clear();
-        assert!(hook.before_llm_call(session_id, &memory).await?.is_some());
+        assert!(
+            hook.before_llm_call(session_id, &memory, &mut crate::HookContext::default())
+                .await?
+                .is_some()
+        );
         Ok(())
     }
 

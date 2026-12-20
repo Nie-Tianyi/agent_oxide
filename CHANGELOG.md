@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Repeated `AgentBuilder::system_prompt` calls now append separate system
+  messages in call order. Previously only the last prompt was kept.
+- Add a final `&mut HookContext<'_>` argument to `on_run_start`, `before_llm_call`,
+  `after_llm_call` and `on_run_finish`. Replace `events::generate_auxiliary`
+  with `ctx.generate(request).await`. The purpose defaults to `AgentHook::name()`.
+  Await requests sequentially. Standalone hooks can use `HookContext::new(&client)`.
+- Remove the client argument and type parameter from `MacroCompactHook`.
+  Register a hook with `hook` to share the main client, or `hook_with_client`
+  to override it. The request still selects the model. `EngineContext::hooks`
+  and `BuildConfig::extra_hooks` now store `HookRegistration` values.
+  The bulk `EngineContextBuilder::hooks` method still accepts boxed hooks.
 - Add a final `&ToolContext` parameter to `AgentHook::before_tool_call`,
   `Tool::execute_stream`, `ToolRegistry::execute_stream` and the typed methods
   used by `#[tool]`. Use `ctx.request_intervention(...)` for questions that

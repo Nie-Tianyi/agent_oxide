@@ -121,7 +121,11 @@ async fn validate_context(agent: &NoteTakingAgent) -> Result<(), Box<dyn std::er
     assert_eq!(hooks.len(), 1, "one hook for the notes field");
     let memory = agent_oxide::Memory::new();
     let patch = hooks[0]
-        .before_llm_call(memory.context_id().as_str(), &memory)
+        .before_llm_call(
+            memory.context_id().as_str(),
+            &memory,
+            &mut agent_oxide::HookContext::default(),
+        )
         .await?
         .ok_or("notes hook produced no patch")?;
     let updated = memory.patched(&patch)?;

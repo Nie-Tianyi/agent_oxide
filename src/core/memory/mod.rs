@@ -20,8 +20,18 @@ pub use buffer::Memory;
 /// Apply a hook to a detached test handle with the engine's validation semantics.
 #[cfg(test)]
 pub(crate) async fn test_edit(hook: &impl crate::AgentHook, mem: &SharedMemory) {
+    test_edit_with_context(hook, mem, &mut crate::HookContext::default()).await;
+}
+
+/// Exercise a model-backed hook with a caller-supplied test client.
+#[cfg(test)]
+pub(crate) async fn test_edit_with_context(
+    hook: &impl crate::AgentHook,
+    mem: &SharedMemory,
+    ctx: &mut crate::HookContext<'_>,
+) {
     let snapshot = mem.read().unwrap();
-    if let Some(patch) = hook.before_llm_call("test", &snapshot).await.unwrap() {
+    if let Some(patch) = hook.before_llm_call("test", &snapshot, ctx).await.unwrap() {
         *mem.write().unwrap() = snapshot.patched(&patch).unwrap();
     }
 }

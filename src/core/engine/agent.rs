@@ -17,7 +17,7 @@ mod replay_tests;
 mod test_support;
 
 use crate::engine::{AgentBuilder, EngineContext};
-use crate::events::{EventKind, MessageId, RunId, SessionId, collect_auxiliary};
+use crate::events::{EventKind, MessageId, RunId, SessionId};
 use crate::memory::SharedMemory;
 use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role};
 use dispatch::{AcceptedResponse, CompletionAction};
@@ -242,15 +242,20 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<(), AgentError> {
-        let mut initial_samples = Vec::new();
-        for hook in &self.ctx.hooks {
-            let ((), samples) = collect_auxiliary(hook.on_run_start(
-                self.session_id().as_str(),
-                user_input,
-                &self.ctx.memory,
-            ))
-            .await;
-            initial_samples.extend(samples);
+        // Buffer start-hook measurements until RunStarted has been confirmed.
+        let mut initial_calls = Vec::new();
+        for registration in &self.ctx.hooks {
+            let mut context = registration.context(&self.ctx.llm);
+            registration
+                .hook
+                .on_run_start(
+                    self.session_id().as_str(),
+                    user_input,
+                    &self.ctx.memory,
+                    &mut context,
+                )
+                .await;
+            initial_calls.extend(context.calls);
         }
         // Pair start and finish hooks even when initial confirmation fails.
         if self.ctx.delivery.enabled() {
@@ -258,7 +263,7 @@ impl<C: LLMClient> Agent<C> {
                 .delivery
                 .publish(self.session_id(), run_id, EventKind::RunStarted)
                 .await?;
-            self.publish_auxiliary(run_id, initial_samples).await?;
+            self.publish_auxiliary(run_id, initial_calls).await?;
         }
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::RunStarted {
@@ -281,8 +286,10 @@ impl<C: LLMClient> Agent<C> {
         run_id: RunId,
         steps: usize,
     ) -> Result<Vec<Message>, AgentError> {
-        for hook in &self.ctx.hooks {
-            hook.on_step_start(self.session_id().as_str(), steps, self.ctx.max_steps);
+        for registration in &self.ctx.hooks {
+            registration
+                .hook
+                .on_step_start(self.session_id().as_str(), steps, self.ctx.max_steps);
         }
         let prepared = self.run_edit_hooks(run_id, None).await?;
         // Async hooks may have taken time. Accept text up to this request boundary
@@ -305,24 +312,31 @@ impl<C: LLMClient> Agent<C> {
         reply: Option<&Message>,
     ) -> Result<Option<crate::Memory>, AgentError> {
         let mut working = None;
-        for hook in &self.ctx.hooks {
+        for registration in &self.ctx.hooks {
             // Copy on demand, never carrying a synchronous guard into hook code.
             let memory = match working.take() {
                 Some(current) => current,
                 None => self.memory().read()?,
             };
             let session = self.session_id().as_str();
-            let proposal = collect_auxiliary(match reply {
-                Some(response) => hook.after_llm_call(session, response, &memory),
-                None => hook.before_llm_call(session, &memory),
-            });
+            let mut context = registration.context(&self.ctx.llm);
+            let proposal = match reply {
+                Some(response) => {
+                    registration
+                        .hook
+                        .after_llm_call(session, response, &memory, &mut context)
+                }
+                None => registration
+                    .hook
+                    .before_llm_call(session, &memory, &mut context),
+            };
             // Cancellation can interrupt a proposal but never a submitted commit.
-            let (edit, samples) = tokio::select! {
+            let edit = tokio::select! {
                 biased;
                 () = self.cancelled() => return Err(AgentError::Cancelled),
                 result = proposal => result,
             };
-            self.publish_auxiliary(run_id, samples).await?;
+            self.publish_auxiliary(run_id, context.calls).await?;
             if let Some(patch) = edit? {
                 drop(memory);
                 self.ctx.manager().apply_patch(run_id, patch).await?;
@@ -353,15 +367,19 @@ impl<C: LLMClient> Agent<C> {
                     error: error.to_string(),
                 },
             };
-            for hook in &self.ctx.hooks {
-                let ((), samples) = collect_auxiliary(hook.on_run_finish(
-                    self.session_id().as_str(),
-                    &outcome,
-                    &self.ctx.memory,
-                ))
-                .await;
+            for registration in &self.ctx.hooks {
+                let mut context = registration.context(&self.ctx.llm);
+                registration
+                    .hook
+                    .on_run_finish(
+                        self.session_id().as_str(),
+                        &outcome,
+                        &self.ctx.memory,
+                        &mut context,
+                    )
+                    .await;
                 if !matches!(result, Err(AgentError::Record(_)))
-                    && let Err(error) = self.publish_auxiliary(run_id, samples).await
+                    && let Err(error) = self.publish_auxiliary(run_id, context.calls).await
                 {
                     result = Err(error);
                 }
@@ -493,8 +511,10 @@ impl<C: LLMClient> Agent<C> {
         action: CompletionAction,
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<Option<String>, AgentError> {
-        for hook in &self.ctx.hooks {
-            hook.on_llm_end(self.session_id().as_str(), &msg);
+        for registration in &self.ctx.hooks {
+            registration
+                .hook
+                .on_llm_end(self.session_id().as_str(), &msg);
         }
 
         if !matches!(action, CompletionAction::ExecuteTools) {
@@ -557,6 +577,7 @@ mod tests {
             _session_id: &str,
             _outcome: &RunOutcome,
             memory: &SharedMemory,
+            _ctx: &mut crate::HookContext<'_>,
         ) {
             if memory.read().is_err() {
                 self.write_locked.store(true, Ordering::SeqCst);
@@ -597,7 +618,13 @@ mod tests {
 
     #[crate::async_trait]
     impl AgentHook for OrderedHook {
-        async fn on_run_start(&self, _: &str, _: &str, memory: &SharedMemory) {
+        async fn on_run_start(
+            &self,
+            _: &str,
+            _: &str,
+            memory: &SharedMemory,
+            _ctx: &mut crate::HookContext<'_>,
+        ) {
             if self.first {
                 tokio::task::yield_now().await;
                 memory
@@ -616,6 +643,7 @@ mod tests {
             &self,
             _: &str,
             memory: &crate::Memory,
+            _ctx: &mut crate::HookContext<'_>,
         ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
             assert_eq!(memory.messages().len(), 2);
             if self.first {
@@ -628,7 +656,13 @@ mod tests {
             Ok(None)
         }
 
-        async fn on_run_finish(&self, _: &str, outcome: &RunOutcome, memory: &SharedMemory) {
+        async fn on_run_finish(
+            &self,
+            _: &str,
+            outcome: &RunOutcome,
+            memory: &SharedMemory,
+            _ctx: &mut crate::HookContext<'_>,
+        ) {
             assert!(memory.read().is_ok());
             if self.first {
                 tokio::task::yield_now().await;
@@ -660,6 +694,7 @@ mod tests {
                 _session: &str,
                 _outcome: &RunOutcome,
                 _memory: &SharedMemory,
+                _ctx: &mut crate::HookContext<'_>,
             ) {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -851,7 +886,12 @@ mod tests {
                     .tool(RecordingTool(executed.clone()))
                     .build()
                     .unwrap();
-                agent.ctx.hooks.push(Box::new(Hints(agent.commands())));
+                agent
+                    .ctx
+                    .hooks
+                    .push(crate::engine::HookRegistration::new(Hints(
+                        agent.commands(),
+                    )));
                 let result = agent.run("hi").await;
                 let restored = crate::persistence::restore_memory(store.as_ref(), id)
                     .await

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::engine::{Agent, AgentError, AgentHook, EngineContext};
+use crate::engine::{Agent, AgentError, AgentHook, EngineContext, HookRegistration};
 use crate::memory::{Memory, PendingHints, SharedMemory};
 use crate::provider::{LLMClient, Message, Role};
 use crate::tools::ToolRegistry;
@@ -31,7 +31,7 @@ pub struct BuildConfig {
     /// Optional per-run counters shared with the caller.
     pub metrics: Option<Arc<crate::observability::RunMetrics>>,
     /// Extra lifecycle hooks appended after the derive-generated ones.
-    pub extra_hooks: Vec<Box<dyn AgentHook>>,
+    pub extra_hooks: Vec<HookRegistration>,
     /// Queue for user hints injected during active runs.
     pub pending_hints: Option<PendingHints>,
 }
@@ -101,7 +101,19 @@ impl BuildConfig {
     }
 
     pub fn hook(mut self, hook: impl AgentHook + 'static) -> Self {
-        self.extra_hooks.push(Box::new(hook));
+        self.extra_hooks.push(HookRegistration::new(hook));
+        self
+    }
+
+    /// Bind a dedicated provider to this hook only. Requests still choose their
+    /// own model and contribute to the run's auxiliary usage in registration order.
+    pub fn hook_with_client(
+        mut self,
+        hook: impl AgentHook + 'static,
+        client: impl LLMClient + 'static,
+    ) -> Self {
+        self.extra_hooks
+            .push(HookRegistration::with_client(hook, client));
         self
     }
 }
@@ -173,7 +185,7 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
             EngineContext::builder(self.client, memory, Arc::new(self.tools), self.model)
         };
         let mut builder = context
-            .hooks(self.config.extra_hooks)
+            .registrations(self.config.extra_hooks)
             .max_steps(self.config.max_steps)
             .max_retries(self.config.max_retries)
             .streaming(self.config.streaming);

@@ -329,9 +329,9 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
             ) -> Result<::agent_oxide::agent_kit::engine::Agent<#client_ty>, ::agent_oxide::agent_kit::engine::AgentError> {
                 let mut __registry = ::agent_oxide::agent_kit::tools::ToolRegistry::new();
                 ::agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(&self, &mut __registry);
-                let mut __hooks = ::agent_oxide::agent_kit::AgentBlueprint::blueprint_context_hooks(&self);
-                __hooks.extend(config.extra_hooks.drain(..));
-                let __config = ::agent_oxide::agent_kit::BuildConfig { extra_hooks: __hooks, ..config };
+                // Generated context hooks run first. User registrations retain their own clients.
+                let __hooks = ::agent_oxide::agent_kit::AgentBlueprint::blueprint_context_hooks(&self);
+                config.extra_hooks.splice(0..0, __hooks.into_iter().map(::agent_oxide::engine::HookRegistration::from));
                 let __system_prompt = self.agent_system_prompt();
                 ::agent_oxide::agent_kit::AgentAssembler::new(self.#client_field, model.into())
                     .system_prompt(__system_prompt)
@@ -340,7 +340,7 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                             __reg.register(__tool.clone());
                         }
                     })
-                    .config(__config)
+                    .config(config)
                     .build()
             }
         }

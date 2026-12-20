@@ -42,7 +42,7 @@ use crate::tools::{Tool, ToolRegistry};
 
 use super::agent::Agent;
 use super::context::EngineContext;
-use super::hooks::AgentHook;
+use super::hooks::{AgentHook, HookRegistration};
 
 /// Fluent builder for [`Agent`].
 ///
@@ -58,7 +58,7 @@ use super::hooks::AgentHook;
 /// | [`memory`](Self::memory) | Auto-created empty [`crate::Memory`] |
 /// | [`tools`](Self::tool) | Empty registry |
 /// | [`hooks`](Self::hook) | Empty vec |
-/// | [`system_prompt`](Self::system_prompt) | `None` |
+/// | [`system_prompt`](Self::system_prompt) | No system messages |
 /// | [`max_steps`](Self::max_steps) | `50` |
 /// | [`max_retries`](Self::max_retries) | `3` |
 /// | [`streaming`](Self::streaming) | `true` |
@@ -75,8 +75,9 @@ pub struct AgentBuilder<C: LLMClient> {
     model: String,
     memory: Option<SharedMemory>,
     tools: Vec<Arc<dyn Tool>>,
-    hooks: Vec<Box<dyn AgentHook>>,
-    system_prompt: Option<String>,
+    hooks: Vec<HookRegistration>,
+    /// Separate system messages in registration order.
+    system_prompts: Vec<Message>,
     max_steps: usize,
     max_retries: usize,
     streaming: bool,
@@ -95,7 +96,7 @@ impl<C: LLMClient> AgentBuilder<C> {
             memory: None,
             tools: Vec::new(),
             hooks: Vec::new(),
-            system_prompt: None,
+            system_prompts: Vec::new(),
             max_steps: crate::engine::DEFAULT_MAX_STEPS,
             max_retries: crate::engine::DEFAULT_MAX_RETRIES,
             streaming: crate::engine::DEFAULT_STREAMING,
@@ -159,11 +160,22 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Hooks are called in registration order for each lifecycle event.
     /// See [`AgentHook`] for the available events.
     pub fn hook(mut self, hook: impl AgentHook + 'static) -> Self {
-        self.hooks.push(Box::new(hook));
+        self.hooks.push(HookRegistration::new(hook));
         self
     }
 
-    /// Set the system prompt.
+    /// Bind a dedicated provider to this hook only. Requests still choose their
+    /// own model and contribute to the run's auxiliary usage in registration order.
+    pub fn hook_with_client(
+        mut self,
+        hook: impl AgentHook + 'static,
+        client: impl LLMClient + 'static,
+    ) -> Self {
+        self.hooks.push(HookRegistration::with_client(hook, client));
+        self
+    }
+
+    /// Append one system message. Repeated calls preserve order and message boundaries.
     ///
     /// Appended to the initial context at construction. For a session, seed
     /// the prompt through [`crate::persistence::Session::create_with_messages`].
@@ -173,10 +185,11 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// ```ignore
     /// let agent = Agent::builder(client, "m")
     ///     .system_prompt("You are a helpful coding assistant.")
+    ///     .system_prompt("Do not access the .loomis folder.")
     ///     .build()?;
     /// ```
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.system_prompt = Some(prompt.into());
+        self.system_prompts.push(Message::new(Role::System, prompt));
         self
     }
 
@@ -247,7 +260,8 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Configuration and lock errors are reported before seeding the prompt.
     pub fn build(self) -> Result<Agent<C>, crate::AgentError> {
         if self.duplicate_session
-            || (self.session.is_some() && (self.memory.is_some() || self.system_prompt.is_some()))
+            || (self.session.is_some()
+                && (self.memory.is_some() || !self.system_prompts.is_empty()))
         {
             return Err(crate::AgentError::Session(
                 crate::persistence::StoreError::Invalid("session already owns its initial context"),
@@ -267,16 +281,14 @@ impl<C: LLMClient> AgentBuilder<C> {
             None => EngineContext::builder(self.llm, memory, Arc::new(registry), self.model),
         }
         .response_router(self.router)
-        .hooks(self.hooks)
+        .registrations(self.hooks)
         .max_steps(self.max_steps)
         .max_retries(self.max_retries)
         .streaming(self.streaming)
         .delivery(self.delivery)
         .build()?;
-        if let Some(prompt) = self.system_prompt {
-            context
-                .manager()
-                .seed_prompt(Message::new(Role::System, prompt))?;
+        if !self.system_prompts.is_empty() {
+            context.manager().seed_prompts(self.system_prompts)?;
         }
         Ok(Agent::new(context))
     }

@@ -5,7 +5,7 @@ use crate::memory::{PendingHints, SharedMemory};
 use crate::provider::LLMClient;
 use crate::tools::ToolRegistry;
 
-use super::{AgentError, hooks::AgentHook};
+use super::{AgentError, AgentHook, HookRegistration};
 use crate::events::{EventDelivery, EventObserver, EventRecorder, SessionId};
 
 /// Configuration and dependencies for an [`Agent`](struct@crate::Agent).
@@ -37,7 +37,7 @@ pub struct EngineContext<C: LLMClient> {
     /// Tool registry (shared ownership).
     pub tools: Arc<ToolRegistry>,
     /// Lifecycle hooks (optional).
-    pub hooks: Vec<Box<dyn AgentHook>>,
+    pub hooks: Vec<HookRegistration>,
     /// Model name to send in API requests.
     pub model: String,
     /// Safety cap — maximum loop iterations before returning an error.
@@ -140,12 +140,33 @@ pub struct EngineContextBuilder<C: LLMClient> {
 impl<C: LLMClient> EngineContextBuilder<C> {
     /// Register a single lifecycle hook.
     pub fn hook(mut self, hook: impl AgentHook + 'static) -> Self {
-        self.inner.hooks.push(Box::new(hook));
+        self.inner.hooks.push(HookRegistration::new(hook));
+        self
+    }
+
+    /// Bind a dedicated provider to this hook only. Requests still choose their
+    /// own model and contribute to the run's auxiliary usage in registration order.
+    pub fn hook_with_client(
+        mut self,
+        hook: impl AgentHook + 'static,
+        client: impl LLMClient + 'static,
+    ) -> Self {
+        self.inner
+            .hooks
+            .push(HookRegistration::with_client(hook, client));
         self
     }
 
     /// Register multiple lifecycle hooks at once.
     pub fn hooks(mut self, hooks: impl IntoIterator<Item = Box<dyn AgentHook>>) -> Self {
+        self.inner
+            .hooks
+            .extend(hooks.into_iter().map(HookRegistration::from));
+        self
+    }
+
+    /// Preserve overrides when forwarding registrations from another builder.
+    pub(crate) fn registrations(mut self, hooks: Vec<HookRegistration>) -> Self {
         self.inner.hooks.extend(hooks);
         self
     }

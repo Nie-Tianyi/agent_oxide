@@ -60,6 +60,7 @@ impl AgentHook for SkillHook {
         &self,
         _session_id: &str,
         mem: &crate::Memory,
+        _ctx: &mut crate::HookContext<'_>,
     ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
         let skills = self
             .active

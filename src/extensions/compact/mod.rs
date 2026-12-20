@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::engine::AgentHook;
 use crate::memory::SharedMemory;
-use crate::provider::{CompletionRequest, LLMClient, Message, Role};
+use crate::provider::{CompletionRequest, Message, Role};
 
 use crate::memory::{ContextOperation, ContextPatch};
 
@@ -114,6 +114,7 @@ impl AgentHook for MicroCompactHook {
         &self,
         _session_id: &str,
         mem: &crate::Memory,
+        _ctx: &mut crate::HookContext<'_>,
     ) -> Result<Option<ContextPatch>, crate::AgentError> {
         let ops = compact_replacements(
             mem.messages(),
@@ -135,8 +136,21 @@ impl AgentHook for MicroCompactHook {
 /// Propose a summary of older messages when the previous prompt exceeds the budget.
 /// The engine applies the patch only if the snapshot is still current. Failed or
 /// interrupted requests leave history intact.
+///
+/// The hook selects the summary model. Register with `hook` to reuse the main
+/// provider or `hook_with_client` for a different provider or credentials.
+///
+/// ```
+/// use agent_oxide::{Agent, AgentError, compact::MacroCompactHook, provider::LLMClient};
+///
+/// fn build<C: LLMClient>(main: C, other: impl LLMClient + 'static)
+///     -> Result<Agent<C>, AgentError> {
+///     let summary = MacroCompactHook::new("flash", 100_000, 10);
+///     Agent::builder(main, "pro").hook_with_client(summary, other).build()
+/// }
+/// ```
 #[non_exhaustive]
-pub struct MacroCompactHook<C: LLMClient> {
+pub struct MacroCompactHook {
     /// Model name for summarisation (cheap model).
     pub compact_model: String,
     /// Token budget before compaction triggers (compared against
@@ -144,21 +158,18 @@ pub struct MacroCompactHook<C: LLMClient> {
     pub threshold: usize,
     /// Number of non-System messages to preserve during drain.
     pub keep_last_n: usize,
-    /// LLM client (same provider, different model).
-    pub client: C,
     /// Prompt tokens at the last failure. Zero clears the retry delay because
     /// compaction only runs above the threshold, even when the threshold is zero.
     last_failed_tokens: AtomicUsize,
 }
 
-impl<C: LLMClient> MacroCompactHook<C> {
+impl MacroCompactHook {
     /// Summarise history above the token threshold, keeping at least `keep_last_n` recent messages.
-    pub fn new(compact_model: String, threshold: usize, keep_last_n: usize, client: C) -> Self {
+    pub fn new(compact_model: impl Into<String>, threshold: usize, keep_last_n: usize) -> Self {
         Self {
-            compact_model,
+            compact_model: compact_model.into(),
             threshold,
             keep_last_n,
-            client,
             last_failed_tokens: AtomicUsize::new(0),
         }
     }
@@ -249,10 +260,13 @@ impl<C: LLMClient> MacroCompactHook<C> {
     }
 
     /// Request a complete summary. Cancellation drops the request before any state update.
-    async fn summarize(&self, request: CompletionRequest, prompt_tokens: usize) -> Option<String> {
-        let response = match crate::events::generate_auxiliary(&self.client, "compaction", request)
-            .await
-        {
+    async fn summarize(
+        &self,
+        request: CompletionRequest,
+        prompt_tokens: usize,
+        ctx: &mut crate::HookContext<'_>,
+    ) -> Option<String> {
+        let response = match ctx.generate(request).await {
             Ok(response) => response,
             Err(_) => {
                 if self.record_failure(prompt_tokens) {
@@ -284,9 +298,19 @@ impl<C: LLMClient> MacroCompactHook<C> {
 }
 
 #[crate::async_trait]
-impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
+impl AgentHook for MacroCompactHook {
+    fn name(&self) -> &'static str {
+        "compaction"
+    }
+
     /// A new run may retry even if the previous run failed at the same size.
-    async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(
+        &self,
+        _session_id: &str,
+        _user_input: &str,
+        _memory: &SharedMemory,
+        _ctx: &mut crate::HookContext<'_>,
+    ) {
         self.reset_retry_state();
     }
 
@@ -295,6 +319,7 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
         &self,
         _session_id: &str,
         memory: &crate::Memory,
+        ctx: &mut crate::HookContext<'_>,
     ) -> Result<Option<ContextPatch>, crate::AgentError> {
         let Some(prompt_tokens) = self.eligible_prompt_tokens(memory) else {
             return Ok(None);
@@ -302,7 +327,7 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
         let Some((request, history_len)) = self.summary_request(memory.messages()) else {
             return Ok(None);
         };
-        let Some(summary) = self.summarize(request, prompt_tokens).await else {
+        let Some(summary) = self.summarize(request, prompt_tokens, ctx).await else {
             return Ok(None);
         };
 
@@ -933,15 +958,12 @@ mod tests {
     async fn test_macro_compact_skips_when_no_usage() {
         // When `last_usage` is `None` (first LLM call), compaction should
         // be skipped entirely — no LLM call, no messages modified.
-        let hook: MacroCompactHook<PanicClient> = MacroCompactHook::new(
-            "test-model".into(),
-            10, // very low threshold — would trigger if checked
-            5,
-            PanicClient,
-        );
+        let client = PanicClient;
+        let hook = MacroCompactHook::new("test-model", 10, 5);
         let mem: SharedMemory = SharedMemory::default();
         // mem.last_usage is None by default
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         // Should have returned early — memory is still empty.
         assert!(mem.read().unwrap().messages().is_empty());
     }
@@ -952,8 +974,12 @@ mod tests {
     async fn threshold_or_fully_retained_history_skips_summary() -> Result<(), crate::AgentError> {
         let memory = make_memory_with_history(1).read()?;
         for (threshold, keep) in [(5000, 0), (4999, 2)] {
-            let hook = MacroCompactHook::new("test".into(), threshold, keep, PanicClient);
-            assert!(hook.before_llm_call("test", &memory).await?.is_none());
+            let hook = MacroCompactHook::new("test", threshold, keep);
+            assert!(
+                hook.before_llm_call("test", &memory, &mut crate::HookContext::new(&PanicClient))
+                    .await?
+                    .is_none()
+            );
         }
         Ok(())
     }
@@ -1046,7 +1072,7 @@ mod tests {
         let client = RecordingClient {
             prompts: Arc::default(),
         };
-        let hook = MacroCompactHook::new("test".into(), 0, 0, client);
+        let hook = MacroCompactHook::new("test", 0, 0);
         let mut memory = make_memory_with_history(1).read()?;
 
         // Simulate a failed request and check both sides of the 4096-token margin.
@@ -1057,7 +1083,9 @@ mod tests {
                 completion_tokens: 0,
                 total_tokens: tokens,
             });
-            let patch = hook.before_llm_call("test", &memory).await?;
+            let patch = hook
+                .before_llm_call("test", &memory, &mut crate::HookContext::new(&client))
+                .await?;
             assert_eq!(patch.is_some(), expected, "prompt tokens = {tokens}");
         }
         Ok(())
@@ -1067,17 +1095,14 @@ mod tests {
     /// check that no stale proposal can overwrite any newer revision.
     #[tokio::test]
     async fn stale_summary_cannot_replace_edited_appended_or_resummarized_context() {
-        let hook = MacroCompactHook::new(
-            "test".into(),
-            10,
-            2,
-            RecordingClient {
-                prompts: Default::default(),
-            },
-        );
+        let client = RecordingClient {
+            prompts: Default::default(),
+        };
+        let hook = MacroCompactHook::new("test", 10, 2);
         let mem = make_memory_with_history(6);
         let snapshot = mem.read().unwrap();
-        let mut pending = std::pin::pin!(hook.before_llm_call("test", &snapshot));
+        let mut context = crate::HookContext::new(&client);
+        let mut pending = std::pin::pin!(hook.before_llm_call("test", &snapshot, &mut context));
         assert!(futures_util::poll!(&mut pending).is_pending());
         let edits = [
             ContextOperation::Replace(snapshot.references()[1], user_msg("edited").into()),
@@ -1102,17 +1127,14 @@ mod tests {
     #[tokio::test]
     async fn test_macro_compact_summary_has_marker() {
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let hook: MacroCompactHook<RecordingClient> = MacroCompactHook::new(
-            "test-model".into(),
-            10,
-            2,
-            RecordingClient {
-                prompts: prompts.clone(),
-            },
-        );
+        let client = RecordingClient {
+            prompts: prompts.clone(),
+        };
+        let hook = MacroCompactHook::new("test-model", 10, 2);
         let mem = make_memory_with_history(6);
 
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
 
         let m = mem.read().expect("memory lock poisoned");
         assert_eq!(
@@ -1135,14 +1157,10 @@ mod tests {
     #[tokio::test]
     async fn test_macro_compact_replaces_and_merges_old_summary() {
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let hook: MacroCompactHook<RecordingClient> = MacroCompactHook::new(
-            "test-model".into(),
-            10,
-            2,
-            RecordingClient {
-                prompts: prompts.clone(),
-            },
-        );
+        let client = RecordingClient {
+            prompts: prompts.clone(),
+        };
+        let hook = MacroCompactHook::new("test-model", 10, 2);
         let mem = make_memory_with_history(6);
 
         // Capture a real message before the first summary replaces it.
@@ -1156,7 +1174,8 @@ mod tests {
             .content
             .clone();
         // First compaction — no previous summary to merge.
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(summary_count(&mem), 1, "one summary after first compaction");
 
         assert!(
@@ -1180,7 +1199,8 @@ mod tests {
 
         // Second compaction — old summary must be replaced, not duplicated,
         // and its content must be fed into the new summarisation prompt.
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(
             summary_count(&mem),
             1,
@@ -1229,12 +1249,13 @@ mod tests {
     async fn test_macro_compact_failure_preserves_old_summary() {
         // A client that always fails — compaction must not remove the
         // previous summary when the new one cannot be produced.
-        let hook: MacroCompactHook<FailingClient> =
-            MacroCompactHook::new("test-model".into(), 10, 2, FailingClient);
+        let client = FailingClient;
+        let hook = MacroCompactHook::new("test-model", 10, 2);
         let mem = make_memory_with_history(6);
 
         // First attempt fails — no summary inserted.
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(summary_count(&mem), 0, "no summary on failure");
 
         // Seed a summary manually, then fail again — it must survive.
@@ -1245,8 +1266,10 @@ mod tests {
                 format!("{COMPACT_SUMMARY_MARKER}\n\nvaluable old summary"),
             ));
         }
-        hook.on_run_start("test", "", &mem).await;
-        crate::memory::test_edit(&hook, &mem).await;
+        hook.on_run_start("test", "", &mem, &mut crate::HookContext::default())
+            .await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(
             summary_count(&mem),
             1,
@@ -1259,12 +1282,13 @@ mod tests {
         // The H1 regression anchor: before the summarise-first redesign,
         // the drain happened BEFORE the summariser call, so a failed
         // summarisation permanently destroyed every drained message.
-        let hook: MacroCompactHook<FailingClient> =
-            MacroCompactHook::new("test-model".into(), 10, 2, FailingClient);
+        let client = FailingClient;
+        let hook = MacroCompactHook::new("test-model", 10, 2);
         let mem = make_memory_with_history(6);
         let before = mem.read().expect("memory lock poisoned").messages().len();
 
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
 
         let m = mem.read().expect("memory lock poisoned");
         assert_eq!(
@@ -1316,23 +1340,21 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let hook: MacroCompactHook<CountingFailingClient> = MacroCompactHook::new(
-            "test-model".into(),
-            10,
-            2,
-            CountingFailingClient {
-                calls: Arc::clone(&calls),
-            },
-        );
+        let client = CountingFailingClient {
+            calls: Arc::clone(&calls),
+        };
+        let hook = MacroCompactHook::new("test-model", 10, 2);
         // make_memory_with_history sets last_usage to 5000 prompt tokens.
         let mem = make_memory_with_history(6);
 
         // First attempt: gate open → summariser called, fails.
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         // Same context size → gate blocks the retry.
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(
             calls.load(Ordering::Relaxed),
             1,
@@ -1345,7 +1367,8 @@ mod tests {
             completion_tokens: 10,
             total_tokens: 9110,
         });
-        crate::memory::test_edit(&hook, &mem).await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(
             calls.load(Ordering::Relaxed),
             2,
@@ -1353,8 +1376,15 @@ mod tests {
         );
 
         // A fresh run resets the gate.
-        hook.on_run_start("test", "new input", &mem).await;
-        crate::memory::test_edit(&hook, &mem).await;
+        hook.on_run_start(
+            "test",
+            "new input",
+            &mem,
+            &mut crate::HookContext::default(),
+        )
+        .await;
+        crate::memory::test_edit_with_context(&hook, &mem, &mut crate::HookContext::new(&client))
+            .await;
         assert_eq!(
             calls.load(Ordering::Relaxed),
             3,

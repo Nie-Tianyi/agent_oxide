@@ -127,8 +127,10 @@ impl<C: LLMClient> Agent<C> {
                     .await?;
             }
             if attempt.get() > 1 {
-                for hook in &self.ctx.hooks {
-                    hook.on_llm_retry(self.session_id().as_str(), attempt.get());
+                for registration in &self.ctx.hooks {
+                    registration
+                        .hook
+                        .on_llm_retry(self.session_id().as_str(), attempt.get());
                 }
             }
             let mut report = AttemptFailure {
@@ -178,8 +180,13 @@ impl<C: LLMClient> Agent<C> {
                     && attempt.get() < usize::MAX
                     && is_retryable(source);
                 report.backoff = retry.then_some(delay);
-                for hook in &self.ctx.hooks {
-                    hook.on_llm_error(self.session_id().as_str(), source, attempt.get(), retry);
+                for registration in &self.ctx.hooks {
+                    registration.hook.on_llm_error(
+                        self.session_id().as_str(),
+                        source,
+                        attempt.get(),
+                        retry,
+                    );
                 }
             }
             let retry = report.backoff.is_some();
@@ -245,7 +252,9 @@ fn is_retryable(err: &ProviderError) -> bool {
         ProviderError::Http(_) => true,
         ProviderError::Api { status, .. } => status >= &500u16,
         ProviderError::Parse(_) => false,
-        ProviderError::StreamingNotSupported | ProviderError::InsufficientSystemResource => false,
+        ProviderError::ClientUnavailable
+        | ProviderError::StreamingNotSupported
+        | ProviderError::InsufficientSystemResource => false,
     }
 }
 

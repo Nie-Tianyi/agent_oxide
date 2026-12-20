@@ -1,12 +1,9 @@
 //! Body-free measurements shared by storage, extensions and live observers.
 //! Durations use serde's seconds and nanoseconds representation.
 use super::RunId;
-use crate::{
-    FinishReason, Usage,
-    provider::{CompletionRequest, CompletionResponse, LLMClient, ProviderError},
-};
+use crate::{FinishReason, Usage};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, time::Duration};
+use std::time::Duration;
 
 /// Which boundary failed. Stream failures never reopen a previewed response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -138,47 +135,4 @@ pub struct AuxiliaryCall {
     pub usage: Option<Usage>,
     /// Provider finish reason for the first response choice.
     pub reason: Option<FinishReason>,
-}
-
-tokio::task_local! {
-    /// Scoped to the polled hook future. Concurrent engines cannot share samples.
-    static AUXILIARY: RefCell<Vec<AuxiliaryCall>>;
-}
-
-/// Collect completed hook calls without holding a borrow across provider I/O.
-pub(crate) async fn collect_auxiliary<T>(work: impl Future<Output = T>) -> (T, Vec<AuxiliaryCall>) {
-    AUXILIARY
-        .scope(RefCell::default(), async {
-            let output = work.await;
-            (output, AUXILIARY.with(RefCell::take))
-        })
-        .await
-}
-
-/// Measure a hook-owned generation. Outside an engine hook this simply calls
-/// the client. Dropping the future cancels I/O, with no completed sample.
-///
-/// # Errors
-/// Preserves the original provider error.
-pub async fn generate_auxiliary(
-    client: &impl LLMClient,
-    purpose: &'static str,
-    request: CompletionRequest,
-) -> Result<CompletionResponse, ProviderError> {
-    let model = request.model.clone();
-    let started = tokio::time::Instant::now();
-    let result = client.generate(request).await;
-    let response = result.as_ref().ok();
-    // Direct hook tests and standalone callers have no enclosing engine.
-    let _ = AUXILIARY.try_with(|samples| {
-        samples.borrow_mut().push(AuxiliaryCall {
-            purpose: purpose.into(),
-            model,
-            elapsed: started.elapsed(),
-            failed: result.is_err(),
-            usage: response.and_then(|response| response.usage.clone()),
-            reason: response.and_then(|response| response.choices.first()?.finish_reason.clone()),
-        })
-    });
-    result
 }

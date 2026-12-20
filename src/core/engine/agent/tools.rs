@@ -151,11 +151,15 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
         let slot = &self.slots[index];
         let session = self.agent.session_id().as_str();
         let hooks = &self.agent.ctx.hooks;
-        for (position, hook) in hooks.iter().enumerate() {
-            if let Err(error) = hook.before_tool_call(session, slot.call, &slot.context) {
+        for (position, registration) in hooks.iter().enumerate() {
+            if let Err(error) =
+                registration
+                    .hook
+                    .before_tool_call(session, slot.call, &slot.context)
+            {
                 let reason = error.to_string();
                 for previous in &hooks[..position] {
-                    previous.on_tool_rejected(session, slot.call, &reason);
+                    previous.hook.on_tool_rejected(session, slot.call, &reason);
                 }
                 return Err(reason);
             }
@@ -186,8 +190,8 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
     /// Release all reservations before a cancellation write can fail.
     fn release_approvals(&self, reason: &str) {
         for &index in &self.ready {
-            for hook in &self.agent.ctx.hooks {
-                hook.on_tool_failed(
+            for registration in &self.agent.ctx.hooks {
+                registration.hook.on_tool_failed(
                     self.agent.session_id().as_str(),
                     self.slots[index].call,
                     reason,
@@ -271,10 +275,10 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
     fn notify_hooks(&self, index: usize, result: &Result<String, String>) {
         let session = self.agent.session_id().as_str();
         let call = self.slots[index].call;
-        for hook in &self.agent.ctx.hooks {
+        for registration in &self.agent.ctx.hooks {
             match result {
-                Ok(output) => hook.after_tool_call(session, call, output),
-                Err(error) => hook.on_tool_failed(session, call, error),
+                Ok(output) => registration.hook.after_tool_call(session, call, output),
+                Err(error) => registration.hook.on_tool_failed(session, call, error),
             }
         }
     }

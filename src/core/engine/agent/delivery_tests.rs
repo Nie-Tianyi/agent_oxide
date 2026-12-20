@@ -79,6 +79,7 @@ async fn unconfirmed_patch_is_invisible_to_memory_observers_and_provider() {
             &self,
             _session_id: &str,
             snapshot: &crate::Memory,
+            _ctx: &mut crate::HookContext<'_>,
         ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
             Ok(snapshot.system_patch("test", "[test]", vec!["[test] seed".into()])?)
         }
@@ -362,6 +363,31 @@ async fn session_rejects_conflicting_memory_prompt_or_recorder() {
     ));
 }
 
+/// The first model request keeps each builder prompt ahead of the user input.
+#[tokio::test]
+async fn repeated_system_prompts_reach_the_model_in_order() -> Result<(), Box<dyn std::error::Error>>
+{
+    // The scripted client captures the messages at the provider boundary.
+    let model = client();
+    let requests = model.requests.clone();
+    let agent = Agent::builder(model, "pro")
+        .system_prompt("You are a helpful assistant.")
+        .system_prompt("Do not access the .loomis folder.")
+        .build()?;
+    agent.run("Hello").await?;
+
+    let sent = requests.lock().map_err(|_| "request log poisoned")?;
+    assert_eq!(
+        sent.as_slice(),
+        &[vec![
+            Message::new(Role::System, "You are a helpful assistant."),
+            Message::new(Role::System, "Do not access the .loomis folder."),
+            Message::new(Role::User, "Hello"),
+        ]]
+    );
+    Ok(())
+}
+
 /// Validation must leave externally owned memory untouched on failure.
 #[test]
 fn duplicate_writers_and_poisoned_memory_fail_before_prompt_insertion() {
@@ -405,6 +431,7 @@ async fn stale_reply_edit_fails_run_without_losing_confirmed_answer()
             _: &str,
             _: &Message,
             _: &crate::Memory,
+            _ctx: &mut crate::HookContext<'_>,
         ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
             Ok(Some(self.0.clone()))
         }

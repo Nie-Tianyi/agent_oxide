@@ -209,6 +209,7 @@ mod tests {
             _: &str,
             response: &Message,
             _: &crate::Memory,
+            _ctx: &mut crate::HookContext<'_>,
         ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
             if response.content == "first answer" {
                 self.0.notified().await;
@@ -384,6 +385,7 @@ mod tests {
             &self,
             _: &str,
             _: &crate::Memory,
+            _ctx: &mut crate::HookContext<'_>,
         ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
             self.entered.notify_one();
             self.resume.notified().await;

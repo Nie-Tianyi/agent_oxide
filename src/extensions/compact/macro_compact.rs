@@ -21,12 +21,8 @@ pub const DEFAULT_KEEP_LAST_N: usize = 10;
 
 /// Marker prefix that identifies macro-compaction summary System messages.
 ///
-/// Used to keep exactly **one** summary in memory: each time a new summary
-/// is generated, the old `[COMPACT_SUMMARY]` message is removed and its
-/// content is merged into the new summary (see
-/// [`MacroCompactHook::before_llm_call`]).  The `/new` handler in the TUI also
-/// discards this message — a cleared conversation has no history worth
-/// summarising.
+/// Each successful compaction incorporates the previous summary and
+/// replaces it with a single message carrying this prefix.
 pub const COMPACT_SUMMARY_MARKER: &str = "[COMPACT_SUMMARY]";
 
 /// Failure reported by the summarization model.

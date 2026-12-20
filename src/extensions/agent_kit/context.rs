@@ -6,10 +6,8 @@
 //! call when dynamic.
 //!
 //! Implemented as a standard [`AgentHook`] that proposes `[CONTEXT:key]`
-//! System messages via [`crate::Memory::system_patch`] — the same
-//! mechanism the bundled [`SkillHook`](crate::skills::SkillHook) and the
-//! downstream PlanModeHook / ProfileHook / TodoListHook conventions use.
-//! No core changes required.
+//! System messages via [`crate::Memory::system_patch`]. The marker identifies
+//! which messages to update on subsequent calls.
 
 use crate::engine::{AgentError, AgentHook};
 #[cfg(test)]

@@ -2,15 +2,13 @@
 //!
 //! # Why a router?
 //!
-//! Multiple components can need user intervention simultaneously:
-//!
-//! - [`SandboxHook`](crate::sandbox::SandboxHook) — shell command approval in `before_tool_call`.
-//! - `AskUserQuestionTool` — LLM-initiated questions during tool execution.
+//! Approval hooks and tools can ask for input concurrently. A response must
+//! reach the caller that issued the corresponding request.
 //!
 //! Each requester creates its own `sync_channel(0)` pair, registers the
 //! sender under a unique `request_id`, sends an
 //! [`InterventionRequired`](crate::AgentEvent::InterventionRequired) event,
-//! and blocks on its own receiver.  The TUI's agent handler routes responses
+//! and blocks on its own receiver.  The application routes responses
 //! through this router instead of a single hard-coded channel.
 //!
 //! # Deadlock safety
@@ -27,7 +25,7 @@ use super::InterventionResponse;
 /// Routes [`InterventionResponse`] values to the correct blocking requester.
 ///
 /// Each requester registers a [`SyncSender`](std::sync::mpsc::SyncSender)
-/// under its unique `request_id`.  When the TUI sends back a response,
+/// under its unique `request_id`.  When the application sends back a response,
 /// [`route()`](Self::route) looks up the sender and delivers the response.
 pub struct ResponseRouter {
     /// Prevent a racing registration from blocking after cancellation.
@@ -84,7 +82,7 @@ impl ResponseRouter {
     /// Remove the sender for `request_id` without delivering a response.
     ///
     /// Called by the requester on timeout or cancellation.  No-op if no
-    /// sender is registered (e.g. the TUI already routed the response),
+    /// sender is registered (e.g. the application already routed the response),
     /// or if the router lock is poisoned.
     pub fn unregister(&self, request_id: &str) {
         let Ok(mut senders) = self.senders.lock() else {
@@ -187,7 +185,7 @@ mod tests {
         let router = ResponseRouter::new();
         // Use capacity 1 so route() doesn't block — in practice the
         // receiver thread (tool/hook) is already waiting on recv()
-        // when the TUI calls route() on a different thread.
+        // when the application calls route() on a different thread.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
 
         router.register("test-1".into(), tx);

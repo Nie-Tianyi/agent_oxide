@@ -21,24 +21,11 @@ pub fn iso8601_now() -> String {
         .expect("compile-time-validated format")
 }
 
-/// Insert `msg` after the trailing System-message block — i.e. before the
-/// first non-System message, or at the end if there are none.
+/// Insert `msg` after the leading System messages and before conversation history.
 ///
-/// Injector hooks (compaction, skills, context blocks) must use this instead
-/// of `insert(0, …)`: volatile injected content (`[SKILL]`, `[PLAN_MODE]`,
-/// `[PROFILE]`, `[COMPACT_SUMMARY]`, `[TODO]`) placed in front of the static
-/// system prompt would invalidate the provider's prompt-cache prefix on
-/// every change, forcing a full re-parse of the most expensive (and most
-/// stable) part of the request.  Anchoring the insert at the tail of the
-/// System block keeps the static head byte-identical, so only the dynamic
-/// history misses.
-///
-/// The hook registration order decides the ordering inside the tail: the
-/// more volatile an injector, the later it must run, so it lands closer to
-/// the history.  `TodoListHook` is the most volatile (`[TODO]` changes on
-/// every plan update) and runs last, keeping the rarely-changing
-/// `[COMPACT_SUMMARY]` before it — a plan update then only invalidates the
-/// cache prefix past the history boundary, never the compaction summary.
+/// Keeping frequently updated instructions after stable ones allows providers
+/// to reuse the cached prefix. When adding several dynamic messages, insert
+/// the least frequently updated ones first.
 pub fn insert_before_history(messages: &mut Vec<Message>, msg: Message) {
     let idx = messages
         .iter()

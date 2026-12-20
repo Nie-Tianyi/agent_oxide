@@ -372,7 +372,7 @@ async fn repeated_system_prompts_reach_the_model_in_order() -> Result<(), Box<dy
     let requests = model.requests.clone();
     let agent = Agent::builder(model, "pro")
         .system_prompt("You are a helpful assistant.")
-        .system_prompt("Do not access the .loomis folder.")
+        .system_prompt("Keep your answers concise.")
         .build()?;
     agent.run("Hello").await?;
 
@@ -381,7 +381,7 @@ async fn repeated_system_prompts_reach_the_model_in_order() -> Result<(), Box<dy
         sent.as_slice(),
         &[vec![
             Message::new(Role::System, "You are a helpful assistant."),
-            Message::new(Role::System, "Do not access the .loomis folder."),
+            Message::new(Role::System, "Keep your answers concise."),
             Message::new(Role::User, "Hello"),
         ]]
     );

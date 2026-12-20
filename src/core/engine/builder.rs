@@ -185,7 +185,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// ```ignore
     /// let agent = Agent::builder(client, "m")
     ///     .system_prompt("You are a helpful coding assistant.")
-    ///     .system_prompt("Do not access the .loomis folder.")
+    ///     .system_prompt("Keep your answers concise.")
     ///     .build()?;
     /// ```
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {

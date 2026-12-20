@@ -562,6 +562,31 @@ mod tests {
         assert_eq!(tool.description(), "Review code for bugs.");
     }
 
+    /// Follow a recovered description through discovery and request serialization.
+    #[test]
+    fn recovered_description_reaches_parent_request() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let description = "Review a diff: check #[async_trait] and the caller's tools.";
+        let markdown =
+            format!("---\nname: reviewer\ndescription: {description}\ntools: [read]\n---\nReview.");
+        let path = root.path().join("reviewer.md");
+        std::fs::write(&path, &markdown)?;
+        let registry = crate::subagent::SubagentRegistry::discover(&[root.path().to_owned()]);
+        let definition = registry.by_name("reviewer").ok_or("reviewer missing")?;
+        assert_eq!(definition.tools, ["read"]);
+        let tool = SubagentTool::new(
+            MockClient,
+            definition.clone(),
+            &parent_registry(&["read"]),
+            parent_memory(),
+            "parent-model",
+        );
+        let request = serde_json::to_value(tool.to_def())?;
+        assert_eq!(request["function"]["description"], description);
+        assert_eq!(std::fs::read_to_string(path)?, markdown);
+        Ok(())
+    }
+
     #[test]
     fn new_parameter_schema_has_task_args() {
         let registry = parent_registry(&["read"]);

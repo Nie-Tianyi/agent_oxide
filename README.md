@@ -675,6 +675,18 @@ Add `.observer(Arc::new(TracingObserver))` separately for structured lifecycle
 logs. The application installs the subscriber. The adapter omits message text,
 arguments and results. Session files still contain the bodies needed for replay.
 
+#### Markdown definition diagnostics
+
+Use `SkillRegistry::discover_with_diagnostics` or
+`SubagentRegistry::discover_with_diagnostics` to inspect file errors and
+warnings alongside the registry. Both loaders first parse standard YAML.
+If a plain description fails at an unquoted colon followed by a space,
+they retry in memory with just that line quoted. An apparent Rust attribute
+in a trailing YAML comment produces a warning and keeps YAML semantics.
+Use `description: >-` and indent the text by two spaces to preserve literal
+`#[tool]` and `diff: checks`. Invalid files are skipped independently.
+The original `discover` methods log the same issues and return only the registry.
+
 #### Skills system
 
 `SkillRegistry` (src/extensions/skills) discovers and parses `.md` skill files

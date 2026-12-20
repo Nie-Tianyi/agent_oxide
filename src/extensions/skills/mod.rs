@@ -81,79 +81,31 @@ impl SkillRegistry {
     ///
     /// Directories are scanned in order; later paths **override** earlier ones
     /// when a skill with the same `name` is found. This lets callers pass
-    /// project-dir first, user-dir second, and have project skills win.
+    /// project-dir first, user-dir second, and have user skills win.
     ///
     /// Missing directories are silently skipped. Files that fail to parse
     /// are skipped with a `tracing::warn!` log.
     pub fn discover(search_paths: &[PathBuf]) -> Self {
-        use std::collections::HashMap;
+        Self::discover_with_diagnostics(search_paths).registry
+    }
 
-        let mut by_name: HashMap<String, SkillDef> = HashMap::new();
-
-        for dir in search_paths {
-            let pattern = dir.join("*.md");
-            let pattern_str = pattern.display().to_string();
-
-            let paths = match glob::glob(&pattern_str) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        dir = %dir.display(),
-                        error = %e,
-                        "Invalid glob pattern for skill discovery"
-                    );
-                    continue;
-                }
-            };
-
-            for entry in paths {
-                let path = match entry {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Glob walk error during skill discovery");
-                        continue;
-                    }
-                };
-
-                let content = match std::fs::read_to_string(&path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "Cannot read skill file"
-                        );
-                        continue;
-                    }
-                };
-
-                match parse_skill_file(&content) {
-                    Ok(skill) => {
-                        tracing::info!(
-                            name = %skill.name,
-                            path = %path.display(),
-                            "Discovered skill"
-                        );
-                        // Later entries overwrite earlier ones (project over user).
-                        by_name.insert(skill.name.clone(), skill);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "Failed to parse skill file"
-                        );
-                    }
-                }
-            }
-        }
-
-        let mut skills: Vec<SkillDef> = by_name.into_values().collect();
-        // Sort by name for deterministic ordering in the system prompt list.
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-
+    /// Load valid definitions and return warnings and skipped files to the caller.
+    /// Later directories override earlier ones. No source files are changed.
+    pub fn discover_with_diagnostics(
+        search_paths: &[PathBuf],
+    ) -> crate::util::frontmatter::DiscoveryReport<Self> {
+        // Sorted keys keep the registry stable regardless of filesystem order.
+        let mut by_name = std::collections::BTreeMap::new();
+        let diagnostics =
+            crate::util::frontmatter::discover(search_paths, parse_skill_file, |definition| {
+                by_name.insert(definition.name.clone(), definition);
+            });
+        let skills = by_name.into_values().collect::<Vec<_>>();
         tracing::info!(count = skills.len(), "Skill discovery complete");
-        Self { skills }
+        crate::util::frontmatter::DiscoveryReport {
+            registry: Self { skills },
+            diagnostics,
+        }
     }
 
     /// Look up a skill by name.
@@ -239,7 +191,10 @@ impl std::fmt::Display for SkillError {
 ///
 /// Skill instructions here...
 /// ```
-fn parse_skill_file(raw: &str) -> Result<SkillDef, SkillError> {
+fn parse_skill_file(
+    raw: &str,
+    notes: &mut crate::util::frontmatter::ParseNotes,
+) -> Result<SkillDef, SkillError> {
     let (yaml_block, body) = crate::util::md::split_frontmatter(raw).map_err(|e| match e {
         crate::util::md::MdFrontmatterError::MissingOpeningDelimiter => {
             SkillError::MissingOpeningDelimiter
@@ -249,8 +204,9 @@ fn parse_skill_file(raw: &str) -> Result<SkillDef, SkillError> {
         }
     })?;
 
-    let fm: SkillFrontmatter = serde_yaml::from_str(yaml_block)
-        .map_err(|e| SkillError::InvalidFrontmatter(e.to_string()))?;
+    let fm: SkillFrontmatter = notes
+        .decode(raw, yaml_block)
+        .map_err(|e| SkillError::InvalidFrontmatter(crate::util::frontmatter::yaml_problem(e)))?;
 
     let content = body.trim().to_string();
     if content.is_empty() {
@@ -282,7 +238,7 @@ description: Does something useful.
 
 These are the skill instructions.
 ";
-        let skill = parse_skill_file(raw).unwrap();
+        let skill = parse_skill_file(raw, &mut Default::default()).unwrap();
         assert_eq!(skill.name, "my-skill");
         assert_eq!(skill.description, "Does something useful.");
         assert_eq!(skill.content, "These are the skill instructions.");
@@ -292,7 +248,7 @@ These are the skill instructions.
     fn test_parse_skill_with_crlf() {
         let raw =
             "---\r\nname: my-skill\r\ndescription: A skill.\r\n---\r\n\r\nInstructions here.\r\n";
-        let skill = parse_skill_file(raw).unwrap();
+        let skill = parse_skill_file(raw, &mut Default::default()).unwrap();
         assert_eq!(skill.name, "my-skill");
         assert_eq!(skill.description, "A skill.");
         assert_eq!(skill.content, "Instructions here.");
@@ -301,7 +257,7 @@ These are the skill instructions.
     #[test]
     fn test_parse_skill_with_extra_whitespace() {
         let raw = "\n\n   \n---\nname: my-skill\ndescription: Desc.\n---\nBody content.";
-        let skill = parse_skill_file(raw).unwrap();
+        let skill = parse_skill_file(raw, &mut Default::default()).unwrap();
         assert_eq!(skill.name, "my-skill");
         assert_eq!(skill.content, "Body content.");
     }
@@ -319,7 +275,7 @@ description: Review code changes.
 - Check for bugs
 - Check for style
 ";
-        let skill = parse_skill_file(raw).unwrap();
+        let skill = parse_skill_file(raw, &mut Default::default()).unwrap();
         assert_eq!(skill.name, "code-review");
         assert!(skill.content.contains("# Code Review Skill"));
         assert!(skill.content.contains("- Check for bugs"));
@@ -328,42 +284,42 @@ description: Review code changes.
     #[test]
     fn test_parse_missing_opening_delimiter() {
         let raw = "name: my-skill\ndescription: Desc.\n---\nBody.";
-        let err = parse_skill_file(raw).unwrap_err();
+        let err = parse_skill_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SkillError::MissingOpeningDelimiter));
     }
 
     #[test]
     fn test_parse_missing_closing_delimiter() {
         let raw = "---\nname: my-skill\ndescription: Desc.\nBody without closing.";
-        let err = parse_skill_file(raw).unwrap_err();
+        let err = parse_skill_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SkillError::MissingClosingDelimiter));
     }
 
     #[test]
     fn test_parse_missing_name_field() {
         let raw = "---\ndescription: Forgot the name field.\n---\nBody.";
-        let err = parse_skill_file(raw).unwrap_err();
+        let err = parse_skill_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SkillError::InvalidFrontmatter(_)));
     }
 
     #[test]
     fn test_parse_missing_description_field() {
         let raw = "---\nname: my-skill\n---\nBody.";
-        let err = parse_skill_file(raw).unwrap_err();
+        let err = parse_skill_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SkillError::InvalidFrontmatter(_)));
     }
 
     #[test]
     fn test_parse_empty_body() {
         let raw = "---\nname: my-skill\ndescription: Desc.\n---\n\n   \n";
-        let err = parse_skill_file(raw).unwrap_err();
+        let err = parse_skill_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SkillError::EmptyContent));
     }
 
     #[test]
     fn test_parse_trims_body_whitespace() {
         let raw = "---\nname: my-skill\ndescription: Desc.\n---\n\n  Body with surrounding whitespace.  \n\n";
-        let skill = parse_skill_file(raw).unwrap();
+        let skill = parse_skill_file(raw, &mut Default::default()).unwrap();
         assert_eq!(skill.content, "Body with surrounding whitespace.");
     }
 
@@ -371,7 +327,7 @@ description: Review code changes.
     fn test_parse_yaml_block_with_extra_fields() {
         let raw =
             "---\nname: my-skill\ndescription: Desc.\nversion: \"1.0\"\nauthor: test\n---\nBody.";
-        let skill = parse_skill_file(raw).unwrap();
+        let skill = parse_skill_file(raw, &mut Default::default()).unwrap();
         assert_eq!(skill.name, "my-skill");
         assert_eq!(skill.description, "Desc.");
         // Extra fields are silently ignored (serde default behavior).

@@ -39,74 +39,26 @@ impl SubagentRegistry {
     /// directories are silently skipped; files that fail to parse are
     /// skipped with a `tracing::warn!` log.
     pub fn discover(search_paths: &[PathBuf]) -> Self {
-        use std::collections::HashMap;
+        Self::discover_with_diagnostics(search_paths).registry
+    }
 
-        let mut by_name: HashMap<String, SubagentDef> = HashMap::new();
-
-        for dir in search_paths {
-            let pattern = dir.join("*.md");
-            let pattern_str = pattern.display().to_string();
-
-            let paths = match glob::glob(&pattern_str) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        dir = %dir.display(),
-                        error = %e,
-                        "Invalid glob pattern for subagent discovery"
-                    );
-                    continue;
-                }
-            };
-
-            for entry in paths {
-                let path = match entry {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Glob walk error during subagent discovery");
-                        continue;
-                    }
-                };
-
-                let content = match std::fs::read_to_string(&path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "Cannot read subagent definition file"
-                        );
-                        continue;
-                    }
-                };
-
-                match parse_subagent_file(&content) {
-                    Ok(def) => {
-                        tracing::info!(
-                            name = %def.name,
-                            path = %path.display(),
-                            "Discovered subagent definition"
-                        );
-                        // Later entries overwrite earlier ones (project over user).
-                        by_name.insert(def.name.clone(), def);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "Failed to parse subagent definition file"
-                        );
-                    }
-                }
-            }
-        }
-
-        let mut defs: Vec<SubagentDef> = by_name.into_values().collect();
-        // Sort by name for deterministic ordering.
-        defs.sort_by(|a, b| a.name.cmp(&b.name));
-
+    /// Load valid definitions and return warnings and skipped files to the caller.
+    /// Later directories override earlier ones. No source files are changed.
+    pub fn discover_with_diagnostics(
+        search_paths: &[PathBuf],
+    ) -> crate::util::frontmatter::DiscoveryReport<Self> {
+        // Sorted keys keep the registry stable regardless of filesystem order.
+        let mut by_name = std::collections::BTreeMap::new();
+        let diagnostics =
+            crate::util::frontmatter::discover(search_paths, parse_subagent_file, |definition| {
+                by_name.insert(definition.name.clone(), definition);
+            });
+        let defs = by_name.into_values().collect::<Vec<_>>();
         tracing::info!(count = defs.len(), "Subagent discovery complete");
-        Self { defs }
+        crate::util::frontmatter::DiscoveryReport {
+            registry: Self { defs },
+            diagnostics,
+        }
     }
 
     /// Look up a definition by name.

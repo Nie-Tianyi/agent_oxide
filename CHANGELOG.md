@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Skill and subagent discovery now reports file diagnostics and retries plain descriptions containing unquoted colons.
+
 - `ResourceTracker::acquire_slot` reserves a session operation for any tool.
   Commit the guard after success or failure and drop it on rejection.
 

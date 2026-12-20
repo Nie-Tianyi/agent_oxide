@@ -2,6 +2,7 @@
 //!
 //! Small helpers shared across the workspace — core and extensions alike.
 
+pub mod frontmatter;
 pub(crate) mod md;
 
 use crate::provider::{Message, Role};

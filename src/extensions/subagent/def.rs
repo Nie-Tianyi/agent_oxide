@@ -151,14 +151,18 @@ struct SubagentFrontmatter {
 ///
 /// You are a code reviewer...
 /// ```
-pub(crate) fn parse_subagent_file(raw: &str) -> Result<SubagentDef, SubagentError> {
+pub(crate) fn parse_subagent_file(
+    raw: &str,
+    notes: &mut crate::util::frontmatter::ParseNotes,
+) -> Result<SubagentDef, SubagentError> {
     let (yaml_block, body) = split_frontmatter(raw).map_err(|e| match e {
         MdFrontmatterError::MissingOpeningDelimiter => SubagentError::MissingOpeningDelimiter,
         MdFrontmatterError::MissingClosingDelimiter => SubagentError::MissingClosingDelimiter,
     })?;
 
-    let fm: SubagentFrontmatter = serde_yaml::from_str(yaml_block)
-        .map_err(|e| SubagentError::InvalidFrontmatter(e.to_string()))?;
+    let fm: SubagentFrontmatter = notes.decode(raw, yaml_block).map_err(|e| {
+        SubagentError::InvalidFrontmatter(crate::util::frontmatter::yaml_problem(e))
+    })?;
 
     let name = fm.name.trim().to_string();
     let is_valid_name = !name.is_empty()
@@ -214,7 +218,7 @@ You are a code reviewer.
 
     #[test]
     fn parse_valid_definition() {
-        let def = parse_subagent_file(MINIMAL).unwrap();
+        let def = parse_subagent_file(MINIMAL, &mut Default::default()).unwrap();
         assert_eq!(def.name, "code-reviewer");
         assert_eq!(def.description, "Review code for bugs.");
         assert_eq!(def.system_prompt, "You are a code reviewer.");
@@ -230,7 +234,7 @@ You are a code reviewer.
     #[test]
     fn parse_definition_with_crlf() {
         let raw = "---\r\nname: crlf-agent\r\ndescription: A CRLF def.\r\n---\r\n\r\nBody here.";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         assert_eq!(def.name, "crlf-agent");
         assert_eq!(def.system_prompt, "Body here.");
     }
@@ -252,7 +256,7 @@ inherit_context_messages: 3
 
 Body.
 ";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         assert_eq!(def.model.as_deref(), Some("my-model"));
         assert_eq!(def.tools, vec!["read", "grep", "glob"]);
         assert_eq!(def.max_steps, Some(40));
@@ -274,7 +278,7 @@ author: test
 
 Body.
 ";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         assert_eq!(def.name, "extra");
         assert_eq!(def.system_prompt, "Body.");
     }
@@ -282,42 +286,42 @@ Body.
     #[test]
     fn parse_missing_name() {
         let raw = "---\ndescription: No name.\n---\nBody.";
-        let err = parse_subagent_file(raw).unwrap_err();
+        let err = parse_subagent_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SubagentError::InvalidFrontmatter(_)));
     }
 
     #[test]
     fn parse_missing_description() {
         let raw = "---\nname: no-desc\n---\nBody.";
-        let err = parse_subagent_file(raw).unwrap_err();
+        let err = parse_subagent_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SubagentError::InvalidFrontmatter(_)));
     }
 
     #[test]
     fn parse_empty_description() {
         let raw = "---\nname: x\ndescription: \"\"\n---\nBody.";
-        let err = parse_subagent_file(raw).unwrap_err();
+        let err = parse_subagent_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SubagentError::InvalidFrontmatter(_)));
     }
 
     #[test]
     fn parse_empty_body() {
         let raw = "---\nname: x\ndescription: Desc.\n---\n\n   \n";
-        let err = parse_subagent_file(raw).unwrap_err();
+        let err = parse_subagent_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SubagentError::EmptyBody));
     }
 
     #[test]
     fn parse_missing_opening_delimiter() {
         let raw = "name: x\ndescription: Desc.\n---\nBody.";
-        let err = parse_subagent_file(raw).unwrap_err();
+        let err = parse_subagent_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SubagentError::MissingOpeningDelimiter));
     }
 
     #[test]
     fn parse_missing_closing_delimiter() {
         let raw = "---\nname: x\ndescription: Desc.\nBody without closing.";
-        let err = parse_subagent_file(raw).unwrap_err();
+        let err = parse_subagent_file(raw, &mut Default::default()).unwrap_err();
         assert!(matches!(err, SubagentError::MissingClosingDelimiter));
     }
 
@@ -327,7 +331,7 @@ Body.
         // `code\nreview` would fold/parse as separate keys instead).
         for bad in ["code review", "a/b", ""] {
             let raw = format!("---\nname: \"{bad}\"\ndescription: Desc.\n---\nBody.");
-            let err = parse_subagent_file(&raw).unwrap_err();
+            let err = parse_subagent_file(&raw, &mut Default::default()).unwrap_err();
             assert!(matches!(err, SubagentError::InvalidToolName(_)), "{bad:?}");
         }
     }
@@ -335,20 +339,20 @@ Body.
     #[test]
     fn parse_accepts_slug_tool_name() {
         let raw = "---\nname: code-review_v2\ndescription: Desc.\n---\nBody.";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         assert_eq!(def.name, "code-review_v2");
     }
 
     #[test]
     fn parse_tools_omitted_defaults_empty() {
-        let def = parse_subagent_file(MINIMAL).unwrap();
+        let def = parse_subagent_file(MINIMAL, &mut Default::default()).unwrap();
         assert!(def.tools.is_empty());
     }
 
     #[test]
     fn parse_timeout_zero_preserved_as_some_zero() {
         let raw = "---\nname: x\ndescription: Desc.\ntimeout_secs: 0\n---\nBody.";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         // Conversion happens in into_config, not at parse time.
         assert_eq!(def.timeout_secs, Some(0));
     }
@@ -357,7 +361,7 @@ Body.
 
     #[test]
     fn into_config_fills_defaults_and_model_fallback() {
-        let def = parse_subagent_file(MINIMAL).unwrap();
+        let def = parse_subagent_file(MINIMAL, &mut Default::default()).unwrap();
         let cfg = def.into_config("parent-model");
         assert_eq!(cfg.model, "parent-model");
         assert_eq!(cfg.system_prompt, "You are a code reviewer.");
@@ -371,7 +375,7 @@ Body.
     #[test]
     fn into_config_explicit_model_wins() {
         let raw = "---\nname: x\ndescription: Desc.\nmodel: my-model\n---\nBody.";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         let cfg = def.into_config("parent-model");
         assert_eq!(cfg.model, "my-model");
     }
@@ -379,7 +383,7 @@ Body.
     #[test]
     fn into_config_timeout_zero_maps_to_none() {
         let raw = "---\nname: x\ndescription: Desc.\ntimeout_secs: 0\n---\nBody.";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         let cfg = def.into_config("parent-model");
         assert_eq!(cfg.timeout_secs, None);
     }
@@ -387,7 +391,7 @@ Body.
     #[test]
     fn into_config_explicit_timeout_used() {
         let raw = "---\nname: x\ndescription: Desc.\ntimeout_secs: 30\n---\nBody.";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         let cfg = def.into_config("parent-model");
         assert_eq!(cfg.timeout_secs, Some(30));
     }
@@ -405,7 +409,7 @@ inherit_context_messages: 2
 ---
 Body.
 ";
-        let def = parse_subagent_file(raw).unwrap();
+        let def = parse_subagent_file(raw, &mut Default::default()).unwrap();
         let cfg = def.into_config("parent-model");
         assert_eq!(cfg.max_steps, 7);
         assert_eq!(cfg.max_retries, 9);

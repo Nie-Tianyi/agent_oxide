@@ -20,6 +20,8 @@ pub enum Progress {
     Done(String),
     /// Terminal failure visible to the model, UI and configured recorders.
     /// Supply a useful explanation without credentials or private diagnostics.
+    /// The agent can apply [`Tool::filter_error`](crate::tools::Tool::filter_error)
+    /// before forwarding this message.
     Failed(String),
 }
 

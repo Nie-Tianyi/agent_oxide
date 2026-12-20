@@ -17,6 +17,14 @@ use super::progress::ProgressStream;
 
 /// A tool that can be called by an LLM.
 ///
+/// # Sensitive data
+///
+/// The engine forwards tool errors and caught panic messages by default.
+/// The model, UI, hooks and recorders may see credentials, private paths or
+/// input values embedded in those messages. Remove sensitive details at the
+/// source or override [`Tool::filter_error`].
+/// Keep progress and successful output safe independently.
+///
 /// # Required methods
 ///
 /// | Method | Purpose |
@@ -58,6 +66,38 @@ pub trait Tool: Send + Sync {
         args: &str,
         ctx: &crate::ToolContext,
     ) -> Result<ProgressStream, ToolError>;
+
+    /// Convert an execution failure to a shareable observation. By default the
+    /// engine preserves the original text so the model can correct its request.
+    ///
+    /// The engine calls this once for a failed execution, including startup
+    /// errors and caught panics, before notifying hooks or publishing results.
+    /// Keep the filter nonblocking. A caught filter panic yields a fixed message.
+    /// Direct calls to `execute_stream` bypass this step. Protect arguments,
+    /// approval decisions, progress, successful output and panic logs separately.
+    ///
+    /// ```
+    /// use agent_oxide::tools::{tool, ProgressStream, Tool, ToolContext, ToolError};
+    ///
+    /// fn redact(_error: String) -> String {
+    ///     "Lookup failed. Verify access before retrying.".into()
+    /// }
+    ///
+    /// #[tool(name = "lookup", description = "Look up a record", args = String,
+    ///        error_filter = redact)]
+    /// struct Lookup;
+    ///
+    /// impl Lookup {
+    ///     fn execute_stream(&self, _: String, _: &ToolContext) -> Result<ProgressStream, ToolError> {
+    ///         Err(ToolError::Execution("private detail".into()))
+    ///     }
+    /// }
+    /// assert_eq!(Lookup.filter_error("private detail".into()),
+    ///            "Lookup failed. Verify access before retrying.");
+    /// ```
+    fn filter_error(&self, error: String) -> String {
+        error
+    }
 
     /// Convert to a [`crate::provider::ToolDef`] for API requests.
     fn to_def(&self) -> crate::provider::ToolDef {

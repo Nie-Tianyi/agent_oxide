@@ -101,6 +101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `Tool::filter_error` and optional `#[tool(error_filter = ...)]` on
+  tool structs to redact execution failures
+  before hooks, UI, persistence and model delivery. By default, tool errors
+  and caught panic messages retain their original details.
+
 - Skill and subagent discovery now reports file diagnostics and retries plain descriptions containing unquoted colons.
 
 - `ResourceTracker::acquire_slot` reserves a session operation for any tool.

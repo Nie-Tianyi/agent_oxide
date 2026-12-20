@@ -251,7 +251,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             let execution_slot = &self.execution_slots[index];
             let (result, execution) =
                 execute_guarded(tools, execution_slot.call, &execution_slot.context).await;
-            self.notify_hooks(index, &result);
+            let result = self.notify_hooks(index, result);
             return self.finish_tool(index, result, execution).await;
         }
 
@@ -281,7 +281,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             let index = positions
                 .remove(&task_id)
                 .ok_or_else(|| AgentError::Memory("untracked tool task".into()))?;
-            self.notify_hooks(index, &result);
+            let result = self.notify_hooks(index, result);
             if saved.is_ok() {
                 saved = self.finish_tool(index, result, execution).await;
             }
@@ -289,16 +289,26 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
         saved
     }
 
-    /// Pair every approved call with a terminal callback before saving its result.
-    fn notify_hooks(&self, index: usize, result: &Result<String, String>) {
+    /// Filter failures once before notifying hooks. Return the same observation
+    /// for persistence, UI delivery and the next model request.
+    fn notify_hooks(&self, index: usize, result: Result<String, String>) -> Result<String, String> {
         let session = self.agent.session_id().as_str();
         let call = self.execution_slots[index].call;
+        let result = result.map_err(|error| {
+            let Some(tool) = self.agent.ctx.tools.get(&call.function.name) else {
+                return error;
+            };
+            // A broken filter must never expose the original error or its own panic.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tool.filter_error(error)))
+                .unwrap_or_else(|_| "Tool execution failed. Error details withheld.".into())
+        });
         for registration in &self.agent.ctx.hooks {
-            match result {
+            match &result {
                 Ok(output) => registration.hook.after_tool_call(session, call, output),
                 Err(error) => registration.hook.on_tool_failed(session, call, error),
             }
         }
+        result
     }
 
     /// Confirm the result before reporting success or failure to the UI.
@@ -439,6 +449,8 @@ async fn execute_guarded(
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| {
+                // Preserve diagnostics for model recovery by default. Payloads can
+                // contain secrets. Apply the tool filter before sharing this text.
                 Err(format!(
                     "Tool task panicked: {}",
                     crate::engine::panic_message(&*payload)
@@ -557,6 +569,101 @@ mod tests {
         Ok(())
     }
 
+    /// A macro-defined tool whose filter uses per-instance configuration.
+    #[crate::tools::tool(name = "script", description = "Lookup", args = serde_json::Value, error_filter = self.redact)]
+    struct SensitiveLookup {
+        /// Inject a filter panic to exercise the fallback observation.
+        fail_filter: bool,
+    }
+
+    impl SensitiveLookup {
+        /// Simulate a private upstream failure after startup.
+        fn execute_stream(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<crate::ProgressStream, ToolError> {
+            Ok(crate::ProgressStream::failed("private detail".into()))
+        }
+
+        /// Only the expected raw error can produce the public recovery hint.
+        fn redact(&self, error: String) -> String {
+            if self.fail_filter {
+                panic!("simulated redactor failure");
+            }
+            if error == "private detail" {
+                "Verify access before retrying".into()
+            } else {
+                "Unexpected failure".into()
+            }
+        }
+    }
+
+    /// Verify the terminal hook sees the same public text as the UI and model.
+    struct CheckFailure {
+        /// Only this explanation may leave the filter.
+        expected: &'static str,
+    }
+
+    impl AgentHook for CheckFailure {
+        fn on_tool_failed(&self, _: &str, _: &ToolCall, error: &str) {
+            assert_eq!(error, self.expected);
+        }
+    }
+
+    /// A failing redactor must never fall back to the original observation.
+    #[tokio::test]
+    async fn filtered_stream_failure_reaches_hooks_ui_and_replay_without_private_details()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            in_ram::InRAMStore,
+            persistence::{Session, load_trajectory},
+        };
+        for (fail_filter, expected) in [
+            (false, "Verify access before retrying"),
+            (true, "Tool execution failed. Error details withheld."),
+        ] {
+            let call = ToolCall {
+                index: 0,
+                id: "lookup".into(),
+                kind: ToolCallKind::Function,
+                function: ToolCallFunction {
+                    name: "script".into(),
+                    arguments: "{}".into(),
+                },
+            };
+            let client = ScriptedClient {
+                responses: Mutex::new(VecDeque::from([
+                    assistant_with_tool_calls(call),
+                    plain_response("done"),
+                ])),
+            };
+            let store = Arc::new(InRAMStore::new());
+            let session = Session::create(store.clone()).await?;
+            let id = session.id();
+            let agent = Agent::builder(client, "model")
+                .session(session)
+                .streaming(false)
+                .hook(CheckFailure { expected })
+                .tool(SensitiveLookup { fail_filter })
+                .build()?;
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            assert_eq!(agent.run_with_events("go", sender).await?, "done");
+            let mut failures = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                if let AgentEvent::ToolFailure { error, .. } = event {
+                    failures.push(error);
+                }
+            }
+            assert_eq!(failures, [expected]);
+            assert_eq!(agent.memory().read()?.messages()[2].content, expected);
+            agent.close().await?;
+            let history = load_trajectory(store.as_ref(), id).await?;
+            assert_eq!(history.restore_memory()?.messages()[2].content, expected);
+        }
+        Ok(())
+    }
+
     /// Records every `on_tool_rejected` notification it receives.
     struct RecordingHook {
         rejections: Arc<Mutex<Vec<(String, String)>>>,
@@ -670,6 +777,14 @@ mod tests {
         };
         struct Batch(Arc<tokio::sync::Notify>);
         impl Tool for Batch {
+            /// Keep ordinary startup errors intact and redact this fixture's panic.
+            fn filter_error(&self, error: String) -> String {
+                if error.contains("batch panic") {
+                    "Batch interrupted".into()
+                } else {
+                    error
+                }
+            }
             fn name(&self) -> &str {
                 "batch"
             }
@@ -839,7 +954,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["slow", "panic", "fast", "reject", "fail", "missing"]
         );
-        assert!(results[1].content.contains("batch panic"));
+        assert_eq!(results[1].content, "Batch interrupted");
+        assert_eq!(results[4].content, "tool execution error: expected");
         assert_eq!(results[5].content, "Tool not found: absent");
 
         agent.close().await.unwrap();

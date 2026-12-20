@@ -3,6 +3,10 @@
 use thiserror::Error;
 
 /// Error produced during tool execution.
+///
+/// The engine shares the displayed text with the model, UI, failure hooks
+/// and configured recorders by default. Omit secrets and private inputs.
+/// See [`Tool::filter_error`](crate::tools::Tool::filter_error).
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum ToolError {
     /// Tool runtime error (division by zero, invalid expression, etc.).

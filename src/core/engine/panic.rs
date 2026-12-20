@@ -4,6 +4,10 @@ use std::any::Any;
 
 /// Extract a human-readable message from a panic payload.
 ///
+/// The result is unredacted and can include credentials or private data.
+/// Review it before logging or sharing it. The tool's error filter cannot
+/// prevent the process panic hook from printing the original payload.
+///
 /// Rust panics carry either a `&str` or a `String` as their payload; anything
 /// else (e.g. `panic_any`) is reported generically. The default panic hook
 /// uses this same downcast logic internally.

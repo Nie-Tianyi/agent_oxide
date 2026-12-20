@@ -4,14 +4,35 @@
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
-    Ident, ItemStruct, LitStr, Type,
+    Ident, ItemStruct, LitStr, Path, Type,
     parse::{Parse, ParseStream},
     parse_macro_input,
 };
 
 // ── Attribute arguments ────────────────────────────────────────────────────
 
-/// Parsed form of `#[tool(name = "...", description = "...", args = Type)]`.
+/// Optional callback for converting private errors to model-visible messages.
+enum ErrorFilter {
+    /// A free function or associated function accepting the error text.
+    Function(Path),
+    /// An inherent method on the tool instance, written as `self.method`.
+    Method(Ident),
+}
+
+impl Parse for ErrorFilter {
+    /// Preserve qualified function paths, including module-relative `self::`.
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(syn::Token![self]) && input.peek2(syn::Token![.]) {
+            input.parse::<syn::Token![self]>()?;
+            input.parse::<syn::Token![.]>()?;
+            Ok(Self::Method(input.parse()?))
+        } else {
+            Ok(Self::Function(input.parse()?))
+        }
+    }
+}
+
+/// Required tool metadata and an optional execution error filter.
 struct ToolArgs {
     /// Model-visible name used for registry lookup.
     name: LitStr,
@@ -19,6 +40,8 @@ struct ToolArgs {
     description: LitStr,
     /// Rust type that supplies the schema and deserializes the payload.
     args: Type,
+    /// Omit the generated override to preserve the default error text.
+    error_filter: Option<ErrorFilter>,
 }
 
 impl Parse for ToolArgs {
@@ -27,6 +50,7 @@ impl Parse for ToolArgs {
         let mut name: Option<LitStr> = None;
         let mut description: Option<LitStr> = None;
         let mut args: Option<Type> = None;
+        let mut error_filter = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -45,11 +69,14 @@ impl Parse for ToolArgs {
                     let val: Type = input.parse()?;
                     set_or_duplicate(&mut args, val, "args")?;
                 }
+                "error_filter" => {
+                    set_or_duplicate(&mut error_filter, input.parse()?, "error_filter")?;
+                }
                 other => {
                     return Err(syn::Error::new_spanned(
                         &key,
                         format!(
-                            "unknown key `{other}` — expected `name`, `description`, or `args`"
+                            "unknown key `{other}` — expected `name`, `description`, `args`, or `error_filter`"
                         ),
                     ));
                 }
@@ -71,6 +98,7 @@ impl Parse for ToolArgs {
             name,
             description,
             args,
+            error_filter,
         })
     }
 }
@@ -99,6 +127,7 @@ fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result
 /// | `name` | string literal — tool name sent to the LLM | yes |
 /// | `description` | string literal — human-readable description | yes |
 /// | `args` | type — the `Deserialize + JsonSchema` arguments struct | yes |
+/// | `error_filter` | function path or `self.method` mapping String to String | no |
 ///
 /// # What it generates
 ///
@@ -139,15 +168,31 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         name,
         description,
         args: args_type,
+        error_filter,
     } = args;
 
     let struct_name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
+    // Generate the receiver in the same hygiene context as the method body.
+    let filter_method = error_filter.map(|filter| {
+        let callback = match filter {
+            ErrorFilter::Function(path) => quote!(#path),
+            ErrorFilter::Method(method) => quote!(self.#method),
+        };
+        quote! {
+            fn filter_error(&self, __tool_error: ::std::string::String) -> ::std::string::String {
+                #callback(__tool_error)
+            }
+        }
+    });
+
     let expanded = quote! {
         #input
 
         impl #impl_generics ::agent_oxide::tools::Tool for #struct_name #ty_generics #where_clause {
+            #filter_method
+
             fn name(&self) -> &str {
                 #name
             }
@@ -194,6 +239,10 @@ mod tests {
                 "missing required key `args`",
             ),
             (r#"name = "a", name = "b""#, "duplicate key `name`"),
+            (
+                "error_filter = redact, error_filter = self.clean",
+                "duplicate key `error_filter`",
+            ),
             (r#"alias = "echo""#, "unknown key `alias`"),
             (r#"name = "echo" args = Args"#, "expected `,`"),
         ] {
@@ -213,6 +262,7 @@ mod tests {
         assert_eq!(parsed.name.value(), "echo");
         assert_eq!(parsed.description.value(), "copy");
         assert_eq!(parsed.args, syn::parse_str::<Type>("request::Args")?);
+        assert!(parsed.error_filter.is_none());
         Ok(())
     }
 }

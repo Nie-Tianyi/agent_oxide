@@ -298,6 +298,8 @@ pub trait AgentHook: Send + Sync {
     /// Pairs with [`after_tool_call`](Self::after_tool_call) which fires
     /// only on success.  Use this to distinguish failures in audit logs
     /// and track per-tool error rates.
+    /// Execution errors include raw panic text by default. Avoid logging bodies.
+    /// This notification receives the tool filter's output when configured.
     fn on_tool_failed(&self, _session_id: &str, _tool_call: &ToolCall, _error: &str) {}
 
     /// Called when a tool call is rejected **after this hook's

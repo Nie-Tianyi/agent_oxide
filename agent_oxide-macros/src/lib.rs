@@ -58,6 +58,12 @@ pub fn agent_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Attribute macro that generates a `Tool` trait implementation (see crate docs).
+///
+/// On a tool struct, `error_filter = redact` calls a function taking and returning
+/// `String`. Use `error_filter = self.redact` for an inherent method with an
+/// additional `&self` receiver. Without a filter the engine shares the original
+/// failure text, including caught panic messages. The consuming crate must
+/// depend directly on `agent_oxide`.
 #[proc_macro_attribute]
 pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     tool::expand(attr, item)

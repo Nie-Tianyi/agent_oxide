@@ -496,6 +496,32 @@ reaches the model, UI and configured recorders, so omit sensitive details.
 Shell reports normal exit codes (including nonzero codes) as observations.
 Timeouts, signal termination and runner errors fail the call.
 
+#### Protecting sensitive tool errors
+
+By default the agent shares tool errors and caught panic messages with the
+model, failure hooks, UI and configured recorders. Details can help the model
+correct a request, but may expose credentials, connection strings or user data.
+Remove secrets at the source or override `Tool::filter_error(&self, error: String) -> String`.
+For a struct using `#[tool]`, set `error_filter` to a function path or use
+`self.redact` for an inherent method that reads the tool's own configuration.
+
+```rust
+fn redact_billing_error(_error: String) -> String {
+    "Billing lookup failed. Verify access before retrying.".into()
+}
+
+#[tool(name = "billing", description = "Look up a bill", args = BillingArgs,
+       error_filter = redact_billing_error)]
+struct BillingTool;
+```
+
+The engine applies the tool's filter once per execution failure before
+delivery. It covers `ToolError`, `Progress::Failed` and caught tool panics.
+A filter panic produces a fixed message. The policy follows the tool when
+another agent reuses it. Protect arguments, approval messages, progress,
+successful outputs and local panic logs separately. Direct registry calls
+bypass the engine's filtering step.
+
 Each call has its own `ToolContext`. The engine passes the same context to
 `AgentHook::before_tool_call` and `Tool::execute_stream`. Use
 `ctx.request_intervention(title, description, options, timeout).await` in

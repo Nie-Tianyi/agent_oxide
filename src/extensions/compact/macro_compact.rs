@@ -71,6 +71,8 @@ pub struct MacroCompactHook {
     pub threshold: usize,
     /// Number of non-System messages to preserve during drain.
     pub keep_last_n: usize,
+    /// Application instructions shared by initial and merged summaries.
+    instructions: String,
     /// Prompt tokens at the last failure. Zero clears the retry delay because
     /// compaction only runs above the threshold, even when the threshold is zero.
     last_failed_tokens: AtomicUsize,
@@ -83,8 +85,19 @@ impl MacroCompactHook {
             compact_model: compact_model.into(),
             threshold,
             keep_last_n,
+            instructions:
+                "Summarise the conversation concisely. Preserve user goals, constraints, \
+                preferences, key decisions, outcomes and unfinished tasks."
+                    .into(),
             last_failed_tokens: AtomicUsize::new(0),
         }
+    }
+
+    /// Replace the default summary instructions. The hook still supplies
+    /// the transcript, previous summary and output format.
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = instructions.into();
+        self
     }
 
     /// Return the prompt size only when both the budget and retry margin are exceeded.
@@ -143,20 +156,14 @@ impl MacroCompactHook {
         }
 
         let transcript = entries.join("\n\n");
-        let instructions = "Summarise the following conversation history concisely into a single paragraph. \
-                 You MUST preserve:\n\
-                 - Every file path the agent read or modified, with line ranges when known\n\
-                 - Every shell command the agent ran and its outcome (success/failure)\n\
-                 - All unfinished tasks and pending user requests\n\
-                 - All decisions the agent made and the reasoning behind them\n\
-                 - User preferences, constraints, and feedback\n";
+        let instructions = &self.instructions;
         let prompt = if let Some(previous) = previous_summary(messages) {
             let prev = previous
                 .content
                 .trim_start_matches(COMPACT_SUMMARY_MARKER)
                 .trim();
             format!(
-                "{instructions}A previous summary of earlier conversation exists — incorporate its key \
+                "{instructions}\n\nA previous summary of earlier conversation exists — incorporate its key \
                  points so the output reflects the FULL history:\n\n\
                  [Previous summary]\n{prev}\n\n\
                  [New conversation]\n{transcript}\n\n\
@@ -164,7 +171,7 @@ impl MacroCompactHook {
             )
         } else {
             format!(
-                "{instructions}Output only the summary, no preamble or meta-commentary:\n\n{transcript}"
+                "{instructions}\n\nOutput only the summary, no preamble or meta-commentary:\n\n{transcript}"
             )
         };
         let request =
@@ -627,7 +634,8 @@ mod tests {
         let client = RecordingClient {
             prompts: prompts.clone(),
         };
-        let hook = MacroCompactHook::new("test-model", 10, 2);
+        let hook =
+            MacroCompactHook::new("test-model", 10, 2).with_instructions("Keep order numbers.");
         let mem = make_memory_with_history(6);
 
         // Capture a real message before the first summary replaces it.
@@ -676,6 +684,10 @@ mod tests {
 
         let log = prompts.lock().expect("prompt log poisoned");
         assert_eq!(log.len(), 2, "two summarisation calls");
+        assert!(
+            log.iter()
+                .all(|prompt| prompt.starts_with("Keep order numbers.\n\n"))
+        );
         assert!(
             !log[0].contains("Previous summary"),
             "first prompt must not reference a previous summary"

@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `MacroCompactHook` uses general conversation summaries by default.
+  Customize what to preserve with `.with_instructions(...)`.
+
 - Macro expansion rejects missing separators in standalone tool attributes,
   duplicate strategies and unsupported or repeated strategy options.
 - The offline engine benchmarks now construct typed responses directly.

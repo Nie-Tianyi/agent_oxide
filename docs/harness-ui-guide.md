@@ -38,7 +38,7 @@ let agent = Agent::builder(client, "deepseek-chat")
     .session(session) // already seeded with the system prompt
     .tool(ReadTool::new(workspace))
     .tool(ShellTool::new())
-    .hook(SandboxHook::new(sandbox_config))
+    .hook(SandboxHook::new(shell_filter, tracker, audit_logger))
     .max_steps(50)
     .build()?;
 ```
@@ -276,9 +276,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 7. How interventions work end to end
 
-Register the same dedicated router on the agent builder with
-`.response_router(router.clone())` and on every approval hook or tool.
-Use `agent.spawn_with_events(tx)?` when a hook already has an event sender.
+The engine passes each call's `ToolContext` to its approval hooks and tool.
+Use `agent.spawn()?` or supply an existing event channel with
+`agent.spawn_with_events(tx)?`. Each context uses the agent's reply router.
 The UI sends every prompt as `UserCommand::Run(text)`. The worker accepts
 input before dispatch or buffers it while the model or tools are working.
 After the final answer it starts a follow-up for any unconsumed input.
@@ -286,25 +286,23 @@ Keep receiving events after `Done` for multi-turn sessions. Send
 `UserCommand::CancelGeneration` only for an explicit stop.
 Await `handle.shutdown()` before exiting.
 
-When a hook or tool needs a decision (sandbox approval, an LLM question), it:
-
-1. generates a `request_id` (`agent_oxide::engine::next_request_id()`),
-2. registers a `std::sync::mpsc::SyncSender` with the `ResponseRouter`,
-3. emits `InterventionRequired(request)` and blocks on its own receiver.
-
-The UI receives the event, renders the request, and unblocks the requester:
+A hook or tool can ask for a decision through the context. This synchronous
+call blocks until the UI replies, the router cancels the request or the
+timeout expires. A missing or closed channel fails immediately. The engine
+includes the outcome in the tool result.
 
 ```rust,ignore
-// Requester side (sandbox hook, AskUserQuestion tool):
-let (tx_sync, rx_sync) = std::sync::mpsc::sync_channel(0);
-router.register(request_id.clone(), tx_sync);
-tx_events.send(AgentEvent::InterventionRequired(request)).ok();
-let response = rx_sync.recv(); // blocks until the UI routes a response
+// In a hook or tool on the worker thread
+let reply = ctx.request_intervention(
+    "Continue?".into(), String::new(), vec!["Yes".into(), "No".into()],
+    std::time::Duration::from_secs(60),
+);
+let approved = matches!(reply, Ok(response) if response.chosen == Some(0));
 
-// UI side:
+// In the UI handler for AgentEvent::InterventionRequired(request)
 commands.send(UserCommand::InterventionResponse {
-    request_id,
-    response: InterventionResponse { chosen: Some(2), custom_text: None },
+    request_id: request.request_id,
+    response: InterventionResponse { chosen: Some(0), custom_text: None },
 })?;
 ```
 

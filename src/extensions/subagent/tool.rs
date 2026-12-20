@@ -11,7 +11,9 @@ use crate::engine::{Agent, EngineContext};
 use crate::memory::{Memory, SharedMemory};
 use crate::observability::RunMetrics;
 use crate::provider::{LLMClient, Message, Role};
-use crate::tools::{Progress, ProgressStream, Tool, ToolError, ToolRegistry, generate_schema};
+use crate::tools::{
+    Progress, ProgressStream, Tool, ToolContext, ToolError, ToolRegistry, generate_schema,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -63,10 +65,14 @@ impl<C: LLMClient + Clone + 'static> Tool for SubagentTool<C> {
         SCHEMA.get_or_init(generate_schema::<TaskArgs>).clone()
     }
 
-    fn execute_stream(&self, raw_args: &str) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        raw_args: &str,
+        ctx: &ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let args: TaskArgs = serde_json::from_str(raw_args)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid args: {e}")))?;
-        SubagentTool::execute_stream(self, args)
+        SubagentTool::execute_stream(self, args, ctx)
     }
 }
 
@@ -138,7 +144,11 @@ struct TaskArgs {
 // ── execute_stream (called by the manual Tool impl above) ─────────────────────
 
 impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
-    fn execute_stream(&self, args: TaskArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: TaskArgs,
+        _ctx: &ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         // Channel: the spawned task sends Progress events here, and the
         // wrapping stream yields them to the parent agent's tool loop.
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
@@ -490,7 +500,11 @@ mod tests {
         fn parameter_schema(&self) -> serde_json::Value {
             serde_json::json!({})
         }
-        fn execute_stream(&self, _args: &str) -> Result<ProgressStream, ToolError> {
+        fn execute_stream(
+            &self,
+            _args: &str,
+            _ctx: &ToolContext,
+        ) -> Result<ProgressStream, ToolError> {
             Ok(ProgressStream::done("ok".into()))
         }
     }

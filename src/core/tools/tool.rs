@@ -43,10 +43,16 @@ pub trait Tool: Send + Sync {
     /// JSON Schema describing the tool's expected arguments.
     fn parameter_schema(&self) -> Value;
 
-    /// Execute the tool and return a stream of progress events.
+    /// Execute using the same [`crate::ToolContext`] as the approval hooks.
+    /// Clone the context into asynchronous streams and join workers before completion.
+    /// Return a tool error if the operation cannot start.
     ///
     /// The final event in the stream **must** be [`crate::tools::Progress::Done`].
-    fn execute_stream(&self, args: &str) -> Result<ProgressStream, ToolError>;
+    fn execute_stream(
+        &self,
+        args: &str,
+        ctx: &crate::ToolContext,
+    ) -> Result<ProgressStream, ToolError>;
 
     /// Convert to a [`crate::provider::ToolDef`] for API requests.
     fn to_def(&self) -> crate::provider::ToolDef {

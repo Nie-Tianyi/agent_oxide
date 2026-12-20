@@ -38,7 +38,11 @@ impl Tool for MockTool {
         serde_json::json!({ "type": "object", "properties": {} })
     }
 
-    fn execute_stream(&self, _args: &str) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        _args: &str,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         Ok(ProgressStream::done("mock output".to_string()))
     }
 }

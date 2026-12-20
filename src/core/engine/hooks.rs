@@ -117,12 +117,17 @@ pub trait AgentHook: Send + Sync {
 
     // ── Tool lifecycle ───────────────────────────────────────────────────────
 
-    /// Called before executing a tool.
+    /// Called before executing a tool. Use the call's [`crate::ToolContext`]
+    /// to record approval questions alongside requests made during execution.
     ///
     /// Return `Err(AgentError::ToolRejected)` to skip the tool and add
     /// the error message as the observation instead.
-    fn before_tool_call(&self, _session_id: &str, _tool_call: &ToolCall) -> Result<(), AgentError> {
-        Ok(())
+    fn before_tool_call(
+        &self,
+        _session_id: &str,
+        _tool_call: &ToolCall,
+        _ctx: &crate::ToolContext,
+    ) -> Result<(), AgentError> {        Ok(())
     }
 
     /// Called after a tool has been executed successfully, with its

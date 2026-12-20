@@ -195,7 +195,11 @@ impl crate::tools::Tool for RecordingTool {
     fn parameter_schema(&self) -> serde_json::Value {
         serde_json::json!({"type":"object"})
     }
-    fn execute_stream(&self, _: &str) -> Result<crate::tools::ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        _: &str,
+        _ctx: &crate::ToolContext,
+    ) -> Result<crate::tools::ProgressStream, ToolError> {
         self.0.store(true, Ordering::SeqCst);
         Ok(crate::tools::ProgressStream::done("ok".into()))
     }

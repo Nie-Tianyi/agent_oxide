@@ -106,7 +106,7 @@ fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result
 /// - `Tool::description()` returns `description`
 /// - `Tool::parameter_schema()` lazily generates JSON Schema from `args` (cached via `OnceLock`)
 /// - `Tool::execute_stream()` deserializes JSON into `args` and delegates to an inherent
-///   `fn execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>` method
+///   `fn execute_stream(&self, args: ArgsType, ctx: &ToolContext) -> Result<ProgressStream, ToolError>` method
 ///
 /// # Example
 ///
@@ -126,7 +126,7 @@ fn set_or_duplicate<T>(slot: &mut Option<T>, val: T, label: &str) -> syn::Result
 /// pub struct EchoTool;
 ///
 /// impl EchoTool {
-///     fn execute_stream(&self, args: EchoArgs) -> Result<ProgressStream, ToolError> {
+///     fn execute_stream(&self, args: EchoArgs, _ctx: &ToolContext) -> Result<ProgressStream, ToolError> {
 ///         Ok(ProgressStream::done(args.text))
 ///     }
 /// }
@@ -167,12 +167,13 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             fn execute_stream(
                 &self,
                 raw_args: &str,
+                ctx: &::agent_oxide::tools::ToolContext,
             ) -> ::std::result::Result<::agent_oxide::tools::ProgressStream, ::agent_oxide::tools::ToolError> {
                 let args: #args_type = ::agent_oxide::serde_json::from_str(raw_args)
                     .map_err(|e| ::agent_oxide::tools::ToolError::InvalidArgs(
                         format!("invalid args: {e}")
                     ))?;
-                #struct_name::execute_stream(self, args)
+                #struct_name::execute_stream(self, args, ctx)
             }
         }
     };

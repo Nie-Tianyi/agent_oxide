@@ -489,6 +489,7 @@ fn make_tool_adapter(
             fn execute_stream(
                 &self,
                 raw_args: &str,
+                _ctx: &::agent_oxide::tools::ToolContext,
             ) -> Result<::agent_oxide::agent_kit::tools::ProgressStream, ::agent_oxide::agent_kit::tools::ToolError> {
                 let args: #args_struct_name = ::agent_oxide::agent_kit::serde_json::from_str(raw_args)
                     .map_err(|e| {

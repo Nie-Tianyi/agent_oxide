@@ -180,7 +180,7 @@ impl<C: LLMClient> AgentBuilder<C> {
         self
     }
 
-    /// Route user replies to the same router registered with approval hooks and tools.
+    /// Override the router shared by the agent handle and each tool context.
     /// Use a dedicated router for each agent so cancellation only releases its waiters.
     pub fn response_router(mut self, router: Arc<super::ResponseRouter>) -> Self {
         self.router = router;
@@ -341,6 +341,7 @@ mod tests {
         fn execute_stream(
             &self,
             _args: &str,
+            _ctx: &crate::ToolContext,
         ) -> Result<crate::tools::ProgressStream, crate::tools::ToolError> {
             Ok(crate::tools::ProgressStream::done("mock output".into()))
         }

@@ -1,8 +1,8 @@
-//! Confirm tool intents before execution and collect results in completion order.
-//! Publish the group to memory in provider order only after its marker is confirmed.
+//! Approve and confirm the entire batch before starting any tool.
+//! Record results as they arrive, then commit the complete group in request order.
 
 use super::{Agent, AgentError, AgentEvent, CallOrigin};
-use crate::engine::intervention::DECISIONS;
+use crate::ToolContext;
 use crate::events::{EventKind, MessageId, RecordedMessage, RunId, ToolExecution, ToolStatus};
 use crate::provider::{LLMClient, Message, ToolCall};
 use crate::tools::{Progress, ToolRegistry};
@@ -10,42 +10,34 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-impl<C: LLMClient> Agent<C> {
-    /// Save each result as soon as it is available. The caller retains the
-    /// provider message until all requested IDs have a confirmed result.
-    async fn save_result(
-        &self,
-        run_id: RunId,
-        request: Option<MessageId>,
-        status: ToolStatus,
-        execution: ToolExecution,
-        message: &Message,
-    ) -> Result<MessageId, AgentError> {
-        let id = MessageId::fresh();
-        if let Some(request) = request {
-            self.ctx
-                .delivery
-                .publish(
-                    self.session_id(),
-                    run_id,
-                    EventKind::ToolResult {
-                        execution,
-                        request,
-                        status,
-                        message: RecordedMessage {
-                            id,
-                            body: std::sync::Arc::new(message.clone()),
-                        },
-                    },
-                )
-                .await?;
-        }
-        Ok(id)
-    }
+/// One position in the assistant's original list, independent of completion order.
+struct ToolSlot<'a> {
+    /// Borrow the request until the whole group commits.
+    call: &'a ToolCall,
+    /// Shared by approval hooks and the tool, isolated from other calls.
+    context: ToolContext,
+    /// Filled only after the result is confirmed or recording is disabled.
+    result: Option<(MessageId, Message)>,
+}
 
-    /// Sequential approvals precede dispatch. No approved tool starts before
-    /// its intent is confirmed. Completed results can arrive in any order.
-    /// On a write failure, drain dispatched work and release all reservations.
+/// State shared by calls from a single assistant response.
+struct ToolBatch<'a, C: LLMClient> {
+    /// Supplies hooks, tools, cancellation and event delivery.
+    agent: &'a Agent<C>,
+    /// Run that owns every intent and result in this batch.
+    run_id: RunId,
+    /// Assistant message ID when recording is enabled.
+    request: Option<MessageId>,
+    /// Optional UI channel. Disconnecting does not cancel tools.
+    events: &'a Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// Slots never move while tasks refer to them by index.
+    slots: Vec<ToolSlot<'a>>,
+    /// Approved positions whose hooks need a terminal callback.
+    ready: Vec<usize>,
+}
+
+impl<C: LLMClient> Agent<C> {
+    /// Confirm all intents before dispatch and publish only a complete group to memory.
     pub(super) async fn execute_tool_calls(
         &self,
         run_id: RunId,
@@ -54,243 +46,313 @@ impl<C: LLMClient> Agent<C> {
         tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         let calls = assistant.tool_calls.as_deref().unwrap_or_default();
-        let session = self.session_id().as_str();
-        let skipped = ToolExecution {
-            elapsed: None,
-            child: None,
-            interventions: Vec::new(),
-        };
-        // Each slot belongs to one provider call even if tools finish out of order.
-        let mut approvals = vec![Vec::new(); calls.len()];
-        let mut ready = Vec::new();
-        let mut ordered = vec![None; calls.len()];
-        if let Some(sender) = tx {
-            for call in calls {
-                let _ = sender.send(AgentEvent::ToolCall {
-                    id: call.id.clone(),
-                    name: call.function.name.clone(),
-                    arguments: call.function.arguments.clone(),
-                    origin: CallOrigin::Llm,
-                });
-            }
-        }
-        // Track approvals until dispatch so an intent failure releases even earlier slots.
-        let preflight: Result<(), AgentError> = async {
-            'approval: for (index, call) in calls.iter().enumerate() {
-                if self.stopping() {
-                    let message = Message::tool_result(&call.id, "Cancelled before approval");
-                    let id = self
-                        .save_result(
-                            run_id,
-                            request,
-                            ToolStatus::Rejected,
-                            skipped.clone(),
-                            &message,
-                        )
-                        .await?;
-                    ordered[index] = Some((id, message));
-                    if let Some(sender) = tx {
-                        let _ = sender.send(AgentEvent::ToolRejected {
-                            id: call.id.clone(),
-                            name: call.function.name.clone(),
-                            reason: "cancelled".into(),
-                        });
-                    }
-                    continue;
-                }
-                for (position, hook) in self.ctx.hooks.iter().enumerate() {
-                    let decision = DECISIONS.sync_scope(Default::default(), || {
-                        let decision = hook.before_tool_call(session, call);
-                        DECISIONS.with(|items| approvals[index].append(&mut items.borrow_mut()));
-                        decision
-                    });
-                    if let Err(error) = decision {
-                        let reason = error.to_string();
-                        for previous in &self.ctx.hooks[..position] {
-                            previous.on_tool_rejected(session, call, &reason)
-                        }
-                        let message =
-                            Message::tool_result(&call.id, format!("Tool rejected: {reason}"));
-                        let id = self
-                            .save_result(
-                                run_id,
-                                request,
-                                ToolStatus::Rejected,
-                                ToolExecution {
-                                    interventions: std::mem::take(&mut approvals[index]),
-                                    ..skipped.clone()
-                                },
-                                &message,
-                            )
-                            .await?;
-                        ordered[index] = Some((id, message));
-                        if let Some(sender) = tx {
-                            let _ = sender.send(AgentEvent::ToolRejected {
-                                id: call.id.clone(),
-                                name: call.function.name.clone(),
-                                reason,
-                            });
-                        }
-                        continue 'approval;
-                    }
-                }
-                ready.push(index);
-            }
-            if let Some(request) = request {
-                for &index in &ready {
-                    self.ctx
-                        .delivery
-                        .publish(
-                            self.session_id(),
-                            run_id,
-                            EventKind::ToolIntent {
-                                request,
-                                call_id: calls[index].id.clone(),
-                            },
-                        )
-                        .await?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = preflight {
-            for index in ready {
-                for hook in &self.ctx.hooks {
-                    hook.on_tool_failed(
-                        session,
-                        &calls[index],
-                        "dispatch cancelled before execution",
-                    )
-                }
-            }
+        let mut batch = ToolBatch::new(self, run_id, request, calls, tx);
+        batch.notify_calls();
+        if let Err(error) = batch.prepare().await {
+            batch.release_approvals("dispatch cancelled before execution");
             return Err(error);
         }
-        // JoinSet yields in completion order. Catch tool panics inside each task
-        // so the original request position remains available for pairing.
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut positions = std::collections::HashMap::new();
-        let mut single = None;
-        // Approved calls may be cancelled while waiting for the intent receipt.
-        // Give every reserved hook a terminal callback and keep all pairs complete.
+
+        // Cancellation may arrive while the recorder is confirming intents.
         if self.stopping() {
-            for &index in &ready {
-                for hook in &self.ctx.hooks {
-                    hook.on_tool_failed(session, &calls[index], "cancelled before dispatch")
-                }
-            }
-            for index in ready.drain(..) {
-                let call = &calls[index];
-                let message = Message::tool_result(&call.id, "Cancelled before dispatch");
-                let id = self
-                    .save_result(
-                        run_id,
-                        request,
-                        ToolStatus::Failed,
-                        ToolExecution {
-                            interventions: std::mem::take(&mut approvals[index]),
-                            ..skipped.clone()
-                        },
-                        &message,
-                    )
-                    .await?;
-                ordered[index] = Some((id, message));
-                if let Some(sender) = tx {
-                    let _ = sender.send(AgentEvent::ToolFailure {
-                        id: call.id.clone(),
-                        name: call.function.name.clone(),
-                        error: "cancelled before dispatch".into(),
-                    });
-                }
-            }
-        }
-        if let [index] = ready.as_slice() {
-            single = Some((
-                *index,
-                execute_guarded(&self.ctx.tools, &calls[*index], tx).await,
-            ));
+            batch.cancel_approved().await?;
         } else {
-            for index in ready {
-                let tools = self.ctx.tools.clone();
-                let call = calls[index].clone();
-                let sender = tx.clone();
-                let task =
-                    tasks.spawn(async move { execute_guarded(&tools, &call, &sender).await });
-                positions.insert(task.id(), index);
-            }
+            batch.execute_approved().await?;
         }
-        let mut failure = None;
-        loop {
-            let (index, (result, mut execution)) = match single.take() {
-                Some(result) => result,
-                None => {
-                    let Some(joined) = tasks.join_next_with_id().await else {
-                        break;
-                    };
-                    let (task_id, output) = match joined {
-                        Ok(completed) => completed,
-                        Err(error) => (
-                            error.id(),
-                            (Err("Tool task cancelled".into()), skipped.clone()),
-                        ),
-                    };
-                    let index = positions
-                        .remove(&task_id)
-                        .ok_or_else(|| AgentError::Memory("untracked tool task".into()))?;
-                    (index, output)
-                }
-            };
-            let call = &calls[index];
-            if !approvals[index].is_empty() {
-                approvals[index].append(&mut execution.interventions);
-                execution.interventions = std::mem::take(&mut approvals[index]);
-            }
-            for hook in &self.ctx.hooks {
-                match &result {
-                    Ok(output) => hook.after_tool_call(session, call, output),
-                    Err(error) => hook.on_tool_failed(session, call, error),
-                }
-            }
-            if failure.is_some() {
-                continue;
-            }
-            let (status, content) = match &result {
-                Ok(output) => (ToolStatus::Succeeded, output),
-                Err(error) => (ToolStatus::Failed, error),
-            };
-            let message = Message::tool_result(&call.id, content);
-            match self
-                .save_result(run_id, request, status, execution, &message)
-                .await
-            {
-                Ok(id) => ordered[index] = Some((id, message)),
-                Err(error) => {
-                    failure = Some(error);
-                    continue;
-                }
-            }
-            if let Some(sender) = tx {
-                let id = call.id.clone();
-                let name = call.function.name.clone();
-                let _ = sender.send(match result {
-                    Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
-                    Err(error) => AgentEvent::ToolFailure { id, name, error },
-                });
-            }
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        // Only the marker publishes these already recorded bodies. One write
-        // lock prevents a reader from seeing an incomplete group.
-        let messages = ordered
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| AgentError::Memory("missing tool result".into()))?;
+
+        let messages = batch.into_results()?;
         self.ctx
             .manager()
             .commit_tool_group(run_id, request, assistant, messages)
             .await
+    }
+}
+
+impl<'a, C: LLMClient> ToolBatch<'a, C> {
+    /// Allocate one result slot per request without cloning tool arguments.
+    fn new(
+        agent: &'a Agent<C>,
+        run_id: RunId,
+        request: Option<MessageId>,
+        calls: &'a [ToolCall],
+        events: &'a Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Self {
+        let slots = calls
+            .iter()
+            .map(|call| ToolSlot {
+                call,
+                context: ToolContext::new(agent.ctx.router.clone(), events.clone()),
+                result: None,
+            })
+            .collect();
+        Self {
+            agent,
+            run_id,
+            request,
+            events,
+            slots,
+            ready: Vec::new(),
+        }
+    }
+
+    /// Announce all calls before any approval can block or reject a call.
+    fn notify_calls(&self) {
+        let Some(sender) = self.events else { return };
+        for slot in &self.slots {
+            let call = slot.call;
+            let _ = sender.send(AgentEvent::ToolCall {
+                id: call.id.clone(),
+                name: call.function.name.clone(),
+                arguments: call.function.arguments.clone(),
+                origin: CallOrigin::Llm,
+            });
+        }
+    }
+
+    /// Approve sequentially. Keep every reservation visible to the caller on write failure.
+    async fn prepare(&mut self) -> Result<(), AgentError> {
+        for index in 0..self.slots.len() {
+            // Each cancelled call still needs a result to complete the group.
+            if self.agent.stopping() {
+                self.reject(index, "Cancelled before approval", "cancelled".into())
+                    .await?;
+                continue;
+            }
+
+            match self.approve(index) {
+                Ok(()) => self.ready.push(index),
+                Err(reason) => {
+                    let message = format!("Tool rejected: {reason}");
+                    self.reject(index, &message, reason).await?;
+                }
+            }
+        }
+
+        // No intent is written until all rejections have been confirmed.
+        if let Some(request) = self.request {
+            for &index in &self.ready {
+                let intent = EventKind::ToolIntent {
+                    request,
+                    call_id: self.slots[index].call.id.clone(),
+                };
+                self.agent
+                    .ctx
+                    .delivery
+                    .publish(self.agent.session_id(), self.run_id, intent)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect each hook's decisions, including those of the rejecting hook.
+    /// Only earlier hooks have reservations to release on rejection.
+    fn approve(&self, index: usize) -> Result<(), String> {
+        let slot = &self.slots[index];
+        let session = self.agent.session_id().as_str();
+        let hooks = &self.agent.ctx.hooks;
+        for (position, hook) in hooks.iter().enumerate() {
+            if let Err(error) = hook.before_tool_call(session, slot.call, &slot.context) {
+                let reason = error.to_string();
+                for previous in &hooks[..position] {
+                    previous.on_tool_rejected(session, slot.call, &reason);
+                }
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    /// Confirm a rejection before notifying the UI. The model receives the full explanation.
+    async fn reject(
+        &mut self,
+        index: usize,
+        content: &str,
+        reason: String,
+    ) -> Result<(), AgentError> {
+        self.save_result(index, ToolStatus::Rejected, unstarted_execution(), content)
+            .await?;
+        if let Some(sender) = self.events {
+            let call = self.slots[index].call;
+            let _ = sender.send(AgentEvent::ToolRejected {
+                id: call.id.clone(),
+                name: call.function.name.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    /// Release all reservations before a cancellation write can fail.
+    fn release_approvals(&self, reason: &str) {
+        for &index in &self.ready {
+            for hook in &self.agent.ctx.hooks {
+                hook.on_tool_failed(
+                    self.agent.session_id().as_str(),
+                    self.slots[index].call,
+                    reason,
+                );
+            }
+        }
+    }
+
+    /// Confirmed intents require failure results even when no tool has started.
+    async fn cancel_approved(&mut self) -> Result<(), AgentError> {
+        self.release_approvals("cancelled before dispatch");
+        for index in std::mem::take(&mut self.ready) {
+            self.save_result(
+                index,
+                ToolStatus::Failed,
+                unstarted_execution(),
+                "Cancelled before dispatch",
+            )
+            .await?;
+            if let Some(sender) = self.events {
+                let call = self.slots[index].call;
+                let _ = sender.send(AgentEvent::ToolFailure {
+                    id: call.id.clone(),
+                    name: call.function.name.clone(),
+                    error: "cancelled before dispatch".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a single call inline. Parallel tasks own their arguments and UI sender.
+    async fn execute_approved(&mut self) -> Result<(), AgentError> {
+        let tools = &self.agent.ctx.tools;
+        match self.ready.as_slice() {
+            [] => return Ok(()),
+            &[index] => {
+                let slot = &self.slots[index];
+                let (result, execution) = execute_guarded(tools, slot.call, &slot.context).await;
+                self.notify_hooks(index, &result);
+                return self.finish_tool(index, result, execution).await;
+            }
+            _ => {}
+        }
+
+        // A cancelled task returns only its task ID. Keep the request position outside it.
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut positions = std::collections::HashMap::new();
+        for &index in &self.ready {
+            let tools = tools.clone();
+            let slot = &self.slots[index];
+            let call = slot.call.clone();
+            let context = slot.context.clone();
+            let task = tasks.spawn(async move { execute_guarded(&tools, &call, &context).await });
+            positions.insert(task.id(), index);
+        }
+
+        // After the first write failure, drain every task and release its hooks,
+        // but never submit another result to a recorder with uncertain state.
+        let mut saved = Ok(());
+        while let Some(joined) = tasks.join_next_with_id().await {
+            let (task_id, (result, execution)) = match joined {
+                Ok(completed) => completed,
+                Err(error) => (
+                    error.id(),
+                    (Err("Tool task cancelled".into()), unstarted_execution()),
+                ),
+            };
+            let index = positions
+                .remove(&task_id)
+                .ok_or_else(|| AgentError::Memory("untracked tool task".into()))?;
+            self.notify_hooks(index, &result);
+            if saved.is_ok() {
+                saved = self.finish_tool(index, result, execution).await;
+            }
+        }
+        saved
+    }
+
+    /// Pair every approved call with a terminal callback before saving its result.
+    fn notify_hooks(&self, index: usize, result: &Result<String, String>) {
+        let session = self.agent.session_id().as_str();
+        let call = self.slots[index].call;
+        for hook in &self.agent.ctx.hooks {
+            match result {
+                Ok(output) => hook.after_tool_call(session, call, output),
+                Err(error) => hook.on_tool_failed(session, call, error),
+            }
+        }
+    }
+
+    /// Confirm the result before reporting success or failure to the UI.
+    async fn finish_tool(
+        &mut self,
+        index: usize,
+        result: Result<String, String>,
+        execution: ToolExecution,
+    ) -> Result<(), AgentError> {
+        let (status, content) = match &result {
+            Ok(output) => (ToolStatus::Succeeded, output),
+            Err(error) => (ToolStatus::Failed, error),
+        };
+        self.save_result(index, status, execution, content).await?;
+        if let Some(sender) = self.events {
+            let call = self.slots[index].call;
+            let id = call.id.clone();
+            let name = call.function.name.clone();
+            let _ = sender.send(match result {
+                Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
+                Err(error) => AgentEvent::ToolFailure { id, name, error },
+            });
+        }
+        Ok(())
+    }
+
+    /// Store the provider message in its original slot only after successful publication.
+    async fn save_result(
+        &mut self,
+        index: usize,
+        status: ToolStatus,
+        mut execution: ToolExecution,
+        content: &str,
+    ) -> Result<(), AgentError> {
+        let slot = &mut self.slots[index];
+        let id = MessageId::fresh();
+        let message = Message::tool_result(&slot.call.id, content);
+        if let Some(request) = self.request {
+            execution.interventions = slot.context.take_interventions();
+            let event = EventKind::ToolResult {
+                execution,
+                request,
+                status,
+                message: RecordedMessage {
+                    id,
+                    body: std::sync::Arc::new(message.clone()),
+                },
+            };
+            self.agent
+                .ctx
+                .delivery
+                .publish(self.agent.session_id(), self.run_id, event)
+                .await?;
+        }
+        slot.result = Some((id, message));
+        Ok(())
+    }
+
+    /// Refuse to commit an incomplete group, even if all dispatched tasks returned.
+    fn into_results(self) -> Result<Vec<(MessageId, Message)>, AgentError> {
+        self.slots
+            .into_iter()
+            .map(|slot| {
+                slot.result
+                    .ok_or_else(|| AgentError::Memory("missing tool result".into()))
+            })
+            .collect()
+    }
+}
+
+/// Initialize metadata without attributing runtime or child work to a skipped call.
+fn unstarted_execution() -> ToolExecution {
+    ToolExecution {
+        elapsed: None,
+        child: None,
+        interventions: Vec::new(),
     }
 }
 
@@ -301,18 +363,18 @@ impl<C: LLMClient> Agent<C> {
 async fn execute_one_tool(
     tools: &ToolRegistry,
     tc: &ToolCall,
-    tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    context: &ToolContext,
     execution: &mut ToolExecution,
 ) -> Result<String, String> {
     let mut stream = tools
-        .execute_stream(&tc.function.name, &tc.function.arguments)
+        .execute_stream(&tc.function.name, &tc.function.arguments, context)
         .ok_or_else(|| format!("Tool not found: {}", tc.function.name))?
         .map_err(|err| err.to_string())?;
     let mut final_output = String::new();
     while let Some(progress) = stream.next().await {
         match progress {
             Progress::InProgress(msg) => {
-                if let Some(tx) = tx {
+                if let Some(tx) = &context.events {
                     let _ = tx.send(AgentEvent::ToolProgress {
                         id: tc.id.clone(),
                         name: tc.function.name.clone(),
@@ -331,32 +393,22 @@ async fn execute_one_tool(
 async fn execute_guarded(
     tools: &ToolRegistry,
     call: &ToolCall,
-    sender: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    context: &ToolContext,
 ) -> (Result<String, String>, ToolExecution) {
     use futures_util::FutureExt;
     // Time inside the task, excluding approval, queueing and join order.
     let started = Instant::now();
-    let mut execution = ToolExecution {
-        elapsed: None,
-        child: None,
-        interventions: Vec::new(),
-    };
-    let result = DECISIONS
-        .scope(Default::default(), async {
-            let output =
-                std::panic::AssertUnwindSafe(execute_one_tool(tools, call, sender, &mut execution))
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|payload| {
-                        Err(format!(
-                            "Tool task panicked: {}",
-                            crate::engine::panic_message(&*payload)
-                        ))
-                    });
-            execution.interventions = DECISIONS.with(std::cell::RefCell::take);
-            output
-        })
-        .await;
+    let mut execution = unstarted_execution();
+    let result =
+        std::panic::AssertUnwindSafe(execute_one_tool(tools, call, context, &mut execution))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|payload| {
+                Err(format!(
+                    "Tool task panicked: {}",
+                    crate::engine::panic_message(&*payload)
+                ))
+            });
     execution.elapsed = Some(started.elapsed());
     (result, execution)
 }
@@ -397,6 +449,7 @@ mod tests {
             &self,
             _session_id: &str,
             tool_call: &ToolCall,
+            _ctx: &ToolContext,
         ) -> Result<(), AgentError> {
             Err(AgentError::ToolRejected {
                 name: tool_call.function.name.clone(),
@@ -495,14 +548,34 @@ mod tests {
             fn parameter_schema(&self) -> serde_json::Value {
                 serde_json::json!({})
             }
-            fn execute_stream(&self, args: &str) -> Result<ProgressStream, ToolError> {
+            fn execute_stream(
+                &self,
+                args: &str,
+                ctx: &ToolContext,
+            ) -> Result<ProgressStream, ToolError> {
                 let arguments: serde_json::Value = serde_json::from_str(args).unwrap();
                 match arguments["case"].as_str().unwrap() {
                     "slow" => {
                         let gate = self.0.clone();
+                        // Move a clone into a separate task to exercise explicit propagation.
+                        let context = ctx.clone();
                         Ok(ProgressStream::new(Box::pin(futures_util::stream::once(
                             async move {
                                 gate.notified().await;
+                                let worker = tokio::spawn(async move {
+                                    context.request_intervention(
+                                        "execution".into(),
+                                        String::new(),
+                                        vec![],
+                                        Duration::ZERO,
+                                    )
+                                });
+                                assert!(matches!(
+                                    worker.await,
+                                    Ok(Err(
+                                        crate::engine::intervention::InterventionError::Timeout
+                                    ))
+                                ));
                                 tokio::time::sleep(Duration::from_millis(80)).await;
                                 Progress::Done("first".into())
                             },
@@ -520,20 +593,33 @@ mod tests {
         }
         struct Reject;
         impl AgentHook for Reject {
-            fn before_tool_call(&self, s: &str, tc: &ToolCall) -> Result<(), AgentError> {
+            fn before_tool_call(
+                &self,
+                s: &str,
+                tc: &ToolCall,
+                ctx: &ToolContext,
+            ) -> Result<(), AgentError> {
+                // An optional prompt times out before the slow tool starts.
+                if tc.id == "slow" {
+                    assert!(
+                        ctx.request_intervention(
+                            "approval".into(),
+                            String::new(),
+                            vec![],
+                            Duration::ZERO
+                        )
+                        .is_err()
+                    );
+                }
                 if tc.id == "reject" {
-                    // An unanswered policy prompt must be associated only with this call.
-                    let (sender, _receiver) = mpsc::unbounded_channel();
-                    let decision = crate::engine::intervention::request_intervention(
-                        &Arc::new(crate::engine::ResponseRouter::new()),
-                        &sender,
+                    let decision = ctx.request_intervention(
                         "policy".into(),
                         "sensitive".into(),
                         vec!["Yes".into()],
                         Duration::from_millis(1),
                     );
                     assert!(decision.is_err());
-                    RejectAllHook.before_tool_call(s, tc)
+                    RejectAllHook.before_tool_call(s, tc, ctx)
                 } else {
                     Ok(())
                 }
@@ -575,8 +661,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut terminal = Vec::new();
+        let mut slow_prompts = Vec::new();
         while let Ok(event) = rx.try_recv() {
             match event {
+                AgentEvent::InterventionRequired(request) if request.title != "policy" => {
+                    slow_prompts.push(request.request_id);
+                }
                 AgentEvent::ToolRejected { id, .. } => terminal.push((id, "reject")),
                 AgentEvent::ToolSuccessful { id, .. } => terminal.push((id, "ok")),
                 AgentEvent::ToolFailure { id, .. } => terminal.push((id, "error")),
@@ -632,7 +722,22 @@ mod tests {
             (6, 5, 1, 3)
         );
         assert_eq!(live.tool_elapsed, Duration::from_millis(80));
-        assert_eq!(live.interventions, 1);
+        assert_eq!(live.interventions, 3);
+        // Only the slow call owns these two prompts, in approval then execution order.
+        assert_eq!(slow_prompts.len(), 2);
+        let slow_history = history.events().find_map(|(_, event)| match &event.kind {
+            EventKind::ToolResult {
+                message, execution, ..
+            } if message.body.tool_call_id.as_deref() == Some("slow") => Some(
+                execution
+                    .interventions
+                    .iter()
+                    .map(|record| record.request_id.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        });
+        assert_eq!(slow_history, Some(slow_prompts));
         assert!(history.events().any(|(_, event)| matches!(&event.kind,
             EventKind::ToolResult {status:ToolStatus::Rejected,execution:report,..}
             if report.elapsed.is_none() && report.interventions.len()==1 &&

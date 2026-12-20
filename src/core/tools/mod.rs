@@ -11,6 +11,7 @@ mod registry;
 mod schema;
 mod tool;
 
+pub use crate::engine::intervention::ToolContext;
 pub use agent_oxide_macros::tool;
 pub use error::ToolError;
 pub use progress::{Progress, ProgressStream};

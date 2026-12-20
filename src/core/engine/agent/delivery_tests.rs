@@ -1,6 +1,6 @@
 //! Inject failures at the recorder boundary and verify hook, memory and UI ordering.
 
-use super::test_support::{RecordingTool, ScriptedStreamClient, client, tool_chunk};
+use super::test_support::{RecordingTool, ScriptedStreamClient, client, delta};
 use super::{Agent, AgentError, AgentEvent};
 use crate::engine::{AgentHook, EngineContext};
 use crate::events::{EventKind, RecordError};
@@ -229,43 +229,70 @@ async fn failed_commit_stops_delivery_and_sends_one_failure_before_done() {
 /// A failure before dispatch must release approvals without running
 /// the tool. Later failures leave no half-paired messages in memory.
 #[tokio::test]
-async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() {
+async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> Result<(), AgentError>
+{
     use std::sync::atomic::AtomicUsize;
-    /// Count paired terminal callbacks for one approved invocation.
-    struct Terminal(Arc<AtomicUsize>);
+    /// Count terminal callbacks across both inline and parallel execution.
+    struct Terminal {
+        /// Every approval must be released even if the first write fails.
+        callbacks: Arc<AtomicUsize>,
+    }
     impl AgentHook for Terminal {
         fn after_tool_call(&self, _session: &str, _call: &ToolCall, _output: &str) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
         }
         fn on_tool_failed(&self, _session: &str, _call: &ToolCall, _error: &str) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
         }
     }
-    // The first five facts end with the assistant tool request.
-    for fail_at in 6..=8 {
-        let executed = Arc::new(AtomicBool::new(false));
-        let terminals = Arc::new(AtomicUsize::new(0));
-        let client = ScriptedStreamClient::new([vec![Ok(tool_chunk(Some("tool_calls")))]]);
-        let agent = Agent::builder(client, "model")
-            .tool(RecordingTool(executed.clone()))
-            .hook(Terminal(terminals.clone()))
-            .recorder(Arc::new(Writer {
-                log: Log::default(),
-                fail_at,
-            }))
-            .build()
-            .unwrap();
-        assert!(matches!(
-            agent.run("input").await,
-            Err(AgentError::Record(_))
-        ));
-        assert_eq!(terminals.load(Ordering::SeqCst), 1);
-        assert_eq!(executed.load(Ordering::SeqCst), fail_at > 6);
-        assert_eq!(
-            agent.memory().read().unwrap().messages(),
-            [Message::new(Role::User, "input")]
-        );
+    for call_count in [1, 2] {
+        let calls: Vec<_> = (0..call_count)
+            .map(|index| {
+                serde_json::json!({
+                    "index": index, "id": format!("call_{index}"), "type": "function",
+                    "function": {"name": "echo", "arguments": "{}"}
+                })
+            })
+            .collect();
+        let request = delta(serde_json::json!({"tool_calls": calls}), Some("tool_calls"));
+        // Five initial events precede the intents, results and final group marker.
+        let last_intent = 5 + call_count;
+        let marker = last_intent + call_count + 1;
+        for fail_at in 6..=marker {
+            let log = Log::default();
+            let executed = Arc::new(AtomicBool::new(false));
+            let terminals = Arc::new(AtomicUsize::new(0));
+            let client = ScriptedStreamClient::new([vec![Ok(request.clone())]]);
+            let agent = Agent::builder(client, "model")
+                .tool(RecordingTool(executed.clone()))
+                .hook(Terminal {
+                    callbacks: terminals.clone(),
+                })
+                .recorder(Arc::new(Writer {
+                    log: log.clone(),
+                    fail_at,
+                }))
+                .build()?;
+            assert!(matches!(
+                agent.run("input").await,
+                Err(AgentError::Record(_))
+            ));
+            // Drain outstanding tasks without submitting any later results.
+            assert_eq!(
+                log.lock()
+                    .map_err(|_| AgentError::Memory("test log poisoned".into()))?
+                    .len(),
+                fail_at
+            );
+            assert_eq!(terminals.load(Ordering::SeqCst), call_count);
+            assert_eq!(executed.load(Ordering::SeqCst), fail_at > last_intent);
+            assert_eq!(
+                agent.memory().read()?.messages(),
+                [Message::new(Role::User, "input")]
+            );
+        }
     }
+    Ok(())
 }
 
 /// A dropped run cannot allow a later request to bypass an unresolved write.

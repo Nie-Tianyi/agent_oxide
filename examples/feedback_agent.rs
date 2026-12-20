@@ -76,7 +76,8 @@ async fn validate_blueprint(agent: &FeedbackAgent) -> Result<(), Box<dyn std::er
     assert!(schema["properties"]["note"].is_object());
 
     // 4. Tool execution delegates to the user's method.
-    let mut stream = tool.execute_stream(r#"{"note": "hello"}"#)?;
+    let mut stream =
+        tool.execute_stream(r#"{"note": "hello"}"#, &agent_oxide::ToolContext::default())?;
     let first = futures_util::StreamExt::next(&mut stream).await;
     match first {
         Some(agent_oxide::agent_kit::tools::Progress::Done(out)) => {

@@ -288,19 +288,21 @@ mod tests {
     }
 
     /// Block approval on a dedicated thread until the UI answers or cancels.
-    struct Approval {
-        /// Dedicated router shared with the managed agent.
-        router: Arc<crate::ResponseRouter>,
-        /// Test notification after registering the blocking receiver.
-        ready: Arc<Notify>,
-    }
+    struct Approval;
     impl AgentHook for Approval {
-        fn before_tool_call(&self, _: &str, _: &crate::ToolCall) -> Result<(), AgentError> {
-            let (tx, rx) = std::sync::mpsc::sync_channel(0);
-            self.router.register("approve".into(), tx);
-            self.ready.notify_one();
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| AgentError::Cancelled)?;
+        fn before_tool_call(
+            &self,
+            _: &str,
+            _: &crate::ToolCall,
+            ctx: &crate::ToolContext,
+        ) -> Result<(), AgentError> {
+            ctx.request_intervention(
+                "Approve?".into(),
+                String::new(),
+                vec!["Yes".into()],
+                Duration::from_secs(5),
+            )
+            .map_err(|_| AgentError::Cancelled)?;
             Ok(())
         }
     }
@@ -309,24 +311,27 @@ mod tests {
     #[tokio::test]
     async fn commands_during_approval_preserve_tool_pairs_and_allow_reuse() -> TestResult {
         for cancel in [false, true] {
-            let router = Arc::new(crate::ResponseRouter::new());
-            let ready = Arc::new(Notify::new());
             let model = ScriptedStreamClient::new([
                 vec![Ok(tool_chunk(Some("tool_calls")))],
                 final_answer_chunks("done"),
             ]);
             let agent = Agent::builder(model, "test")
-                .response_router(router.clone())
-                .hook(Approval {
-                    router,
-                    ready: ready.clone(),
-                })
+                .hook(Approval)
                 .tool(RecordingTool(Default::default()))
                 .build()?;
             let hints = agent.ctx.pending_hints.clone();
             let (handle, mut events) = agent.spawn()?;
             handle.send(UserCommand::Run("first".into()))?;
-            tokio::time::timeout(Duration::from_secs(5), ready.notified()).await?;
+            // Wait for the real prompt so replies and cancellation exercise the agent router.
+            let request_id = loop {
+                match tokio::time::timeout(Duration::from_secs(5), events.recv()).await? {
+                    Some(AgentEvent::InterventionRequired(request)) => break request.request_id,
+                    Some(AgentEvent::Done) | None => {
+                        return Err("worker ended before approval".into());
+                    }
+                    _ => continue,
+                }
+            };
             if cancel {
                 handle.send(UserCommand::CancelGeneration)?;
                 assert!(matches!(
@@ -340,7 +345,7 @@ mod tests {
                 buffered(&hints, 1).await?;
                 assert_eq!(handle.memory().with_read(crate::Memory::len)?, 1);
                 handle.send(UserCommand::InterventionResponse {
-                    request_id: "approve".into(),
+                    request_id,
                     response: crate::InterventionResponse {
                         chosen: Some(0),
                         custom_text: None,

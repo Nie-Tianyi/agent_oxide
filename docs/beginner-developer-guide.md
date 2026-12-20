@@ -208,7 +208,7 @@ struct MyTool;
 
 // 3. Implement the logic
 impl MyTool {
-    fn execute_stream(&self, args: MyArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(&self, args: MyArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
         let result = format!("x + y = {}", args.x + args.y);
         Ok(ProgressStream::done(result))
     }
@@ -251,7 +251,7 @@ struct CalculatorArgs {
 struct CalculatorTool;
 
 impl CalculatorTool {
-    fn execute_stream(&self, args: CalculatorArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(&self, args: CalculatorArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
         // This is a simplified evaluator.  In production you'd use a proper
         // expression parser, but this demonstrates the pattern.
         let result = simple_eval(&args.expression)?;
@@ -473,7 +473,7 @@ impl ReadTool {
         }
     }
 
-    fn execute_stream(&self, args: ReadArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(&self, args: ReadArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
         let content = self
             .fs
             .read_to_string(&args.file_path)
@@ -685,7 +685,7 @@ impl TodoTool {
         Self { todo_path }
     }
 
-    fn execute_stream(&self, args: TodoArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(&self, args: TodoArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
         match args.action.as_str() {
             "add" => {
                 let item = args.item.ok_or_else(|| {

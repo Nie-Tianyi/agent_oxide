@@ -379,7 +379,7 @@ struct EchoArgs {
 pub struct EchoTool;
 
 impl EchoTool {
-    fn execute_stream(&self, args: EchoArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(&self, args: EchoArgs, _ctx: &ToolContext) -> Result<ProgressStream, ToolError> {
         Ok(ProgressStream::done(args.text))
     }
 }
@@ -492,11 +492,19 @@ tools emit a single `Progress::Done`, long-running tools (shell) emit
 `Progress::InProgress` updates then `Progress::Done`. Use
 `tokio::sync::mpsc` from a spawned thread for async I/O.
 
+Each call has its own `ToolContext`. The engine passes the same context to
+`AgentHook::before_tool_call` and `Tool::execute_stream`. Use
+`ctx.request_intervention(title, description, options, timeout)` in either
+stage. The tool result records the request ID, elapsed time and outcome.
+Clone the context into a worker and join it before the stream ends.
+For direct calls without a UI, pass a fresh `&ToolContext::default()` as
+the last argument to `ToolRegistry::execute_stream`.
+
 #### `#[tool]` proc macro
 
 Annotate a struct with `#[tool(name = "...", description = "...", args = ArgsType)]`.
 Generates `Tool` trait impl — the struct must define an inherent
-`execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
+`execute_stream(&self, args: ArgsType, ctx: &ToolContext) -> Result<ProgressStream, ToolError>`.
 JSON Schema is lazily generated from `ArgsType` via `schemars`.
 
 > Generated tool implementations use `::agent_oxide::tools` and
@@ -522,7 +530,7 @@ Lifecycle notifications and tool callbacks receive a session ID.
 - `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (first retry is attempt 2).
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
-- `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
+- `before_tool_call(&self, session_id: &str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
 - `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
@@ -696,9 +704,12 @@ For an existing event channel, use `agent.spawn_with_events(tx)?`. Direct
 `agent.commands()` handle can queue text during a run but cannot start a
 background worker, clear context or shut down a caller-owned agent.
 
-Use a dedicated `Arc<ResponseRouter>` per agent and pass the same router to
-approval hooks and `.response_router(router)` on either builder. A reply can
-block briefly until the requester receives it. See `examples/full_stack_agent.rs`.
+The agent provides the event sender and reply router to each tool context.
+Use `spawn`, `spawn_with_events` or `run_with_events` for interactive runs.
+Requests block the calling thread, so keep the UI responsive on another
+thread. A missing or closed event channel returns `InterventionError::Disconnected`.
+Use `.response_router(router)` only to supply a custom per-agent router.
+See `examples/full_stack_agent.rs`.
 
 #### `ResponseRouter`
 

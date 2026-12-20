@@ -435,7 +435,11 @@ mod tests {
 
     impl Echo {
         /// Use the decoded argument to distinguish successful adapter dispatch.
-        fn execute_stream(&self, input: Mock) -> Result<crate::ProgressStream, ToolError> {
+        fn execute_stream(
+            &self,
+            input: Mock,
+            _ctx: &crate::ToolContext,
+        ) -> Result<crate::ProgressStream, ToolError> {
             Ok(crate::ProgressStream::done(input.value.to_string()))
         }
     }
@@ -498,10 +502,11 @@ mod tests {
             assert_eq!(schema["properties"]["value"]["type"], "integer");
             assert_eq!(schema, tool.parameter_schema());
             assert!(matches!(
-                tool.execute_stream("{}"),
+                tool.execute_stream("{}", &crate::ToolContext::default()),
                 Err(ToolError::InvalidArgs(_))
             ));
-            let mut stream = tool.execute_stream(r#"{"value":4}"#)?;
+            let mut stream =
+                tool.execute_stream(r#"{"value":4}"#, &crate::ToolContext::default())?;
             assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == expected));
         }
         Ok(())
@@ -539,7 +544,7 @@ mod tests {
         agent.blueprint_register_tools(&mut registry);
         assert_eq!(registry.len(), 1);
         let mut stream = registry
-            .execute_stream("echo", r#"{"value":4}"#)
+            .execute_stream("echo", r#"{"value":4}"#, &crate::ToolContext::default())
             .ok_or("missing overlapping tool")??;
         assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == "8"));
         assert_eq!(
@@ -646,17 +651,20 @@ mod tests {
             ("double", r#"{"x":3}"#, "6"),
             ("divide", r#"{"x":8,"y":2}"#, "4"),
         ] {
-            let mut stream = registry.execute_stream(name, args).unwrap().unwrap();
+            let mut stream = registry
+                .execute_stream(name, args, &crate::ToolContext::default())
+                .unwrap()
+                .unwrap();
             assert!(
                 matches!(stream.next().await,Some(Progress::Done(text)) if text==expected),
                 "{name}"
             );
         }
         assert!(
-            matches!(divide.execute_stream(r#"{"x":8,"y":0}"#),Err(ToolError::Execution(e)) if e=="bad division")
+            matches!(divide.execute_stream(r#"{"x":8,"y":0}"#, &crate::ToolContext::default()),Err(ToolError::Execution(e)) if e=="bad division")
         );
         assert!(matches!(
-            divide.execute_stream("{}"),
+            divide.execute_stream("{}", &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
         assert_eq!(

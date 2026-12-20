@@ -67,7 +67,11 @@ impl SkillTool {
         Self { registry, active }
     }
 
-    fn execute_stream(&self, args: SkillArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: SkillArgs,
+        _ctx: &crate::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let skill = self.registry.by_name(&args.name).ok_or_else(|| {
             let available = self.registry.names().join(", ");
             tracing::warn!(name = %args.name, "Unknown skill requested");
@@ -105,10 +109,14 @@ impl Tool for SkillTool {
         SCHEMA.get_or_init(generate_schema::<SkillArgs>).clone()
     }
 
-    fn execute_stream(&self, raw_args: &str) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        raw_args: &str,
+        ctx: &crate::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let args: SkillArgs = serde_json::from_str(raw_args)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid args: {e}")))?;
-        SkillTool::execute_stream(self, args)
+        SkillTool::execute_stream(self, args, ctx)
     }
 }
 
@@ -151,7 +159,12 @@ mod tests {
     #[test]
     fn test_execute_unknown_skill_returns_error() {
         let tool = tool_with_empty();
-        let err = Tool::execute_stream(&tool, r#"{"name":"nonexistent"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"name":"nonexistent"}"#,
+            &crate::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
         let msg = format!("{err:?}");
         assert!(msg.contains("nonexistent"));
@@ -160,7 +173,7 @@ mod tests {
     #[test]
     fn test_execute_missing_name_field() {
         let tool = tool_with_empty();
-        let err = Tool::execute_stream(&tool, r#"{}"#).unwrap_err();
+        let err = Tool::execute_stream(&tool, r#"{}"#, &crate::ToolContext::default()).unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
@@ -178,9 +191,13 @@ mod tests {
         let active: ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
 
         let tool = SkillTool::new(registry, active.clone());
-        let result = Tool::execute_stream(&tool, r#"{"name":"test-skill"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"name":"test-skill"}"#,
+            &crate::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert_eq!(result, "Skill content here.");
 
         // Check ActiveSkills side effect.

@@ -6,14 +6,14 @@
 //! Audit records carry decisions and statuses, never tool inputs or outputs.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::engine::intervention::{self, InterventionError};
-use crate::engine::{AgentError, AgentEvent, AgentHook, ResponseRouter, RunOutcome};
+use crate::ToolContext;
+use crate::engine::intervention::InterventionError;
+use crate::engine::{AgentError, AgentHook, RunOutcome};
 use crate::memory::SharedMemory;
 use crate::provider::ToolCall;
-use tokio::sync::mpsc;
 
 use super::audit_logger::AuditLogger;
 use super::resource_tracker::{OperationSlot, ResourceTracker};
@@ -21,11 +21,6 @@ use super::shell_filter::{CommandVerdict, ShellFilter};
 
 /// Applies operation limits to every tool and approval policy to shell commands.
 pub struct SandboxHook {
-    /// Sends agent events to the TUI (intervention requests, etc.).
-    agent_tx: OnceLock<mpsc::UnboundedSender<AgentEvent>>,
-    /// Shared router for delivering intervention responses to the
-    /// correct requester (SandboxHook, AskUserQuestionTool, …).
-    response_router: Arc<ResponseRouter>,
     /// Compiled command policy.
     shell_filter: ShellFilter,
     /// Per-session quota tracker.
@@ -37,28 +32,18 @@ pub struct SandboxHook {
 }
 
 impl SandboxHook {
-    /// Creates the hook, sharing the given response router for
-    /// intervention prompts.
+    /// Create a policy hook. Approval prompts use the current call’s context.
     pub fn new(
         shell_filter: ShellFilter,
         resource_tracker: Arc<ResourceTracker>,
         audit_logger: Arc<AuditLogger>,
-        response_router: Arc<ResponseRouter>,
     ) -> Self {
         Self {
-            agent_tx: OnceLock::new(),
-            response_router,
             shell_filter,
             resource_tracker,
             audit_logger,
             pending_slots: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Called by `build_coding_agent` after the agent-event channel
-    /// is created.
-    pub fn set_agent_tx(&self, tx: mpsc::UnboundedSender<AgentEvent>) {
-        let _ = self.agent_tx.set(tx);
     }
 
     /// Remove one approval before committing or dropping it outside the map lock.
@@ -96,19 +81,8 @@ impl SandboxHook {
     ///
     /// # Errors
     /// Denies execution on rejection, timeout, or a disconnected UI.
-    fn request_user_approval(&self, command: &str) -> Result<(), AgentError> {
-        let agent_tx = self
-            .agent_tx
-            .get()
-            .ok_or_else(|| AgentError::ToolRejected {
-                name: "shell".into(),
-                reason: "Agent event channel not configured".into(),
-            })?;
-
-        // Delegate the common request/response plumbing to the shared helper.
-        let response = intervention::request_intervention(
-            &self.response_router,
-            agent_tx,
+    fn request_user_approval(command: &str, ctx: &ToolContext) -> Result<(), AgentError> {
+        let response = ctx.request_intervention(
             "Approve shell command?".into(),
             command.to_string(),
             vec!["Approve".into(), "Deny".into(), "Deny with reason…".into()],
@@ -179,7 +153,12 @@ impl SandboxHook {
 impl AgentHook for SandboxHook {
     /// Hold a local guard during the approval prompt. Any early return refunds
     /// it without holding either accounting lock while waiting for the user.
-    fn before_tool_call(&self, session_id: &str, tool_call: &ToolCall) -> Result<(), AgentError> {
+    fn before_tool_call(
+        &self,
+        session_id: &str,
+        tool_call: &ToolCall,
+        ctx: &ToolContext,
+    ) -> Result<(), AgentError> {
         let tool = tool_call.function.name.as_str();
         let slot = self
             .resource_tracker
@@ -204,7 +183,7 @@ impl AgentHook for SandboxHook {
                 }
                 CommandVerdict::AutoApproved => "auto_approved",
                 CommandVerdict::RequiresApproval => {
-                    if let Err(error) = self.request_user_approval(&command) {
+                    if let Err(error) = Self::request_user_approval(&command, ctx) {
                         self.audit_logger.record(session_id, tool, "user_denied");
                         return Err(error);
                     }
@@ -274,9 +253,10 @@ impl AgentHook for SandboxHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::InterventionResponse;
+    use crate::engine::{AgentEvent, InterventionResponse, ResponseRouter};
     use crate::provider::{ToolCallFunction, ToolCallKind};
     use crate::sandbox::SandboxConfig;
+    use tokio::sync::mpsc;
 
     #[test]
     fn test_parse_command_extracts_shell_arg() {
@@ -314,9 +294,9 @@ mod tests {
     fn run_approval_case(response: InterventionResponse) -> Result<(), Box<dyn std::error::Error>> {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 1);
-        let router = Arc::clone(&hook.response_router);
+        let router = Arc::new(ResponseRouter::new());
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-        hook.set_agent_tx(tx);
+        let ctx = ToolContext::new(router.clone(), Some(tx));
 
         // A real router response releases the synchronous approval wait.
         let responder = std::thread::spawn(move || {
@@ -336,7 +316,7 @@ mod tests {
 
         let mut call = shell_tool_call("prompt");
         call.function.arguments = r#"{"command":"curl private-command"}"#.into();
-        let result = hook.before_tool_call("s", &call);
+        let result = hook.before_tool_call("s", &call, &ctx);
         responder
             .join()
             .map_err(|_| "approval responder panicked")?;
@@ -354,6 +334,23 @@ mod tests {
             assert_eq!(decision.outcome, "rejected");
         }
         result?;
+        Ok(())
+    }
+
+    /// A prompt without a UI must fail closed and release the reserved shell slot.
+    #[test]
+    fn missing_ui_rejects_shell_and_refunds_quota() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let hook = limited_hook(&workspace, 1);
+        let mut prompt = shell_tool_call("prompt");
+        prompt.function.arguments = r#"{"command":"curl example.com"}"#.into();
+        assert!(matches!(
+            hook.before_tool_call("s", &prompt, &ToolContext::default()),
+            Err(AgentError::ToolRejected { .. })
+        ));
+        let allowed = shell_tool_call("allowed");
+        hook.before_tool_call("s", &allowed, &ToolContext::default())?;
+        hook.after_tool_call("s", &allowed, "ok");
         Ok(())
     }
 
@@ -426,7 +423,6 @@ mod tests {
             ShellFilter::from_config(&config),
             Arc::new(ResourceTracker::new(&config)),
             Arc::new(AuditLogger::new(&config, tmp.path())),
-            Arc::new(ResponseRouter::new()),
         )
     }
 
@@ -466,18 +462,21 @@ mod tests {
         let shell = shell_tool_call("shell");
         let extra = read_call("extra");
 
-        hook.before_tool_call("s", &read)?;
-        hook.before_tool_call("s", &shell)?;
+        hook.before_tool_call("s", &read, &ToolContext::default())?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())?;
         assert!(matches!(
-            hook.before_tool_call("s", &extra),
+            hook.before_tool_call("s", &extra, &ToolContext::default()),
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
         ));
         // A later hook rejects the read, so its replacement can use the last slot.
         hook.on_tool_rejected("s", &read, "policy");
-        hook.before_tool_call("s", &extra)?;
+        hook.before_tool_call("s", &extra, &ToolContext::default())?;
         hook.on_tool_failed("s", &shell, "failed");
         hook.after_tool_call("s", &extra, "ok");
-        assert!(hook.before_tool_call("s", &read).is_err());
+        assert!(
+            hook.before_tool_call("s", &read, &ToolContext::default())
+                .is_err()
+        );
         Ok(())
     }
 
@@ -492,19 +491,19 @@ mod tests {
         let second = shell_tool_call("second");
         let third = shell_tool_call("third");
 
-        hook.before_tool_call("s", &first)?;
+        hook.before_tool_call("s", &first, &ToolContext::default())?;
         // A concurrent denial must not consume the second operation.
         assert!(matches!(
-            hook.before_tool_call("s", &second),
+            hook.before_tool_call("s", &second, &ToolContext::default()),
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("concurrent shells")
         ));
         hook.after_tool_call("s", &first, "ok");
-        hook.before_tool_call("s", &second)?;
+        hook.before_tool_call("s", &second, &ToolContext::default())?;
         hook.on_tool_failed("s", &second, "failed");
-        hook.before_tool_call("s", &third)?;
+        hook.before_tool_call("s", &third, &ToolContext::default())?;
         hook.after_tool_call("s", &third, "ok");
         assert!(matches!(
-            hook.before_tool_call("s", &read_call("fourth")),
+            hook.before_tool_call("s", &read_call("fourth"), &ToolContext::default()),
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
         ));
         Ok(())
@@ -520,14 +519,14 @@ mod tests {
         let read = read_call("read");
         let shell = shell_tool_call("shell");
 
-        hook.before_tool_call("s", &read)?;
+        hook.before_tool_call("s", &read, &ToolContext::default())?;
         hook.on_tool_failed("s", &read, "failed");
-        hook.before_tool_call("s", &shell)?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())?;
         // Cancellation leaves the shell without a terminal callback.
         hook.on_run_finish("s", &RunOutcome::Cancelled, &memory)
             .await;
         hook.on_run_start("s", "retry", &memory).await;
-        hook.before_tool_call("s", &shell)?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())?;
         hook.after_tool_call("s", &shell, "ok");
         hook.on_run_finish(
             "s",
@@ -538,11 +537,14 @@ mod tests {
         )
         .await;
         hook.on_run_start("s", "again", &memory).await;
-        assert!(hook.before_tool_call("s", &read).is_err());
-        hook.before_tool_call("other", &read)?;
+        assert!(
+            hook.before_tool_call("s", &read, &ToolContext::default())
+                .is_err()
+        );
+        hook.before_tool_call("other", &read, &ToolContext::default())?;
         hook.after_tool_call("other", &read, "ok");
         hook.resource_tracker.finish_session("s");
-        hook.before_tool_call("s", &read)?;
+        hook.before_tool_call("s", &read, &ToolContext::default())?;
         Ok(())
     }
 
@@ -552,13 +554,13 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 1);
         let call = shell_tool_call("shared");
-        hook.before_tool_call("live", &call)?;
-        hook.before_tool_call("abandoned", &call)?;
+        hook.before_tool_call("live", &call, &ToolContext::default())?;
+        hook.before_tool_call("abandoned", &call, &ToolContext::default())?;
         hook.on_run_start("abandoned", "retry", &make_memory())
             .await;
-        hook.before_tool_call("abandoned", &call)?;
+        hook.before_tool_call("abandoned", &call, &ToolContext::default())?;
         assert!(
-            hook.before_tool_call("live", &shell_tool_call("extra"))
+            hook.before_tool_call("live", &shell_tool_call("extra"), &ToolContext::default())
                 .is_err()
         );
         Ok(())
@@ -573,16 +575,19 @@ mod tests {
         let mut shell = shell_tool_call("shell");
         shell.function.arguments = r#"{"command":"echo private-command"}"#.into();
 
-        hook.before_tool_call("s", &shell)?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())?;
         hook.after_tool_call("s", &shell, "private-shell-output");
-        hook.before_tool_call("s", &read)?;
+        hook.before_tool_call("s", &read, &ToolContext::default())?;
         hook.after_tool_call("s", &read, "private-output");
-        hook.before_tool_call("s", &read)?;
+        hook.before_tool_call("s", &read, &ToolContext::default())?;
         hook.on_tool_failed("s", &read, "private-error");
-        hook.before_tool_call("s", &read)?;
+        hook.before_tool_call("s", &read, &ToolContext::default())?;
         hook.on_tool_rejected("s", &read, "private-rejection");
         shell.function.arguments = r#"{"command":"sudo private-blocked"}"#.into();
-        assert!(hook.before_tool_call("s", &shell).is_err());
+        assert!(
+            hook.before_tool_call("s", &shell, &ToolContext::default())
+                .is_err()
+        );
 
         let recent = hook.audit_logger.recent(20);
         let log_path = workspace
@@ -611,7 +616,7 @@ mod tests {
 
         // The shell passes the sandbox checks (echo is auto-approved)
         // and reserves the only slot.
-        hook.before_tool_call("s", &shell_tool_call("call_1"))
+        hook.before_tool_call("s", &shell_tool_call("call_1"), &ToolContext::default())
             .unwrap();
 
         // A later hook rejects the call — the engine notifies us via
@@ -621,7 +626,7 @@ mod tests {
         hook.on_tool_rejected("s", &shell_tool_call("call_1"), "blocked by policy hook");
 
         // The slot is free again.
-        hook.before_tool_call("s", &shell_tool_call("call_2"))
+        hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())
             .unwrap();
         // Run finish releases the second uncommitted slot.
         hook.on_run_finish(
@@ -632,7 +637,7 @@ mod tests {
             &make_memory(),
         )
         .await;
-        hook.before_tool_call("s", &shell_tool_call("call_3"))
+        hook.before_tool_call("s", &shell_tool_call("call_3"), &ToolContext::default())
             .unwrap();
     }
 
@@ -652,10 +657,13 @@ mod tests {
                 arguments: r#"{"command": "curl example.com"}"#.into(),
             },
         };
-        assert!(hook.before_tool_call("s", &tc).is_err());
+        assert!(
+            hook.before_tool_call("s", &tc, &ToolContext::default())
+                .is_err()
+        );
 
         // Slot free again — a fresh auto-approved shell passes.
-        hook.before_tool_call("s", &shell_tool_call("call_2"))
+        hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())
             .unwrap();
     }
 
@@ -666,7 +674,7 @@ mod tests {
 
         // Simulate the panic path: the slot is parked but no terminal
         // callback ever fires.
-        hook.before_tool_call("s", &shell_tool_call("call_1"))
+        hook.before_tool_call("s", &shell_tool_call("call_1"), &ToolContext::default())
             .unwrap();
 
         // Run finish is the backstop.
@@ -680,7 +688,7 @@ mod tests {
         .await;
 
         // The abandoned approval did not consume the operation budget.
-        hook.before_tool_call("s", &shell_tool_call("call_2"))
+        hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())
             .unwrap();
     }
 }

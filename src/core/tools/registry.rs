@@ -71,9 +71,10 @@ impl ToolRegistry {
         &self,
         name: &str,
         args: &str,
+        ctx: &crate::ToolContext,
     ) -> Option<Result<crate::ProgressStream, ToolError>> {
         match self.tools.get(name) {
-            Some(tool) => Some(tool.execute_stream(args)),
+            Some(tool) => Some(tool.execute_stream(args, ctx)),
             None => {
                 tracing::warn!(name = %name, "Tool not found in registry");
                 None
@@ -115,7 +116,11 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {}})
         }
 
-        fn execute_stream(&self, _args: &str) -> Result<ProgressStream, ToolError> {
+        fn execute_stream(
+            &self,
+            _args: &str,
+            _ctx: &crate::ToolContext,
+        ) -> Result<ProgressStream, ToolError> {
             Ok(ProgressStream::done("mock result".into()))
         }
     }
@@ -148,7 +153,10 @@ mod tests {
         r.register(replacement.clone());
         assert_eq!(r.len(), 1);
         assert!(Arc::ptr_eq(r.get("mock").unwrap(), &replacement));
-        let mut stream = r.execute_stream("mock", "{}").unwrap().unwrap();
+        let mut stream = r
+            .execute_stream("mock", "{}", &crate::ToolContext::default())
+            .unwrap()
+            .unwrap();
         assert!(
             matches!(futures_executor::block_on(stream.next()),Some(Progress::Done(output)) if output=="mock result")
         );
@@ -166,7 +174,8 @@ mod tests {
     fn test_execute_success() {
         let mut r = ToolRegistry::new();
         r.register(Arc::new(MockTool { name: "mock" }));
-        let Some(Ok(mut stream)) = r.execute_stream("mock", "{}") else {
+        let Some(Ok(mut stream)) = r.execute_stream("mock", "{}", &crate::ToolContext::default())
+        else {
             panic!("expected Some(Ok(_))");
         };
         // Pull the single Done event.
@@ -180,7 +189,10 @@ mod tests {
     #[test]
     fn test_execute_missing_tool() {
         let r = ToolRegistry::new();
-        assert!(r.execute_stream("nonexistent", "{}").is_none());
+        assert!(
+            r.execute_stream("nonexistent", "{}", &crate::ToolContext::default())
+                .is_none()
+        );
     }
 
     #[test]

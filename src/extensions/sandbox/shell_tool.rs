@@ -151,7 +151,11 @@ impl Tool for ShellTool {
         })
     }
 
-    fn execute_stream(&self, args: &str) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: &str,
+        _ctx: &crate::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let (command, timeout_secs) = parse_command_strict(args)?;
 
         // ── Second-pass classification (sandbox check #13). ──
@@ -259,15 +263,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
         assert!(matches!(
-            tool.execute_stream("not json"),
+            tool.execute_stream("not json", &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
         assert!(matches!(
-            tool.execute_stream(r#"{"other": 1}"#),
+            tool.execute_stream(r#"{"other": 1}"#, &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
         assert!(matches!(
-            tool.execute_stream(r#"{"command": "   "}"#),
+            tool.execute_stream(r#"{"command": "   "}"#, &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
     }
@@ -279,7 +283,7 @@ mod tests {
         // The default deny patterns block `rm -rf /` — the second-pass
         // check (sandbox check #13) must catch it even without a hook.
         let err = tool
-            .execute_stream(r#"{"command": "rm -rf /"}"#)
+            .execute_stream(r#"{"command": "rm -rf /"}"#, &crate::ToolContext::default())
             .unwrap_err();
         assert!(matches!(err, ToolError::Execution(_)), "got: {err:?}");
     }
@@ -290,7 +294,10 @@ mod tests {
         let tool = make_tool(&tmp, ToolApprovalMode::DenyUnapproved);
         // `curl` is not in the auto-approve list → RequiresApproval.
         let err = tool
-            .execute_stream(r#"{"command": "curl example.com"}"#)
+            .execute_stream(
+                r#"{"command": "curl example.com"}"#,
+                &crate::ToolContext::default(),
+            )
             .unwrap_err();
         assert!(matches!(err, ToolError::Execution(_)), "got: {err:?}");
     }
@@ -302,7 +309,10 @@ mod tests {
         // A nonexistent binary is RequiresApproval but harmless to run —
         // BlockOnly lets it through to the runner.
         let mut stream = tool
-            .execute_stream(r#"{"command": "definitely_not_a_real_cmd_xyz"}"#)
+            .execute_stream(
+                r#"{"command": "definitely_not_a_real_cmd_xyz"}"#,
+                &crate::ToolContext::default(),
+            )
             .unwrap();
         let done = drive_to_done(&mut stream);
         assert!(
@@ -315,7 +325,12 @@ mod tests {
     fn echo_produces_done_with_exit_code() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
-        let mut stream = tool.execute_stream(r#"{"command": "echo hello"}"#).unwrap();
+        let mut stream = tool
+            .execute_stream(
+                r#"{"command": "echo hello"}"#,
+                &crate::ToolContext::default(),
+            )
+            .unwrap();
         let done = drive_to_done(&mut stream);
         assert!(done.contains("hello"), "got: {done}");
         assert!(done.contains("[exit code: 0]"), "got: {done}");
@@ -326,7 +341,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
         let command = serde_json::json!({"command": crate::sandbox::shell_runner::SLOW_COMMAND, "timeout_secs": 1});
-        let mut stream = tool.execute_stream(&command.to_string()).unwrap();
+        let mut stream = tool
+            .execute_stream(&command.to_string(), &crate::ToolContext::default())
+            .unwrap();
         let done = drive_to_done(&mut stream);
         assert!(
             done.contains("timed out"),

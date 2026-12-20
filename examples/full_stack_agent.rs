@@ -64,8 +64,7 @@ use agent_oxide::skills::{ActiveSkills, SkillHook, SkillRegistry, SkillTool};
 use agent_oxide::subagent::{SubagentRegistry, register_subagents};
 use agent_oxide::tools::{Progress, ProgressStream, ToolError};
 use agent_oxide::{
-    Agent, AgentEvent, DeepSeekClient, InterventionResponse, Message, ResponseRouter, Role,
-    ToolRegistry, tool,
+    Agent, AgentEvent, DeepSeekClient, InterventionResponse, Message, Role, ToolRegistry, tool,
 };
 use agent_oxide::{jsonl::JsonlStore, persistence::Session};
 
@@ -123,7 +122,11 @@ struct ReadFileTool {
 }
 
 impl ReadFileTool {
-    fn execute_stream(&self, args: ReadArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: ReadArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let text = self
             .fs
             .read(&args.path, args.offset, args.limit)
@@ -152,7 +155,11 @@ struct ListDirTool {
 }
 
 impl ListDirTool {
-    fn execute_stream(&self, args: LsArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: LsArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let entries = self
             .fs
             .ls(args.path.as_deref())
@@ -246,7 +253,7 @@ struct FullStack {
     agent: Agent<DeepSeekClient>,
     run_metrics: Arc<RunMetrics>,
     /// Sender half of the agent-event channel — the live run hands it to
-    /// `run_with_events`; `SandboxHook` holds a clone of it.
+    /// `run_with_events` and each tool context during that run.
     event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     /// Parent tool registry — **without** subagent tools (recursion guard).
     tools: ToolRegistry,
@@ -264,7 +271,6 @@ async fn build_stack(
     // ── Shared state ─────────────────────────────────────────────────────
 
     let sandbox_config = SandboxConfig::default();
-    let response_router = Arc::new(ResponseRouter::new());
     let run_metrics = Arc::new(RunMetrics::new());
 
     // ── Tools ────────────────────────────────────────────────────────────
@@ -333,17 +339,12 @@ async fn build_stack(
         ShellFilter::from_config(&sandbox_config),
         Arc::new(ResourceTracker::new(&sandbox_config)),
         Arc::new(AuditLogger::new(&sandbox_config, workspace)),
-        response_router.clone(),
     );
-    // The hook sends `AgentEvent::InterventionRequired` through this channel
-    // and blocks on the `ResponseRouter` until the app answers.
-    sandbox_hook.set_agent_tx(event_tx.clone());
 
     // ── Agent: simple builder, parent tools + all hooks ──────────────────
     let parent_tools: Vec<Arc<dyn agent_oxide::Tool>> =
         tools.iter().map(|(_, t)| t.clone()).collect();
     let mut builder = Agent::builder(client.clone(), MODEL)
-        .response_router(response_router)
         .session(session)
         .tools(parent_tools)
         .metrics(run_metrics.clone())
@@ -494,7 +495,7 @@ async fn audit_without_llm(stack: &FullStack) -> Result<(), Box<dyn std::error::
 /// Execute a registered tool and collect its final `Progress::Done` output.
 async fn run_tool(registry: &ToolRegistry, name: &str, args: &str) -> Result<String, String> {
     let stream = registry
-        .execute_stream(name, args)
+        .execute_stream(name, args, &agent_oxide::ToolContext::default())
         .ok_or_else(|| format!("tool `{name}` is not registered"))?
         .map_err(|e| e.to_string())?;
     let mut stream = Box::pin(stream);

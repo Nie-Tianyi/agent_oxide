@@ -257,7 +257,11 @@ mod tests {
         fn parameter_schema(&self) -> Value {
             serde_json::json!({})
         }
-        fn execute_stream(&self, _args: &str) -> Result<ProgressStream, ToolError> {
+        fn execute_stream(
+            &self,
+            _args: &str,
+            _ctx: &crate::ToolContext,
+        ) -> Result<ProgressStream, ToolError> {
             Ok(ProgressStream::done("ok".into()))
         }
     }

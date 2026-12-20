@@ -41,16 +41,8 @@ pub(crate) struct SubagentConfig {
 impl Default for SubagentConfig {
     fn default() -> Self {
         Self {
-            model: String::new(), // must be set explicitly
-            system_prompt: "\
-You are a focused workspace sub-agent with access to file-system tools.
-Your job is to complete the assigned task carefully and accurately.
-You have read-only access: you can read files, list directories, glob
-for files, grep for content, and use a calculator. You CANNOT write,
-edit, or execute shell commands — use the tools you have to investigate
-and report your findings concisely.
-"
-            .into(),
+            model: String::new(),         // must be set explicitly
+            system_prompt: String::new(), // supplied by the subagent definition
             max_steps: 25,
             max_retries: 2,
             streaming: true,

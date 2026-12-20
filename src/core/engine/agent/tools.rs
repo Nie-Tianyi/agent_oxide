@@ -7,8 +7,22 @@ use crate::events::{EventKind, MessageId, RecordedMessage, RunId, ToolExecution,
 use crate::provider::{LLMClient, Message, ToolCall};
 use crate::tools::{Progress, ToolRegistry};
 use futures_util::StreamExt;
-
 use tokio::time::Instant;
+
+/// State of one call from approval through result confirmation.
+enum ToolState {
+    /// No decision has been made yet.
+    Pending,
+    /// Hooks approved the call, but its result has not been confirmed.
+    Approved,
+    /// A confirmed result, including a rejection or cancellation.
+    Completed {
+        /// Identity used when committing the tool group.
+        id: MessageId,
+        /// Provider message in the original assistant request order.
+        message: Message,
+    },
+}
 
 /// One position in the assistant's original list, independent of completion order.
 struct ToolSlot<'a> {
@@ -16,8 +30,15 @@ struct ToolSlot<'a> {
     call: &'a ToolCall,
     /// Shared by approval hooks and the tool, isolated from other calls.
     context: ToolContext,
-    /// Filled only after the result is confirmed or recording is disabled.
-    result: Option<(MessageId, Message)>,
+    /// Approval and completion share a single source of truth.
+    state: ToolState,
+}
+
+impl ToolSlot<'_> {
+    /// Only approved calls can be dispatched or cancelled before execution.
+    fn is_approved(&self) -> bool {
+        matches!(self.state, ToolState::Approved)
+    }
 }
 
 /// State shared by calls from a single assistant response.
@@ -32,8 +53,6 @@ struct ToolBatch<'a, C: LLMClient> {
     events: &'a EventSender,
     /// Slots never move while tasks refer to them by index.
     slots: Vec<ToolSlot<'a>>,
-    /// Approved positions whose hooks need a terminal callback.
-    ready: Vec<usize>,
 }
 
 impl<C: LLMClient> Agent<C> {
@@ -82,7 +101,7 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
             .map(|call| ToolSlot {
                 call,
                 context: ToolContext::new(agent.ctx.router.clone(), events.channel().cloned()),
-                result: None,
+                state: ToolState::Pending,
             })
             .collect();
         Self {
@@ -91,7 +110,6 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
             request,
             events,
             slots,
-            ready: Vec::new(),
         }
     }
 
@@ -113,7 +131,7 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
             }
 
             match self.approve(index) {
-                Ok(()) => self.ready.push(index),
+                Ok(()) => self.slots[index].state = ToolState::Approved,
                 Err(reason) => {
                     let message = format!("Tool rejected: {reason}");
                     self.reject(index, &message, reason).await?;
@@ -123,7 +141,7 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
 
         // No intent is written until all rejections have been confirmed.
         if let Some(request) = self.request {
-            for &index in &self.ready {
+            for index in self.approved_indices() {
                 let intent = EventKind::ToolIntent {
                     request,
                     call_id: self.slots[index].call.id.clone(),
@@ -175,11 +193,12 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
 
     /// Release all reservations before a cancellation write can fail.
     fn release_approvals(&self, reason: &str) {
-        for &index in &self.ready {
+        for index in self.approved_indices() {
+            let slot = &self.slots[index];
             for registration in &self.agent.ctx.hooks {
                 registration.hook.on_tool_failed(
                     self.agent.session_id().as_str(),
-                    self.slots[index].call,
+                    slot.call,
                     reason,
                 );
             }
@@ -189,7 +208,10 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
     /// Confirmed intents require failure results even when no tool has started.
     async fn cancel_approved(&mut self) -> Result<(), AgentError> {
         self.release_approvals("cancelled before dispatch");
-        for index in std::mem::take(&mut self.ready) {
+        for index in 0..self.slots.len() {
+            if !self.slots[index].is_approved() {
+                continue;
+            }
             self.save_result(
                 index,
                 ToolStatus::Failed,
@@ -205,26 +227,36 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
         Ok(())
     }
 
+    /// Resolve positions from current slot state without maintaining a second list.
+    fn approved_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| slot.is_approved().then_some(index))
+    }
+
     /// Run a single call inline. Parallel tasks own their arguments and UI sender.
     async fn execute_approved(&mut self) -> Result<(), AgentError> {
         let tools = &self.agent.ctx.tools;
-        match self.ready.as_slice() {
-            [] => return Ok(()),
-            &[index] => {
-                let slot = &self.slots[index];
-                let (result, execution) = execute_guarded(tools, slot.call, &slot.context).await;
-                self.notify_hooks(index, &result);
-                return self.finish_tool(index, result, execution).await;
-            }
-            _ => {}
+        // Inspect at most two approved calls before choosing the execution path.
+        let (first, second) = {
+            let mut approved = self.approved_indices();
+            (approved.next(), approved.next())
+        };
+        let Some(index) = first else { return Ok(()) };
+        if second.is_none() {
+            let slot = &self.slots[index];
+            let (result, execution) = execute_guarded(tools, slot.call, &slot.context).await;
+            self.notify_hooks(index, &result);
+            return self.finish_tool(index, result, execution).await;
         }
 
         // A cancelled task returns only its task ID. Keep the request position outside it.
         let mut tasks = tokio::task::JoinSet::new();
         let mut positions = std::collections::HashMap::new();
-        for &index in &self.ready {
-            let tools = tools.clone();
+        for index in self.approved_indices() {
             let slot = &self.slots[index];
+            let tools = tools.clone();
             let call = slot.call.clone();
             let context = slot.context.clone();
             let task = tasks.spawn(async move { execute_guarded(&tools, &call, &context).await });
@@ -309,7 +341,7 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
                 .publish(self.agent.session_id(), self.run_id, event)
                 .await?;
         }
-        slot.result = Some((id, message));
+        slot.state = ToolState::Completed { id, message };
         Ok(())
     }
 
@@ -317,9 +349,12 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
     fn into_results(self) -> Result<Vec<(MessageId, Message)>, AgentError> {
         self.slots
             .into_iter()
-            .map(|slot| {
-                slot.result
-                    .ok_or_else(|| AgentError::Memory("missing tool result".into()))
+            .map(|slot| match slot.state {
+                ToolState::Completed { id, message } => Ok((id, message)),
+                ToolState::Pending | ToolState::Approved => Err(AgentError::Memory(format!(
+                    "missing result for tool call {}",
+                    slot.call.id
+                ))),
             })
             .collect()
     }

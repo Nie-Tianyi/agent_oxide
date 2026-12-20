@@ -105,7 +105,7 @@ impl AgentHandle {
     }
 
     /// Enqueue a command or route an approval directly to its waiting tool.
-    /// A reply can block briefly on a rendezvous channel. A successful enqueue
+    /// Replies wake the waiter immediately. A successful enqueue
     /// does not imply completion. Direct handles only accept input during a run.
     pub fn send(&self, command: UserCommand) -> Result<(), UserCommandError> {
         if let Some(worker_handle) = &self.worker_handle {
@@ -258,17 +258,17 @@ mod tests {
             Err(UserCommandError::Inactive)
         ));
         let run = commands.begin(&session).ok_or("first run busy")?;
-        let (pending, waiting) = std::sync::mpsc::sync_channel(1);
+        let (pending, mut waiting) = tokio::sync::oneshot::channel();
         router.register("first".into(), pending);
         commands.send(UserCommand::CancelGeneration)?;
         assert!(matches!(
             waiting.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
         assert!(commands.begin(&session).is_none());
         drop(run);
         let _next = commands.begin(&session).ok_or("next run busy")?;
-        let (response, received) = std::sync::mpsc::sync_channel(1);
+        let (response, mut received) = tokio::sync::oneshot::channel();
         router.register("next".into(), response);
         let approve = || UserCommand::InterventionResponse {
             request_id: "next".into(),

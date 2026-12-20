@@ -1,36 +1,18 @@
-//! [`ResponseRouter`] — maps `request_id` to the correct intervention responder.
-//!
-//! # Why a router?
-//!
-//! Approval hooks and tools can ask for input concurrently. A response must
-//! reach the caller that issued the corresponding request.
-//!
-//! Each requester creates its own `sync_channel(0)` pair, registers the
-//! sender under a unique `request_id`, sends an
-//! [`InterventionRequired`](crate::AgentEvent::InterventionRequired) event,
-//! and blocks on its own receiver.  The application routes responses
-//! through this router instead of a single hard-coded channel.
-//!
-//! # Deadlock safety
-//!
-//! [`route()`](ResponseRouter::route) removes the sender from the map
-//! **under the lock** but calls `send()` **outside the lock**.  This avoids
-//! holding the mutex while blocked on a rendezvous channel (capacity 0).
+//! Route each UI response to one asynchronous waiter. Registration and
+//! removal hold the map lock briefly. Send and wake receivers after unlocking.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use tokio::sync::oneshot;
 
 use super::InterventionResponse;
 
-/// Routes [`InterventionResponse`] values to the correct blocking requester.
-///
-/// Each requester registers a [`SyncSender`](std::sync::mpsc::SyncSender)
-/// under its unique `request_id`.  When the application sends back a response,
-/// [`route()`](Self::route) looks up the sender and delivers the response.
+/// Owns pending responses until delivery, withdrawal or run cancellation.
 pub struct ResponseRouter {
     /// Prevent a racing registration from blocking after cancellation.
     suspended: std::sync::atomic::AtomicBool,
-    senders: Mutex<HashMap<String, std::sync::mpsc::SyncSender<InterventionResponse>>>,
+    /// Each ID accepts at most one reply.
+    senders: Mutex<HashMap<String, oneshot::Sender<InterventionResponse>>>,
 }
 
 impl ResponseRouter {
@@ -42,26 +24,22 @@ impl ResponseRouter {
         }
     }
 
-    /// Register a sender for the given `request_id`.
+    /// Register a fresh request. Return false if cancellation or lock poisoning
+    /// prevents registration. Dropping the sender disconnects its receiver.
     ///
-    /// Panics if a sender is already registered under this id (each
-    /// `request_id` must be unique within a session).  On a poisoned
-    /// lock the registration is skipped — the requester's own timeout
-    /// then unwinds the intervention instead of panicking.
-    pub fn register(
-        &self,
-        request_id: String,
-        tx: std::sync::mpsc::SyncSender<InterventionResponse>,
-    ) {
+    /// # Panics
+    /// Panics on reuse of a pending request ID.
+    pub fn register(&self, request_id: String, tx: oneshot::Sender<InterventionResponse>) -> bool {
         let Ok(mut senders) = self.senders.lock() else {
-            tracing::error!("response router lock poisoned — intervention routing disabled");
-            return;
+            tracing::error!("response router lock poisoned");
+            return false;
         };
         if self.suspended.load(std::sync::atomic::Ordering::Acquire) {
-            return;
+            return false;
         }
-        let prev = senders.insert(request_id, tx);
-        assert!(prev.is_none(), "duplicate request_id in ResponseRouter");
+        let previous = senders.insert(request_id, tx);
+        assert!(previous.is_none(), "duplicate request_id in ResponseRouter");
+        true
     }
 
     /// Disconnect outstanding approvals and reject new registrations while draining.
@@ -69,7 +47,9 @@ impl ResponseRouter {
         self.suspended
             .store(true, std::sync::atomic::Ordering::Release);
         if let Ok(mut senders) = self.senders.lock() {
-            senders.clear()
+            let pending = std::mem::take(&mut *senders);
+            drop(senders);
+            drop(pending);
         }
     }
 
@@ -89,7 +69,9 @@ impl ResponseRouter {
             tracing::error!("response router lock poisoned — intervention routing disabled");
             return;
         };
-        senders.remove(request_id);
+        let pending = senders.remove(request_id);
+        drop(senders);
+        drop(pending);
     }
 
     /// Route a response to the requester identified by `request_id`.
@@ -98,9 +80,7 @@ impl ResponseRouter {
     /// if no sender was registered, the receiver has been dropped, or
     /// the router lock is poisoned.
     ///
-    /// The sender is removed from the map **under the lock**, then
-    /// `send()` is called **outside the lock** — this prevents deadlock
-    /// when the receiver is a rendezvous channel (capacity 0).
+    /// Sending wakes the waiter without waiting for it to poll.
     pub fn route(&self, request_id: &str, response: InterventionResponse) -> bool {
         let sender = {
             let Ok(mut senders) = self.senders.lock() else {
@@ -144,23 +124,23 @@ mod tests {
     #[test]
     fn suspension_disconnects_existing_and_racing_approvals() {
         let router = super::ResponseRouter::new();
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let (tx, rx) = oneshot::channel();
         router.register("pending".into(), tx);
         router.suspend();
-        let (tx, late) = std::sync::mpsc::sync_channel(0);
+        let (tx, late) = oneshot::channel();
         router.register("late".into(), tx);
-        for receiver in [rx, late] {
+        for mut receiver in [rx, late] {
             assert!(matches!(
                 receiver.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Disconnected)
+                Err(oneshot::error::TryRecvError::Closed)
             ));
         }
         router.resume();
-        let (tx, next) = std::sync::mpsc::sync_channel(0);
+        let (tx, mut next) = oneshot::channel();
         router.register("next".into(), tx);
         assert!(matches!(
             next.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
+            Err(oneshot::error::TryRecvError::Empty)
         ));
     }
 
@@ -183,23 +163,20 @@ mod tests {
     #[test]
     fn test_register_and_route() {
         let router = ResponseRouter::new();
-        // Use capacity 1 so route() doesn't block — in practice the
-        // receiver thread (tool/hook) is already waiting on recv()
-        // when the application calls route() on a different thread.
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // Delivery must succeed before the receiver is polled.
+        let (tx, mut rx) = oneshot::channel();
 
         router.register("test-1".into(), tx);
         let delivered = router.route("test-1", make_response(Some(2)));
 
         assert!(delivered);
-        let resp = rx.recv().unwrap();
-        assert_eq!(resp.chosen, Some(2));
+        assert!(matches!(rx.try_recv(), Ok(response) if response.chosen == Some(2)));
     }
 
     #[test]
     fn test_route_removes_entry() {
         let router = ResponseRouter::new();
-        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, _rx) = oneshot::channel();
 
         router.register("test-2".into(), tx);
         let _ = router.route("test-2", make_response(Some(0)));
@@ -211,7 +188,7 @@ mod tests {
     #[test]
     fn test_unregister_before_route_prevents_delivery() {
         let router = ResponseRouter::new();
-        let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+        let (tx, _rx) = oneshot::channel();
 
         router.register("test-3".into(), tx);
         router.unregister("test-3");
@@ -222,7 +199,7 @@ mod tests {
     #[test]
     fn test_route_on_dropped_receiver() {
         let router = ResponseRouter::new();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<InterventionResponse>(0);
+        let (tx, rx) = oneshot::channel();
 
         router.register("test-4".into(), tx);
         drop(rx); // receiver gone
@@ -235,8 +212,8 @@ mod tests {
     #[should_panic(expected = "duplicate request_id")]
     fn test_duplicate_register_panics() {
         let router = ResponseRouter::new();
-        let (tx1, _rx1) = std::sync::mpsc::sync_channel(0);
-        let (tx2, _rx2) = std::sync::mpsc::sync_channel(0);
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
 
         router.register("dup".into(), tx1);
         router.register("dup".into(), tx2); // panics

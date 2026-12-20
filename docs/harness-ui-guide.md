@@ -52,7 +52,7 @@ implementations and can be registered independently.
 | `on_step_start` | observe |
 | `on_llm_retry` / `on_llm_end` / `on_llm_error` | observe |
 | `before_llm_call`, `after_llm_call` | return a versioned edit or error |
-| `before_tool_call` | **block** — return `Err` to reject the call |
+| `before_tool_call` | Await approval and return `Err` to reject the call |
 | `after_tool_call` / `on_tool_failed` / `on_tool_rejected` | observe |
 
 Two rules to remember:
@@ -295,8 +295,8 @@ Keep receiving events after `Done` for multi-turn sessions. Send
 `UserCommand::CancelGeneration` only for an explicit stop.
 Await `handle.shutdown()` before exiting.
 
-A hook or tool can ask for a decision through the context. This synchronous
-call blocks until the UI replies, the router cancels the request or the
+A hook or tool can ask for a decision through the context. The future
+yields until the UI replies, the router cancels the request or the
 timeout expires. A missing or closed channel fails immediately. The engine
 includes the outcome in the tool result.
 
@@ -305,11 +305,11 @@ its index directly. `InterventionOption::TextInput` also requests free-form
 text for `custom_text`. Punctuation in a label has no effect.
 
 ```rust,ignore
-// In a hook or tool on the worker thread
+// In an async approval hook or a tool's async progress stream
 let reply = ctx.request_intervention(
     "Continue?".into(), String::new(), vec!["Yes".into(), "No".into(), agent_oxide::InterventionOption::TextInput("Explain".into())],
     std::time::Duration::from_secs(60),
-);
+).await;
 let approved = matches!(reply, Ok(response) if response.chosen == Some(0));
 
 // In the UI handler for AgentEvent::InterventionRequired(request)

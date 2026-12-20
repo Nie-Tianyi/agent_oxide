@@ -498,9 +498,11 @@ Timeouts, signal termination and runner errors fail the call.
 
 Each call has its own `ToolContext`. The engine passes the same context to
 `AgentHook::before_tool_call` and `Tool::execute_stream`. Use
-`ctx.request_intervention(title, description, options, timeout)` in either
-stage. The tool result records the request ID, elapsed time and outcome.
-Clone the context into a worker and join it before the stream ends.
+`ctx.request_intervention(title, description, options, timeout).await` in
+the approval hook or clone the context into an async progress stream.
+The tool result records the request ID, elapsed time and outcome.
+Under Tokio the engine runs synchronous tool startup on the blocking pool.
+Keep stream polling nonblocking and finish all work before the terminal event.
 For direct calls without a UI, pass a fresh `&ToolContext::default()` as
 the last argument to `ToolRegistry::execute_stream`.
 
@@ -534,7 +536,7 @@ Lifecycle notifications and tool callbacks receive a session ID.
 - `on_llm_retry(&str, attempt: usize)` runs after backoff, immediately before each retry (first retry is attempt 2).
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
-- `before_tool_call(&self, session_id: &str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
+- `async fn before_tool_call(&self, session_id: &str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
 - `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
@@ -645,7 +647,7 @@ tools. A declined request contributes only to requests and rejections.
 `direct`, `auxiliary` and `children` separate main model, hook and child
 usage. Each category tracks missing samples. A failed connection with no
 response has no usage sample. Child summaries travel with the parent tool
-result. Each asynchronous callback receives its own `&mut HookContext<'_>`.
+result. Each run and model callback that supports generation receives its own `&mut HookContext<'_>`.
 Call `ctx.generate(request).await` to use the registered client. The framework
 measures each completed request, including provider errors, without consuming
 a main-loop step. Await requests in sequence. Cancelling the callback discards
@@ -754,14 +756,16 @@ background worker, clear context or shut down a caller-owned agent.
 
 The agent provides the event sender and reply router to each tool context.
 Use `spawn`, `spawn_with_events` or `run_with_events` for interactive runs.
-Requests block the calling thread, so keep the UI responsive on another
-thread. A missing or closed event channel returns `InterventionError::Disconnected`.
+Awaiting a request leaves the runtime free to process UI commands on the same
+thread. Enable Tokio timers for interactive calls. A missing or closed event
+channel returns `InterventionError::Disconnected`. Dropping the request future
+withdraws its route. Late or duplicate replies are rejected.
 Use `.response_router(router)` only to supply a custom per-agent router.
 See `examples/full_stack_agent.rs`.
 
 #### `ResponseRouter`
 
-Maps `request_id` → `SyncSender<InterventionResponse>`. Multiple components
+Maps `request_id` → `tokio::sync::oneshot::Sender<InterventionResponse>`. Multiple components
 can need user intervention simultaneously — each registers its own channel.
 The consuming application routes responses back through the router.
 

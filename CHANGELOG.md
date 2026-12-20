@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Await both forms of `request_intervention` with Tokio timers enabled.
+  Implement `AgentHook::before_tool_call` as `async fn` with
+  `#[agent_oxide::async_trait]`. In synchronous tools, clone the context
+  into the async progress stream. `ResponseRouter::register` now takes a
+  Tokio oneshot sender and returns whether registration succeeded.
+  Sending a reply remains synchronous. Managed turns no longer occupy
+  a blocking thread during approval. Under Tokio, only synchronous tool
+  startup is dispatched to the blocking pool by the tool executor.
+
 - Handle `Progress::Failed(String)` in exhaustive matches. Tools can use
   `ProgressStream::failed(message)` for a single failure. The engine stops
   at the first terminal event and treats premature closure as a tool failure.
@@ -43,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The bulk `EngineContextBuilder::hooks` method still accepts boxed hooks.
 - Add a final `&ToolContext` parameter to `AgentHook::before_tool_call`,
   `Tool::execute_stream`, `ToolRegistry::execute_stream` and the typed methods
-  used by `#[tool]`. Use `ctx.request_intervention(...)` for questions that
+  used by `#[tool]`. Use `ctx.request_intervention(...).await` for questions that
   belong to the tool result. The standalone helper no longer records them.
 - Construct `SandboxHook` with the filter, tracker and audit logger. Remove
   the router argument and `set_agent_tx`. Approval now uses the current

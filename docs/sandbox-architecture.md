@@ -172,6 +172,6 @@ patterns = ["rm -rf\\s+(/|~)", "sudo\\s+", "shutdown", ...]
 
 4. **Metadata-only auditing** — the default `.agent/audit.jsonl` file records decisions and terminal statuses without tool payloads.
 
-5. **Non-blocking execution** — `Tool::execute` and `AgentHook::before_tool_call` are synchronous, but `ShellTool` runs the command on a background thread and streams progress over a channel (same pattern as `SubagentTool`) — the tokio worker driving the tool loop stays free, and `InProgress` events reach the TUI live. `ShellRunner::run` itself is a blocking, synchronous API for callers who want direct use (e.g. user `!command` execution).
+5. **Non-blocking execution** — `AgentHook::before_tool_call` awaits a Tokio oneshot reply. A pending decision reserves quota without holding a lock or thread. `ShellTool` streams progress from a background thread. `ShellRunner::run` remains synchronous for direct callers.
 
 6. **Configuration as policy** — the behavior of every security check is not hardcoded but driven by `SandboxConfig`. Users can tune the security level through `.agent/config.toml`.

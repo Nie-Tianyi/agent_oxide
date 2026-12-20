@@ -130,7 +130,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
                 continue;
             }
 
-            match self.approve(index) {
+            match self.approve(index).await {
                 Ok(()) => self.execution_slots[index].state = ToolExecutionState::Approved,
                 Err(reason) => {
                     let message = format!("Tool rejected: {reason}");
@@ -158,16 +158,16 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
 
     /// Collect each hook's decisions, including those of the rejecting hook.
     /// Only earlier hooks have reservations to release on rejection.
-    fn approve(&self, index: usize) -> Result<(), String> {
+    async fn approve(&self, index: usize) -> Result<(), String> {
         let execution_slot = &self.execution_slots[index];
         let session = self.agent.session_id().as_str();
         let hooks = &self.agent.ctx.hooks;
         for (position, registration) in hooks.iter().enumerate() {
-            if let Err(error) = registration.hook.before_tool_call(
-                session,
-                execution_slot.call,
-                &execution_slot.context,
-            ) {
+            if let Err(error) = registration
+                .hook
+                .before_tool_call(session, execution_slot.call, &execution_slot.context)
+                .await
+            {
                 let reason = error.to_string();
                 for previous in &hooks[..position] {
                     previous
@@ -386,10 +386,28 @@ async fn execute_one_tool(
     context: &ToolContext,
     execution: &mut ToolExecution,
 ) -> Result<String, String> {
-    let mut stream = tools
-        .execute_stream(&tc.function.name, &tc.function.arguments, context)
-        .ok_or_else(|| format!("Tool not found: {}", tc.function.name))?
-        .map_err(|err| err.to_string())?;
+    // Keep synchronous tool startup off Tokio workers. Direct callers using
+    // a standalone executor can still run synchronous tools without Tokio.
+    let tool = tools
+        .get(&tc.function.name)
+        .ok_or_else(|| format!("Tool not found: {}", tc.function.name))?;
+    let started = if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let tool = tool.clone();
+        let arguments = tc.function.arguments.clone();
+        let context = context.clone();
+        match runtime
+            .spawn_blocking(move || tool.execute_stream(&arguments, &context))
+            .await
+        {
+            Ok(result) => result,
+            // Preserve the existing panic boundary and per-call failure reporting.
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => return Err("Tool startup cancelled".into()),
+        }
+    } else {
+        tool.execute_stream(&tc.function.arguments, context)
+    };
+    let mut stream = started.map_err(|err| err.to_string())?;
     // A sender may outlive the operation. Stop at the first terminal event
     // and collect child usage on both success and failure before returning.
     let result = loop {
@@ -556,8 +574,9 @@ mod tests {
     /// Rejects every tool call it sees.
     struct RejectAllHook;
 
+    #[crate::async_trait]
     impl AgentHook for RejectAllHook {
-        fn before_tool_call(
+        async fn before_tool_call(
             &self,
             _session_id: &str,
             tool_call: &ToolCall,
@@ -675,12 +694,14 @@ mod tests {
                             async move {
                                 gate.notified().await;
                                 let worker = tokio::spawn(async move {
-                                    context.request_intervention(
-                                        "execution".into(),
-                                        String::new(),
-                                        vec![],
-                                        Duration::ZERO,
-                                    )
+                                    context
+                                        .request_intervention(
+                                            "execution".into(),
+                                            String::new(),
+                                            vec![],
+                                            Duration::ZERO,
+                                        )
+                                        .await
                                 });
                                 assert!(matches!(
                                     worker.await,
@@ -704,8 +725,9 @@ mod tests {
             }
         }
         struct Reject;
+        #[crate::async_trait]
         impl AgentHook for Reject {
-            fn before_tool_call(
+            async fn before_tool_call(
                 &self,
                 s: &str,
                 tc: &ToolCall,
@@ -720,18 +742,21 @@ mod tests {
                             vec![],
                             Duration::ZERO
                         )
+                        .await
                         .is_err()
                     );
                 }
                 if tc.id == "reject" {
-                    let decision = ctx.request_intervention(
-                        "policy".into(),
-                        "sensitive".into(),
-                        vec!["Yes".into()],
-                        Duration::from_millis(1),
-                    );
+                    let decision = ctx
+                        .request_intervention(
+                            "policy".into(),
+                            "sensitive".into(),
+                            vec!["Yes".into()],
+                            Duration::from_millis(1),
+                        )
+                        .await;
                     assert!(decision.is_err());
-                    RejectAllHook.before_tool_call(s, tc, ctx)
+                    RejectAllHook.before_tool_call(s, tc, ctx).await
                 } else {
                     Ok(())
                 }

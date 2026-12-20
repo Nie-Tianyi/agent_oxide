@@ -45,6 +45,9 @@ pub trait Tool: Send + Sync {
 
     /// Execute using the same [`crate::ToolContext`] as the approval hooks.
     /// Clone the context into asynchronous streams and join workers before completion.
+    /// Await `ctx.request_intervention(...)` inside the stream. Tokio runs
+    /// this synchronous entry point on its blocking pool. Keep stream polls
+    /// nonblocking and finish cleanup before emitting the terminal event.
     /// Return a tool error if the operation cannot start.
     ///
     /// Emit exactly one terminal event after cleanup. The engine stops polling

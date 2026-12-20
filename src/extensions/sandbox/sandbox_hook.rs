@@ -76,22 +76,24 @@ impl SandboxHook {
         }
     }
 
-    /// Prompt the user and block until they respond. A custom denial reason
+    /// Await the user’s decision. A custom denial reason
     /// reaches the model but stays out of the sandbox audit log.
     ///
     /// # Errors
     /// Denies execution on rejection, timeout, or a disconnected UI.
-    fn request_user_approval(command: &str, ctx: &ToolContext) -> Result<(), AgentError> {
-        let response = ctx.request_intervention(
-            "Approve shell command?".into(),
-            command.to_string(),
-            vec![
-                "Approve".into(),
-                "Deny".into(),
-                InterventionOption::TextInput("Deny with reason…".into()),
-            ],
-            Duration::from_secs(120),
-        );
+    async fn request_user_approval(command: &str, ctx: &ToolContext) -> Result<(), AgentError> {
+        let response = ctx
+            .request_intervention(
+                "Approve shell command?".into(),
+                command.to_string(),
+                vec![
+                    "Approve".into(),
+                    "Deny".into(),
+                    InterventionOption::TextInput("Deny with reason…".into()),
+                ],
+                Duration::from_secs(120),
+            )
+            .await;
 
         match response {
             Ok(resp) => match resp.chosen {
@@ -157,7 +159,7 @@ impl SandboxHook {
 impl AgentHook for SandboxHook {
     /// Hold a local guard during the approval prompt. Any early return refunds
     /// it without holding either accounting lock while waiting for the user.
-    fn before_tool_call(
+    async fn before_tool_call(
         &self,
         session_id: &str,
         tool_call: &ToolCall,
@@ -187,7 +189,7 @@ impl AgentHook for SandboxHook {
                 }
                 CommandVerdict::AutoApproved => "auto_approved",
                 CommandVerdict::RequiresApproval => {
-                    if let Err(error) = Self::request_user_approval(&command, ctx) {
+                    if let Err(error) = Self::request_user_approval(&command, ctx).await {
                         self.audit_logger.record(session_id, tool, "user_denied");
                         return Err(error);
                     }
@@ -300,23 +302,20 @@ mod tests {
 
     // ── Approval prompt plumbing (end-to-end without a TUI) ──────────
     //
-    // A responder thread plays the TUI: it receives the
-    // InterventionRequired event, answers through the ResponseRouter,
-    // and the hook's rendezvous channel unblocks.  Exercises the real
-    // intervention path, not a mocked one.
-
     /// Answer a real prompt and verify that only the decision reaches the audit log.
     /// Return the model-facing error on denial, including any custom reason.
-    fn run_approval_case(response: InterventionResponse) -> Result<(), Box<dyn std::error::Error>> {
+    async fn run_approval_case(
+        response: InterventionResponse,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 1);
         let router = Arc::new(ResponseRouter::new());
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
         let ctx = ToolContext::new(router.clone(), Some(tx));
 
-        // A real router response releases the synchronous approval wait.
-        let responder = std::thread::spawn(move || {
-            let Some(AgentEvent::InterventionRequired(request)) = rx.blocking_recv() else {
+        // Exercise both halves on the same Tokio worker.
+        let responder = async move {
+            let Some(AgentEvent::InterventionRequired(request)) = rx.recv().await else {
                 panic!("expected an intervention request");
             };
             assert_eq!(
@@ -331,14 +330,11 @@ mod tests {
                 router.route(&request.request_id, response),
                 "router must deliver the response"
             );
-        });
+        };
 
         let mut call = shell_tool_call("prompt");
         call.function.arguments = r#"{"command":"curl private-command"}"#.into();
-        let result = hook.before_tool_call("s", &call, &ctx);
-        responder
-            .join()
-            .map_err(|_| "approval responder panicked")?;
+        let (result, ()) = tokio::join!(hook.before_tool_call("s", &call, &ctx), responder);
 
         let recent = hook.audit_logger.recent(1);
         let [decision] = recent.as_slice() else {
@@ -357,49 +353,55 @@ mod tests {
     }
 
     /// A prompt without a UI must fail closed and release the reserved shell slot.
-    #[test]
-    fn missing_ui_rejects_shell_and_refunds_quota() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn missing_ui_rejects_shell_and_refunds_quota() -> Result<(), Box<dyn std::error::Error>>
+    {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 1);
         let mut prompt = shell_tool_call("prompt");
         prompt.function.arguments = r#"{"command":"curl example.com"}"#.into();
         assert!(matches!(
-            hook.before_tool_call("s", &prompt, &ToolContext::default()),
+            hook.before_tool_call("s", &prompt, &ToolContext::default())
+                .await,
             Err(AgentError::ToolRejected { .. })
         ));
         let allowed = shell_tool_call("allowed");
-        hook.before_tool_call("s", &allowed, &ToolContext::default())?;
+        hook.before_tool_call("s", &allowed, &ToolContext::default())
+            .await?;
         hook.after_tool_call("s", &allowed, "ok");
         Ok(())
     }
 
-    #[test]
-    fn test_approve_option_approves() {
+    #[tokio::test]
+    async fn test_approve_option_approves() {
         assert!(
             run_approval_case(InterventionResponse {
                 chosen: Some(0),
                 custom_text: None,
             })
+            .await
             .is_ok()
         );
     }
 
-    #[test]
-    fn test_deny_option_rejects() {
+    #[tokio::test]
+    async fn test_deny_option_rejects() {
         let err = run_approval_case(InterventionResponse {
             chosen: Some(1),
             custom_text: None,
         })
+        .await
         .unwrap_err();
         assert!(err.to_string().contains("denied"), "got: {err}");
     }
 
-    #[test]
-    fn test_deny_with_reason_rejects_and_keeps_text() {
+    #[tokio::test]
+    async fn test_deny_with_reason_rejects_and_keeps_text() {
         let err = run_approval_case(InterventionResponse {
             chosen: Some(2),
             custom_text: Some("use pip install instead".into()),
         })
+        .await
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("denied"), "got: {msg}");
@@ -409,23 +411,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_deny_with_empty_reason_still_rejects() {
+    #[tokio::test]
+    async fn test_deny_with_empty_reason_still_rejects() {
         // Empty custom text must not be mistaken for approval.
         let err = run_approval_case(InterventionResponse {
             chosen: Some(2),
             custom_text: None,
         })
+        .await
         .unwrap_err();
         assert!(err.to_string().contains("denied"), "got: {err}");
     }
 
-    #[test]
-    fn test_dismissed_prompt_rejects() {
+    #[tokio::test]
+    async fn test_dismissed_prompt_rejects() {
         let err = run_approval_case(InterventionResponse {
             chosen: None,
             custom_text: None,
         })
+        .await
         .unwrap_err();
         assert!(err.to_string().contains("denied"), "got: {err}");
     }
@@ -472,8 +476,8 @@ mod tests {
     }
 
     /// Mirror engine preflight, where every approval precedes the first result.
-    #[test]
-    fn mixed_batch_reserves_total_quota_and_refunds_rejections()
+    #[tokio::test]
+    async fn mixed_batch_reserves_total_quota_and_refunds_rejections()
     -> Result<(), Box<dyn std::error::Error>> {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 2);
@@ -481,19 +485,23 @@ mod tests {
         let shell = shell_tool_call("shell");
         let extra = read_call("extra");
 
-        hook.before_tool_call("s", &read, &ToolContext::default())?;
-        hook.before_tool_call("s", &shell, &ToolContext::default())?;
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())
+            .await?;
         assert!(matches!(
-            hook.before_tool_call("s", &extra, &ToolContext::default()),
+            hook.before_tool_call("s", &extra, &ToolContext::default()).await,
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
         ));
         // A later hook rejects the read, so its replacement can use the last slot.
         hook.on_tool_rejected("s", &read, "policy");
-        hook.before_tool_call("s", &extra, &ToolContext::default())?;
+        hook.before_tool_call("s", &extra, &ToolContext::default())
+            .await?;
         hook.on_tool_failed("s", &shell, "failed");
         hook.after_tool_call("s", &extra, "ok");
         assert!(
             hook.before_tool_call("s", &read, &ToolContext::default())
+                .await
                 .is_err()
         );
         Ok(())
@@ -501,8 +509,8 @@ mod tests {
 
     /// Each terminal callback frees the concurrent shell slot immediately.
     /// Only an approved attempt spends one of the three session operations.
-    #[test]
-    fn shell_terminals_release_concurrency_without_refunding_attempts()
+    #[tokio::test]
+    async fn shell_terminals_release_concurrency_without_refunding_attempts()
     -> Result<(), Box<dyn std::error::Error>> {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 3);
@@ -510,19 +518,22 @@ mod tests {
         let second = shell_tool_call("second");
         let third = shell_tool_call("third");
 
-        hook.before_tool_call("s", &first, &ToolContext::default())?;
+        hook.before_tool_call("s", &first, &ToolContext::default())
+            .await?;
         // A concurrent denial must not consume the second operation.
         assert!(matches!(
-            hook.before_tool_call("s", &second, &ToolContext::default()),
+            hook.before_tool_call("s", &second, &ToolContext::default()).await,
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("concurrent shells")
         ));
         hook.after_tool_call("s", &first, "ok");
-        hook.before_tool_call("s", &second, &ToolContext::default())?;
+        hook.before_tool_call("s", &second, &ToolContext::default())
+            .await?;
         hook.on_tool_failed("s", &second, "failed");
-        hook.before_tool_call("s", &third, &ToolContext::default())?;
+        hook.before_tool_call("s", &third, &ToolContext::default())
+            .await?;
         hook.after_tool_call("s", &third, "ok");
         assert!(matches!(
-            hook.before_tool_call("s", &read_call("fourth"), &ToolContext::default()),
+            hook.before_tool_call("s", &read_call("fourth"), &ToolContext::default()).await,
             Err(AgentError::ToolRejected { reason, .. }) if reason.contains("total operations")
         ));
         Ok(())
@@ -538,9 +549,11 @@ mod tests {
         let read = read_call("read");
         let shell = shell_tool_call("shell");
 
-        hook.before_tool_call("s", &read, &ToolContext::default())?;
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
         hook.on_tool_failed("s", &read, "failed");
-        hook.before_tool_call("s", &shell, &ToolContext::default())?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())
+            .await?;
         // Cancellation leaves the shell without a terminal callback.
         hook.on_run_finish(
             "s",
@@ -551,7 +564,8 @@ mod tests {
         .await;
         hook.on_run_start("s", "retry", &memory, &mut crate::HookContext::default())
             .await;
-        hook.before_tool_call("s", &shell, &ToolContext::default())?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())
+            .await?;
         hook.after_tool_call("s", &shell, "ok");
         hook.on_run_finish(
             "s",
@@ -566,12 +580,15 @@ mod tests {
             .await;
         assert!(
             hook.before_tool_call("s", &read, &ToolContext::default())
+                .await
                 .is_err()
         );
-        hook.before_tool_call("other", &read, &ToolContext::default())?;
+        hook.before_tool_call("other", &read, &ToolContext::default())
+            .await?;
         hook.after_tool_call("other", &read, "ok");
         hook.resource_tracker.finish_session("s");
-        hook.before_tool_call("s", &read, &ToolContext::default())?;
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
         Ok(())
     }
 
@@ -581,8 +598,10 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 1);
         let call = shell_tool_call("shared");
-        hook.before_tool_call("live", &call, &ToolContext::default())?;
-        hook.before_tool_call("abandoned", &call, &ToolContext::default())?;
+        hook.before_tool_call("live", &call, &ToolContext::default())
+            .await?;
+        hook.before_tool_call("abandoned", &call, &ToolContext::default())
+            .await?;
         hook.on_run_start(
             "abandoned",
             "retry",
@@ -590,34 +609,42 @@ mod tests {
             &mut crate::HookContext::default(),
         )
         .await;
-        hook.before_tool_call("abandoned", &call, &ToolContext::default())?;
+        hook.before_tool_call("abandoned", &call, &ToolContext::default())
+            .await?;
         assert!(
             hook.before_tool_call("live", &shell_tool_call("extra"), &ToolContext::default())
+                .await
                 .is_err()
         );
         Ok(())
     }
 
     /// Both the UI ring and JSONL file must exclude raw content on every terminal path.
-    #[test]
-    fn audit_stores_decisions_without_tool_payloads() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn audit_stores_decisions_without_tool_payloads() -> Result<(), Box<dyn std::error::Error>>
+    {
         let workspace = tempfile::tempdir()?;
         let hook = limited_hook(&workspace, 10);
         let read = read_call("read");
         let mut shell = shell_tool_call("shell");
         shell.function.arguments = r#"{"command":"echo private-command"}"#.into();
 
-        hook.before_tool_call("s", &shell, &ToolContext::default())?;
+        hook.before_tool_call("s", &shell, &ToolContext::default())
+            .await?;
         hook.after_tool_call("s", &shell, "private-shell-output");
-        hook.before_tool_call("s", &read, &ToolContext::default())?;
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
         hook.after_tool_call("s", &read, "private-output");
-        hook.before_tool_call("s", &read, &ToolContext::default())?;
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
         hook.on_tool_failed("s", &read, "private-error");
-        hook.before_tool_call("s", &read, &ToolContext::default())?;
+        hook.before_tool_call("s", &read, &ToolContext::default())
+            .await?;
         hook.on_tool_rejected("s", &read, "private-rejection");
         shell.function.arguments = r#"{"command":"sudo private-blocked"}"#.into();
         assert!(
             hook.before_tool_call("s", &shell, &ToolContext::default())
+                .await
                 .is_err()
         );
 
@@ -649,6 +676,7 @@ mod tests {
         // The shell passes the sandbox checks (echo is auto-approved)
         // and reserves the only slot.
         hook.before_tool_call("s", &shell_tool_call("call_1"), &ToolContext::default())
+            .await
             .unwrap();
 
         // A later hook rejects the call — the engine notifies us via
@@ -659,6 +687,7 @@ mod tests {
 
         // The slot is free again.
         hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())
+            .await
             .unwrap();
         // Run finish releases the second uncommitted slot.
         hook.on_run_finish(
@@ -671,11 +700,12 @@ mod tests {
         )
         .await;
         hook.before_tool_call("s", &shell_tool_call("call_3"), &ToolContext::default())
+            .await
             .unwrap();
     }
 
-    #[test]
-    fn test_own_denial_releases_slot() {
+    #[tokio::test]
+    async fn test_own_denial_releases_slot() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = limited_hook(&tmp, 1);
 
@@ -692,11 +722,13 @@ mod tests {
         };
         assert!(
             hook.before_tool_call("s", &tc, &ToolContext::default())
+                .await
                 .is_err()
         );
 
         // Slot free again — a fresh auto-approved shell passes.
         hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())
+            .await
             .unwrap();
     }
 
@@ -708,6 +740,7 @@ mod tests {
         // Simulate the panic path: the slot is parked but no terminal
         // callback ever fires.
         hook.before_tool_call("s", &shell_tool_call("call_1"), &ToolContext::default())
+            .await
             .unwrap();
 
         // Run finish is the backstop.
@@ -723,6 +756,7 @@ mod tests {
 
         // The abandoned approval did not consume the operation budget.
         hook.before_tool_call("s", &shell_tool_call("call_2"), &ToolContext::default())
+            .await
             .unwrap();
     }
 }

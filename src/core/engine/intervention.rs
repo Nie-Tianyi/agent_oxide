@@ -3,9 +3,10 @@
 //! owns pending replies and releases waiters on cancellation.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::event_sender::EventSender;
 use super::response_router::{ResponseRouter, next_request_id};
@@ -19,6 +20,20 @@ pub enum InterventionError {
     Timeout,
     /// No UI was available or the reply route was cancelled.
     Disconnected,
+}
+
+/// Remove an outstanding route even when its future is dropped mid-wait.
+struct PendingReply<'a> {
+    /// Router shared with the command handle.
+    router: &'a ResponseRouter,
+    /// Unique ID registered before the UI event was sent.
+    request_id: &'a str,
+}
+
+impl Drop for PendingReply<'_> {
+    fn drop(&mut self) {
+        self.router.unregister(self.request_id);
+    }
 }
 
 /// One invocation's UI connection and intervention history.
@@ -50,18 +65,24 @@ impl ToolContext {
     }
 
     /// Ask the UI and record the outcome, including timeouts and disconnects.
-    /// Blocks the calling thread until a reply, router cancellation or timeout.
+    /// Await a single reply without reserving a thread. Dropping the future
+    /// withdraws the request without recording an outcome.
     /// Without a live UI, return [`InterventionError::Disconnected`] immediately.
+    ///
+    /// # Panics
+    /// Waiting for a live UI requires a Tokio runtime with timers enabled.
     ///
     /// ```
     /// use agent_oxide::{ToolContext, engine::intervention::InterventionError};
     /// use std::time::Duration;
+    /// # async fn example() {
     /// let ctx = ToolContext::default();
     /// let reply = ctx.request_intervention("Continue?".into(), String::new(),
-    ///     vec!["Yes".into()], Duration::from_secs(1));
+    ///     vec!["Yes".into()], Duration::from_secs(1)).await;
     /// assert!(matches!(reply, Err(InterventionError::Disconnected)));
+    /// # }
     /// ```
-    pub fn request_intervention(
+    pub async fn request_intervention(
         &self,
         title: String,
         description: String,
@@ -76,7 +97,7 @@ impl ToolContext {
             options,
         };
         let started = Instant::now();
-        let result = self.wait_for_reply(request, timeout);
+        let result = self.wait_for_reply(request, timeout).await;
         let outcome = match &result {
             Ok(response) => response.chosen.map_or(
                 InterventionOutcome::Dismissed,
@@ -99,7 +120,7 @@ impl ToolContext {
 
     /// Register before sending so even an immediate reply finds its receiver.
     /// Always remove the route after delivery, cancellation or timeout.
-    fn wait_for_reply(
+    async fn wait_for_reply(
         &self,
         request: InterventionRequest,
         timeout: Duration,
@@ -109,24 +130,26 @@ impl ToolContext {
             .channel()
             .ok_or(InterventionError::Disconnected)?;
         let request_id = request.request_id.clone();
-        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-        self.router.register(request_id.clone(), sender);
-        let result = if events
-            .send(AgentEvent::InterventionRequired(request))
-            .is_err()
-        {
-            Err(InterventionError::Disconnected)
-        } else {
-            receiver.recv_timeout(timeout).map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => {
-                    tracing::warn!(%request_id, "intervention request timed out");
-                    InterventionError::Timeout
-                }
-                std::sync::mpsc::RecvTimeoutError::Disconnected => InterventionError::Disconnected,
-            })
+        let (sender, receiver) = oneshot::channel();
+        if !self.router.register(request_id.clone(), sender) {
+            return Err(InterventionError::Disconnected);
+        }
+        let _pending = PendingReply {
+            router: &self.router,
+            request_id: &request_id,
         };
-        self.router.unregister(&request_id);
-        result
+        events
+            .send(AgentEvent::InterventionRequired(request))
+            .map_err(|_| InterventionError::Disconnected)?;
+
+        // A UI can send its answer and close immediately. Prefer that answer
+        // when both notifications are ready on the same poll.
+        tokio::select! {
+            biased;
+            reply = receiver => reply.map_err(|_| InterventionError::Disconnected),
+            _ = events.closed() => Err(InterventionError::Disconnected),
+            _ = tokio::time::sleep(timeout) => Err(InterventionError::Timeout),
+        }
     }
 
     /// Move the completed history into the engine's tool result exactly once.
@@ -140,9 +163,10 @@ impl ToolContext {
 }
 
 /// Ask a standalone question without attaching it to an engine tool result.
-/// Blocks until a reply, timeout or disconnection. Inside hooks and tools use
+/// Await a reply, timeout or disconnection. Requires Tokio timers whenever
+/// the UI is live. Dropping the future withdraws its route. Use
 /// [`ToolContext::request_intervention`] to include the outcome in the call history.
-pub fn request_intervention(
+pub async fn request_intervention(
     response_router: &Arc<ResponseRouter>,
     agent_tx: &mpsc::UnboundedSender<AgentEvent>,
     title: String,
@@ -150,12 +174,9 @@ pub fn request_intervention(
     options: Vec<InterventionOption>,
     timeout: Duration,
 ) -> Result<InterventionResponse, InterventionError> {
-    ToolContext::new(response_router.clone(), Some(agent_tx.clone())).request_intervention(
-        title,
-        description,
-        options,
-        timeout,
-    )
+    ToolContext::new(response_router.clone(), Some(agent_tx.clone()))
+        .request_intervention(title, description, options, timeout)
+        .await
 }
 
 #[cfg(test)]
@@ -174,62 +195,97 @@ mod tests {
         mpsc::unbounded_channel()
     }
 
-    #[test]
-    fn closed_ui_returns_disconnected() {
-        let router = make_router();
+    /// Closing the receiver before submission must fail immediately.
+    #[tokio::test]
+    async fn closed_ui_returns_disconnected() {
         let (tx, rx) = make_agent_channel();
         drop(rx);
         let result = request_intervention(
-            &router,
+            &make_router(),
             &tx,
             "Test?".into(),
-            "Description".into(),
-            vec!["Yes".into(), "No".into()],
-            Duration::from_millis(50),
-        );
-
+            String::new(),
+            vec![],
+            Duration::from_secs(60),
+        )
+        .await;
         assert!(matches!(result, Err(InterventionError::Disconnected)));
     }
 
-    #[test]
-    fn unanswered_request_times_out() {
+    /// Run a prompt and its UI on the same worker. A queued answer wins
+    /// even if the UI disconnects before the waiting task runs again.
+    #[tokio::test]
+    async fn immediate_reply_survives_ui_close() {
         let router = make_router();
-        let (tx, _rx) = make_agent_channel();
-
-        let result = request_intervention(
-            &router,
-            &tx,
-            "Test?".into(),
-            "".into(),
-            vec!["OK".into()],
-            Duration::from_millis(10),
+        let (tx, mut rx) = make_agent_channel();
+        let ctx = ToolContext::new(router.clone(), Some(tx));
+        let prompt = ctx.request_intervention(
+            "Continue?".into(),
+            String::new(),
+            vec!["Yes".into()],
+            Duration::from_secs(5),
         );
-        assert!(matches!(result, Err(InterventionError::Timeout)));
+        let ui = async move {
+            let Some(AgentEvent::InterventionRequired(request)) = rx.recv().await else {
+                return false;
+            };
+            router.route(
+                &request.request_id,
+                InterventionResponse {
+                    chosen: Some(0),
+                    custom_text: None,
+                },
+            )
+        };
+        let (answer, delivered) = tokio::join!(prompt, ui);
+        assert!(delivered);
+        assert!(matches!(answer, Ok(response) if response.chosen == Some(0)));
+        assert!(matches!(
+            ctx.take_interventions().as_slice(),
+            [Intervention {
+                outcome: InterventionOutcome::Selected(0),
+                ..
+            }]
+        ));
     }
 
-    #[test]
-    fn test_router_cleaned_on_timeout() {
-        let router = make_router();
-        let (tx, _agent_rx) = make_agent_channel();
-
-        // Call request_intervention which will time out.
-        let _ = request_intervention(
-            &router,
-            &tx,
-            "Q".into(),
-            "".into(),
-            vec!["A".into()],
-            Duration::from_millis(10),
-        );
-
-        // The router should be clean — no leftover entries.
-        // Verify by checking that routing to any id returns false.
-        assert!(!router.route(
-            "req-0000000000000000",
-            InterventionResponse {
-                chosen: Some(0),
-                custom_text: None,
+    /// Exercise all exit paths against the actual registered ID. Registering
+    /// it again would panic if cancellation left an entry behind.
+    #[tokio::test(start_paused = true)]
+    async fn timeout_disconnect_and_dropped_future_release_routes() {
+        for outcome in [
+            Some(InterventionError::Timeout),
+            Some(InterventionError::Disconnected),
+            None,
+        ] {
+            let router = make_router();
+            let (tx, mut rx) = make_agent_channel();
+            let ctx = ToolContext::new(router.clone(), Some(tx));
+            let mut prompt = Box::pin(ctx.request_intervention(
+                "Continue?".into(),
+                String::new(),
+                vec![],
+                Duration::from_secs(5),
+            ));
+            assert!(futures_util::poll!(&mut prompt).is_pending());
+            let Ok(AgentEvent::InterventionRequired(request)) = rx.try_recv() else {
+                panic!("missing request");
+            };
+            match outcome {
+                Some(error) => {
+                    if error == InterventionError::Disconnected {
+                        drop(rx);
+                    }
+                    assert_eq!(prompt.await.err(), Some(error));
+                    assert_eq!(ctx.take_interventions().len(), 1);
+                }
+                None => {
+                    drop(prompt);
+                    assert!(ctx.take_interventions().is_empty());
+                }
             }
-        ));
+            let (sender, _receiver) = oneshot::channel();
+            assert!(router.register(request.request_id, sender));
+        }
     }
 }

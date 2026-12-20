@@ -151,7 +151,7 @@ impl<'a> HookContext<'a> {
 /// within a run. Never hold a synchronous lock across an await point.
 /// Use `#[agent_oxide::async_trait]` on implementations with async methods.
 ///
-/// The four asynchronous callbacks receive a [`HookContext`] for auxiliary requests.
+/// The run and model callbacks receive a [`HookContext`] for auxiliary requests.
 ///
 /// ## Naming convention
 ///
@@ -278,7 +278,8 @@ pub trait AgentHook: Send + Sync {
     ///
     /// Return `Err(AgentError::ToolRejected)` to skip the tool and add
     /// the error message as the observation instead.
-    fn before_tool_call(
+    /// Await user input through the context and release locks before waiting.
+    async fn before_tool_call(
         &self,
         _session_id: &str,
         _tool_call: &ToolCall,

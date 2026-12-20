@@ -1,6 +1,6 @@
 //! Long-lived conversation driver. The worker owns the agent between turns.
-//! A blocking worker runs each turn so synchronous approval hooks cannot stall
-//! command handling. Only the engine publishes changes to conversation memory.
+//! Each turn runs as an async task so a pending approval leaves both
+//! the command loop and the blocking pool available.
 
 use super::EventSender;
 use super::{Agent, AgentError, AgentEvent};
@@ -99,10 +99,9 @@ impl<C: LLMClient + 'static> Agent<C> {
             let active = control
                 .begin(&session)
                 .ok_or_else(|| AgentError::Worker("agent already running".into()))?;
-            let runtime = Handle::current();
             let output = events.clone();
-            let mut task = tokio::task::spawn_blocking(move || {
-                let result = runtime.block_on(self.run_reserved(&input, output));
+            let mut task = tokio::spawn(async move {
+                let result = self.run_reserved(&input, output).await;
                 (self, result)
             });
             let mut post_run_action = PostRunAction::Continue;
@@ -287,10 +286,11 @@ mod tests {
         Ok(())
     }
 
-    /// Block approval on a dedicated thread until the UI answers or cancels.
+    /// Suspend approval until the UI answers or cancels.
     struct Approval;
+    #[crate::async_trait]
     impl AgentHook for Approval {
-        fn before_tool_call(
+        async fn before_tool_call(
             &self,
             _: &str,
             _: &crate::ToolCall,
@@ -302,14 +302,25 @@ mod tests {
                 vec!["Yes".into()],
                 Duration::from_secs(5),
             )
+            .await
             .map_err(|_| AgentError::Cancelled)?;
             Ok(())
         }
     }
 
-    /// Run on a single-thread Tokio executor to detect blocked command delivery.
-    #[tokio::test]
-    async fn commands_during_approval_preserve_tool_pairs_and_allow_reuse() -> TestResult {
+    /// Limit the blocking pool to one thread so the probe cannot run if the
+    /// conversation holds a blocking thread while awaiting the UI.
+    #[test]
+    fn commands_during_approval_preserve_tool_pairs_and_allow_reuse() -> TestResult {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(exercise_pending_approval())
+    }
+
+    /// Exercise both a routed reply and cancellation on a single async worker.
+    async fn exercise_pending_approval() -> TestResult {
         for cancel in [false, true] {
             let model = ScriptedStreamClient::new([
                 vec![Ok(tool_chunk(Some("tool_calls")))],
@@ -332,6 +343,9 @@ mod tests {
                     _ => continue,
                 }
             };
+            // The only blocking thread must be available before we reply.
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
+                .await??;
             if cancel {
                 handle.send(UserCommand::CancelGeneration)?;
                 assert!(matches!(

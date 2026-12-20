@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::engine::AgentHook;
 use crate::memory::SharedMemory;
@@ -132,19 +132,9 @@ impl AgentHook for MicroCompactHook {
 
 // ── MacroCompactHook ──────────────────────────────────────────────────────────
 
-/// Full LLM summarisation hook.
-///
-/// Implements [`AgentHook`] — in `before_llm_call`, checks whether the
-/// conversation's `prompt_tokens` (from the previous LLM response, stored
-/// on `Memory::last_usage`) exceeds `threshold` tokens.  If it does:
-/// snapshots the messages that would be drained, calls the compact model
-/// for a summary, and **only after a successful summarisation** drains
-/// old non-System messages (keeping the most recent `keep_last_n`) and
-/// inserts the summary as a System message.  A failed summarisation
-/// leaves the history untouched; retries are gated until the context
-/// grows beyond the size at which it last failed.
-///
-/// The engine awaits the summary before running the next hook.
+/// Propose a summary of older messages when the previous prompt exceeds the budget.
+/// The engine applies the patch only if the snapshot is still current. Failed or
+/// interrupted requests leave history intact.
 #[non_exhaustive]
 pub struct MacroCompactHook<C: LLMClient> {
     /// Model name for summarisation (cheap model).
@@ -156,122 +146,93 @@ pub struct MacroCompactHook<C: LLMClient> {
     pub keep_last_n: usize,
     /// LLM client (same provider, different model).
     pub client: C,
-    /// Set when a summarisation attempt fails.  The retry gate in
-    /// `before_llm_call` **reads** this flag: after a failure, no further
-    /// attempt is made until the context grows meaningfully beyond the
-    /// size at which it last failed (see `last_failed_tokens`).
-    pub compaction_failed: AtomicBool,
-    /// Prompt-token count at the last failed summarisation — the retry
-    /// gate re-attempts once the context exceeds this plus a growth
-    /// margin.
+    /// Prompt tokens at the last failure. Zero clears the retry delay because
+    /// compaction only runs above the threshold, even when the threshold is zero.
     last_failed_tokens: AtomicUsize,
 }
 
 impl<C: LLMClient> MacroCompactHook<C> {
+    /// Summarise history above the token threshold, keeping at least `keep_last_n` recent messages.
     pub fn new(compact_model: String, threshold: usize, keep_last_n: usize, client: C) -> Self {
         Self {
             compact_model,
             threshold,
             keep_last_n,
             client,
-            compaction_failed: AtomicBool::new(false),
             last_failed_tokens: AtomicUsize::new(0),
         }
     }
-}
 
-#[crate::async_trait]
-impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
-    /// Reset the retry gate at the start of a fresh run — a new
-    /// conversation deserves a fresh compaction attempt.
-    async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {
-        self.compaction_failed.store(false, Ordering::Relaxed);
-        self.last_failed_tokens.store(0, Ordering::Relaxed);
-    }
-
-    async fn before_llm_call(
-        &self,
-        _session_id: &str,
-        mem: &crate::Memory,
-    ) -> Result<Option<ContextPatch>, crate::AgentError> {
-        let prompt_tokens = {
-            match &mem.last_usage {
-                Some(usage) if usage.prompt_tokens as usize > self.threshold => usage.prompt_tokens,
-                Some(usage) => {
-                    tracing::debug!(
-                        prompt_tokens = usage.prompt_tokens,
-                        threshold = self.threshold,
-                        "macro-compaction not triggered",
-                    );
-                    return Ok(None);
-                }
-                None => {
-                    // No usage data yet (first LLM call of the session).
-                    // Skip compaction — after this call completes,
-                    // `last_usage` will be populated for the next check.
-                    tracing::debug!("macro-compaction skipped: no usage data yet");
-                    return Ok(None);
-                }
-            }
+    /// Return the prompt size only when both the budget and retry margin are exceeded.
+    fn eligible_prompt_tokens(&self, memory: &crate::Memory) -> Option<usize> {
+        let Some(usage) = &memory.last_usage else {
+            tracing::debug!("macro-compaction skipped: no usage data yet");
+            return None;
         };
+        let prompt_tokens = usage.prompt_tokens as usize;
+        if prompt_tokens <= self.threshold {
+            tracing::debug!(
+                prompt_tokens,
+                threshold = self.threshold,
+                "macro-compaction not triggered"
+            );
+            return None;
+        }
 
-        // ── Retry gate (after a failed attempt) ─────────────────────
-        // A failed attempt no longer loses any history (see the commit
-        // step below), so this gate is pure cost control: do not burn a
-        // summariser call on EVERY subsequent LLM call — wait until the
-        // context grows meaningfully beyond the size at which it last
-        // failed.
-        if self.compaction_failed.load(Ordering::Relaxed) {
+        // Avoid paying for repeated attempts on nearly identical history.
+        let failed_at = self.last_failed_tokens.load(Ordering::Relaxed);
+        if failed_at > 0 {
             let growth = (self.threshold / 10).max(4096);
-            let retry_at = self.last_failed_tokens.load(Ordering::Relaxed) + growth;
-            if prompt_tokens as usize <= retry_at {
+            let retry_at = failed_at.saturating_add(growth);
+            if prompt_tokens <= retry_at {
                 tracing::debug!(
                     prompt_tokens,
                     retry_at,
                     "macro-compaction skipped: last attempt failed, waiting for context growth"
                 );
-                return Ok(None);
+                return None;
             }
         }
+        Some(prompt_tokens)
+    }
 
-        // ── Snapshot the messages that WOULD be drained ─────────────
-        // Nothing leaves memory yet — if the summariser fails, the
-        // history is untouched.  The drain itself happens in the commit
-        // step, only after a successful summarisation.
+    /// Allow the next over-budget prompt to trigger compaction.
+    fn reset_retry_state(&self) {
+        self.last_failed_tokens.store(0, Ordering::Relaxed);
+    }
 
-        let (old, previous) = {
-            let old: Vec<_> = compact_prefix(mem.messages(), self.keep_last_n)
-                .cloned()
-                .collect();
-            (old, previous_summary(mem.messages()).cloned())
-        };
-        if old.is_empty() {
-            return Ok(None);
+    /// Remember the failed prompt size and report whether this is the first failure.
+    fn record_failure(&self, prompt_tokens: usize) -> bool {
+        self.last_failed_tokens
+            .swap(prompt_tokens, Ordering::Relaxed)
+            == 0
+    }
+
+    /// Build the request and count the non-system messages it covers.
+    /// Skip the model entirely when the retained suffix covers all history.
+    fn summary_request(&self, messages: &[Message]) -> Option<(CompletionRequest, usize)> {
+        let entries: Vec<_> = compact_prefix(messages, self.keep_last_n)
+            .map(|message| format!("[{}]: {}", message.role.label(), message.content))
+            .collect();
+        if entries.is_empty() {
+            return None;
         }
-        let prev_summary = previous
-            .as_ref()
-            .map(|m| m.content.trim_start_matches(COMPACT_SUMMARY_MARKER).trim());
 
-        // Build summarisation transcript
-        let transcript: String = old
-            .iter()
-            .map(|m| format!("[{}]: {}", m.role.label(), m.content))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-
-        // When a previous summary exists, the output must cover the FULL
-        // history (old summary + newly drained messages), not just the
-        // new segment — this keeps context intact across compactions.
-        let prompt = if let Some(prev) = prev_summary {
-            format!(
-                "Summarise the following conversation history concisely into a single paragraph. \
+        let transcript = entries.join("\n\n");
+        let instructions = "Summarise the following conversation history concisely into a single paragraph. \
                  You MUST preserve:\n\
                  - Every file path the agent read or modified, with line ranges when known\n\
                  - Every shell command the agent ran and its outcome (success/failure)\n\
                  - All unfinished tasks and pending user requests\n\
                  - All decisions the agent made and the reasoning behind them\n\
-                 - User preferences, constraints, and feedback\n\
-                 A previous summary of earlier conversation exists — incorporate its key \
+                 - User preferences, constraints, and feedback\n";
+        let prompt = if let Some(previous) = previous_summary(messages) {
+            let prev = previous
+                .content
+                .trim_start_matches(COMPACT_SUMMARY_MARKER)
+                .trim();
+            format!(
+                "{instructions}A previous summary of earlier conversation exists — incorporate its key \
                  points so the output reflects the FULL history:\n\n\
                  [Previous summary]\n{prev}\n\n\
                  [New conversation]\n{transcript}\n\n\
@@ -279,90 +240,110 @@ impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
             )
         } else {
             format!(
-                "Summarise the following conversation history concisely into a single paragraph. \
-                 You MUST preserve:\n\
-                 - Every file path the agent read or modified, with line ranges when known\n\
-                 - Every shell command the agent ran and its outcome (success/failure)\n\
-                 - All unfinished tasks and pending user requests\n\
-                 - All decisions the agent made and the reasoning behind them\n\
-                 - User preferences, constraints, and feedback\n\
-                 Output only the summary, no preamble or meta-commentary:\n\n{transcript}"
+                "{instructions}Output only the summary, no preamble or meta-commentary:\n\n{transcript}"
             )
         };
-
         let request =
             CompletionRequest::new(&self.compact_model, vec![Message::new(Role::User, prompt)]);
+        Some((request, entries.len()))
+    }
 
-        let result = crate::events::generate_auxiliary(&self.client, "compaction", request).await;
-
-        match result {
-            Ok(resp) => {
-                let finish_reason = resp.choices.first().and_then(|c| c.finish_reason.clone());
-                let summary = resp
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|c| c.message.content)
-                    .unwrap_or_default();
-                if summary.trim().is_empty() || finish_reason != Some(crate::FinishReason::Stop) {
-                    // Degenerate model output — treat as failure: leave
-                    // the history untouched and gate the next attempt.
-                    tracing::warn!(
-                        "macro-compaction produced empty or incomplete summary — history untouched"
-                    );
-                    self.compaction_failed.store(true, Ordering::Relaxed);
-                    self.last_failed_tokens
-                        .store(prompt_tokens as usize, Ordering::Relaxed);
-                    return Ok(None);
-                }
-
-                // Success — clear the retry gate.
-                self.compaction_failed.store(false, Ordering::Relaxed);
-                self.last_failed_tokens.store(0, Ordering::Relaxed);
-
-                // Keep the retained suffix and every unrelated system message.
-                let mut remaining = old.len();
-                let mut removed = Vec::new();
-                let mut insert = 0;
-                for (body, key) in mem.messages().iter().zip(mem.references()) {
-                    if body.role == Role::System {
-                        if body.content.starts_with(COMPACT_SUMMARY_MARKER) {
-                            removed.push(*key);
-                        } else {
-                            insert += 1;
-                        }
-                    } else if remaining > 0 {
-                        removed.push(*key);
-                        remaining -= 1;
-                    }
-                }
-                let mut ops = vec![ContextOperation::RemoveMany(removed)];
-                ops.push(ContextOperation::insert(
-                    insert,
-                    Message::new(
-                        Role::System,
-                        format!("{COMPACT_SUMMARY_MARKER}\n\n{summary}"),
-                    ),
-                ));
-                return Ok(Some(mem.patch("macro_compact", ops)?));
-            }
+    /// Request a complete summary. Cancellation drops the request before any state update.
+    async fn summarize(&self, request: CompletionRequest, prompt_tokens: usize) -> Option<String> {
+        let response = match crate::events::generate_auxiliary(&self.client, "compaction", request)
+            .await
+        {
+            Ok(response) => response,
             Err(_) => {
-                // Nothing was drained — the history is fully intact.
-                // Record the failure and gate retries until the context
-                // grows (see the retry gate above).
-                let first_failure = !self.compaction_failed.swap(true, Ordering::Relaxed);
-                self.last_failed_tokens
-                    .store(prompt_tokens as usize, Ordering::Relaxed);
-                if first_failure {
+                if self.record_failure(prompt_tokens) {
                     tracing::warn!(
                         prompt_tokens,
-                        "Macro-compaction summarisation failed — history untouched; will retry once the context grows",
+                        "Macro-compaction summarisation failed — history untouched; will retry once the context grows"
                     );
                 }
+                return None;
             }
+        };
+
+        // A truncated answer may omit decisions that the patch would discard.
+        let summary = response
+            .choices
+            .into_iter()
+            .next()
+            .filter(|choice| choice.finish_reason == Some(crate::FinishReason::Stop))
+            .and_then(|choice| choice.message.content)
+            .filter(|content| !content.trim().is_empty());
+        if summary.is_none() {
+            self.record_failure(prompt_tokens);
+            tracing::warn!(
+                "macro-compaction produced empty or incomplete summary — history untouched"
+            );
         }
-        Ok(None)
+        summary
     }
+}
+
+#[crate::async_trait]
+impl<C: LLMClient> AgentHook for MacroCompactHook<C> {
+    /// A new run may retry even if the previous run failed at the same size.
+    async fn on_run_start(&self, _session_id: &str, _user_input: &str, _memory: &SharedMemory) {
+        self.reset_retry_state();
+    }
+
+    /// Propose a replacement only after successful summarisation. Propagate patch validation errors.
+    async fn before_llm_call(
+        &self,
+        _session_id: &str,
+        memory: &crate::Memory,
+    ) -> Result<Option<ContextPatch>, crate::AgentError> {
+        let Some(prompt_tokens) = self.eligible_prompt_tokens(memory) else {
+            return Ok(None);
+        };
+        let Some((request, history_len)) = self.summary_request(memory.messages()) else {
+            return Ok(None);
+        };
+        let Some(summary) = self.summarize(request, prompt_tokens).await else {
+            return Ok(None);
+        };
+
+        self.reset_retry_state();
+        Ok(Some(summary_patch(memory, history_len, &summary)?))
+    }
+}
+
+/// Replace the summarised prefix and any prior summaries in one version-checked patch.
+/// Keep unrelated system messages and the complete recent tool groups.
+fn summary_patch(
+    memory: &crate::Memory,
+    mut history_len: usize,
+    summary: &str,
+) -> Result<ContextPatch, crate::memory::ContextError> {
+    let mut removed = Vec::new();
+    let mut insert_at = 0;
+    for (message, key) in memory.messages().iter().zip(memory.references()) {
+        if message.role == Role::System {
+            if message.content.starts_with(COMPACT_SUMMARY_MARKER) {
+                removed.push(*key);
+            } else {
+                insert_at += 1;
+            }
+        } else if history_len > 0 {
+            removed.push(*key);
+            history_len -= 1;
+        }
+    }
+
+    let replacement = Message::new(
+        Role::System,
+        format!("{COMPACT_SUMMARY_MARKER}\n\n{summary}"),
+    );
+    memory.patch(
+        "macro_compact",
+        vec![
+            ContextOperation::RemoveMany(removed),
+            ContextOperation::insert(insert_at, replacement),
+        ],
+    )
 }
 
 // ── Tool Output Compaction (core algorithm) ───────────────────────────────────
@@ -923,9 +904,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    /// A mock LLM client that panics if called — used to verify that
-    /// `MacroCompactHook::before_llm_call` returns early when `last_usage` is
-    /// `None`, without ever invoking the LLM client.
+    /// Panic if a skipped compaction reaches the model.
     struct PanicClient;
 
     impl LLMClient for PanicClient {
@@ -933,7 +912,7 @@ mod tests {
             &self,
             _req: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
-            panic!("MacroCompactHook should not call generate when last_usage is None");
+            panic!("skipped compaction must not call generate");
         }
 
         async fn stream(
@@ -965,6 +944,18 @@ mod tests {
         crate::memory::test_edit(&hook, &mem).await;
         // Should have returned early — memory is still empty.
         assert!(mem.read().unwrap().messages().is_empty());
+    }
+
+    /// The fixture has exactly 5000 prompt tokens and two non-system messages.
+    /// Neither the threshold boundary nor a fully retained history needs a summary.
+    #[tokio::test]
+    async fn threshold_or_fully_retained_history_skips_summary() -> Result<(), crate::AgentError> {
+        let memory = make_memory_with_history(1).read()?;
+        for (threshold, keep) in [(5000, 0), (4999, 2)] {
+            let hook = MacroCompactHook::new("test".into(), threshold, keep, PanicClient);
+            assert!(hook.before_llm_call("test", &memory).await?.is_none());
+        }
+        Ok(())
     }
 
     /// A mock LLM client that records every summarisation prompt it
@@ -1046,6 +1037,30 @@ mod tests {
             .iter()
             .filter(|m| m.content.starts_with(COMPACT_SUMMARY_MARKER))
             .count()
+    }
+
+    /// A successful retry clears the delay even if the next prompt is smaller.
+    #[tokio::test]
+    async fn successful_retry_allows_smaller_over_budget_prompts() -> Result<(), crate::AgentError>
+    {
+        let client = RecordingClient {
+            prompts: Arc::default(),
+        };
+        let hook = MacroCompactHook::new("test".into(), 0, 0, client);
+        let mut memory = make_memory_with_history(1).read()?;
+
+        // Simulate a failed request and check both sides of the 4096-token margin.
+        assert!(hook.record_failure(5000));
+        for (tokens, expected) in [(9096, false), (9097, true), (5000, true)] {
+            memory.last_usage = Some(Usage {
+                prompt_tokens: tokens,
+                completion_tokens: 0,
+                total_tokens: tokens,
+            });
+            let patch = hook.before_llm_call("test", &memory).await?;
+            assert_eq!(patch.is_some(), expected, "prompt tokens = {tokens}");
+        }
+        Ok(())
     }
 
     /// Suspend the model, apply another edit to the same context, then

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the public `MacroCompactHook::compaction_failed` field. The hook
+  now tracks retry delays internally using the last failed prompt size.
+
 ### Performance
 
 - Session replay now applies context edits in place and reuses unchanged message

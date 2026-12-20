@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Construct `MicroCompactHook` with `new` and an application-defined tool set.
+  The hook now uses a generic placeholder by default. Supply a description
+  via `with_formatter` to retain tool details. The framework no longer exports
+  `DEFAULT_COMPACT_ELIGIBLE_TOOLS`.
+
 - Repeated `AgentBuilder::system_prompt` calls now append separate system
   messages in call order. Previously only the last prompt was kept.
 - Add a final `&mut HookContext<'_>` argument to `on_run_start`, `before_llm_call`,

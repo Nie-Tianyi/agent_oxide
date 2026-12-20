@@ -577,14 +577,19 @@ The engine emits `CallOrigin::Llm` for tool requests. A harness can use
 #### Two-tier compaction (compact crate)
 
 1. **MicroCompact** replaces eligible old results with new placeholder
-   revisions. It keeps the 15 most recent eligible results by default.
+   revisions. Pass your tool names and retention count to `MicroCompactHook::new`.
+   Use `.with_formatter(describe_tool_call)` to describe calls from the tool
+   name and raw JSON arguments. A missing formatter or `None` result uses the
+   generic placeholder.
 2. **MacroCompact** summarizes older history above the token threshold.
    It expands the retained suffix to keep whole tool groups together.
    Empty or failed summaries leave the context intact. Replay uses saved
    summaries and never calls a model.
 
-Key constants in `src/extensions/compact/mod.rs`: `DEFAULT_COMPACT_TOKEN_LIMIT`,
-`DEFAULT_COMPACT_CHAR_LIMIT`, `DEFAULT_KEEP_LAST_N`, `DEFAULT_KEEP_RECENT_TOOL_OUTPUTS`.
+[micro_compact.rs](src/extensions/compact/micro_compact.rs) defines
+`DEFAULT_KEEP_RECENT_TOOL_OUTPUTS`. [macro_compact.rs](src/extensions/compact/macro_compact.rs)
+defines `DEFAULT_COMPACT_TOKEN_LIMIT`, `DEFAULT_COMPACT_CHAR_LIMIT` and
+`DEFAULT_KEEP_LAST_N`. Import both hooks and their constants from `agent_oxide::compact`.
 
 #### Sandbox (defense in depth)
 

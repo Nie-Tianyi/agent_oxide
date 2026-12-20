@@ -53,8 +53,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 
 use agent_oxide::compact::{
-    DEFAULT_COMPACT_ELIGIBLE_TOOLS, DEFAULT_COMPACT_TOKEN_LIMIT, DEFAULT_KEEP_LAST_N,
-    DEFAULT_KEEP_RECENT_TOOL_OUTPUTS, MacroCompactHook, MicroCompactHook,
+    DEFAULT_COMPACT_TOKEN_LIMIT, DEFAULT_KEEP_LAST_N, DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
+    MacroCompactHook, MicroCompactHook,
 };
 use agent_oxide::observability::{RunMetrics, TracingObserver};
 use agent_oxide::sandbox::audit_logger::AuditLogger;
@@ -320,7 +320,7 @@ async fn build_stack(
     // 4. Micro compaction — revises stale tool outputs.
     let micro_compact = MicroCompactHook::new(
         DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
-        DEFAULT_COMPACT_ELIGIBLE_TOOLS
+        ["read", "ls", "shell"]
             .iter()
             .map(|s| s.to_string())
             .collect::<HashSet<_>>(),

@@ -118,7 +118,7 @@ LLM generations, typed returns = structured output — down to the core
 - **compact** — two-tier compaction: MicroCompact clears stale
   tool outputs via new revisions. MacroCompact summarises old messages via a cheap
   model over a token threshold (default 1M). Tuning constants live in
-  `compact/mod.rs`.
+  `compact/micro_compact.rs` and `compact/macro_compact.rs`.
 - **skills** — `.md` files with YAML frontmatter discovered at startup;
   the framework ships `SkillTool` (LLM loads a skill) and
   `SkillHook` (injects active skills as System messages); harness wires

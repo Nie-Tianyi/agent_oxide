@@ -113,6 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The sandbox defaults to workspace-only reads. Applications can opt into
+  extra read-only roots for new policies with `SandboxConfig::load_or_init`.
+  Existing explicit roots remain in effect.
+
 - `MacroCompactHook` uses general conversation summaries by default.
   Customize what to preserve with `.with_instructions(...)`.
 

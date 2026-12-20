@@ -24,9 +24,7 @@ pub struct FilesystemConfig {
     /// Additional **absolute** directories (outside the workspace) that
     /// read-only operations (`read`, `ls`, `glob`, `grep`) may access.
     /// Writes are always confined to the workspace — these roots are
-    /// readable, never writable. Defaults to the cargo registry cache
-    /// (from `CARGO_HOME` or `~/.cargo/registry`), commonly needed when
-    /// searching dependency sources. Override with an explicit list.
+    /// readable, never writable. By default only the workspace is accessible.
     pub read_only_paths: Vec<String>,
 }
 
@@ -45,33 +43,9 @@ impl Default for FilesystemConfig {
                 ".sys".into(),
                 ".bin".into(),
             ],
-            read_only_paths: default_cargo_registry().into_iter().collect(),
+            read_only_paths: Vec::new(),
         }
     }
-}
-
-/// Auto-detect the cargo registry cache directory if it exists on disk.
-///
-/// Resolution order: `CARGO_HOME` → `~/.cargo` (via `HOME`/`USERPROFILE`).
-/// Returns `None` when cargo's home cannot be located or has no
-/// `registry/` subdirectory yet.
-fn default_cargo_registry() -> Option<String> {
-    let home = std::env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .map(|p| p.join(".cargo"))
-        })
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(std::path::PathBuf::from)
-                .map(|p| p.join(".cargo"))
-        });
-    let registry = home.map(|h| h.join("registry"));
-    registry
-        .filter(|p| p.is_dir())
-        .map(|p| p.to_string_lossy().into_owned())
 }
 
 // ── Sandbox ────────────────────────────────────────────────────────────────────
@@ -102,6 +76,17 @@ impl SandboxConfig {
     /// not refuse to start just because it cannot persist the config
     /// template.
     pub fn load(config_path: &std::path::Path) -> Result<Self, ConfigError> {
+        Self::load_or_init(config_path, Self::default)
+    }
+
+    /// Load an existing policy or create a new one using application defaults.
+    /// The initializer runs only for a missing file. Existing files retain
+    /// their explicit settings and use framework defaults for omitted keys.
+    /// Read and parse errors propagate. Template writes are best effort.
+    pub fn load_or_init(
+        config_path: &std::path::Path,
+        init: impl FnOnce() -> Self,
+    ) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(config_path) {
             Ok(contents) => {
                 let config = toml::from_str(&contents).map_err(ConfigError::Parse)?;
@@ -113,7 +98,7 @@ impl SandboxConfig {
                     path = %config_path.display(),
                     "Sandbox config not found — using safe defaults"
                 );
-                let default_config = Self::default();
+                let default_config = init();
                 Self::try_write_default(config_path, &default_config);
                 Ok(default_config)
             }
@@ -350,18 +335,33 @@ mod tests {
         assert_eq!(back.read_only_paths, cfg.read_only_paths);
     }
 
+    /// Application roots belong only to newly initialized policies.
     #[test]
-    fn test_read_only_paths_defaults_from_env() {
-        // The default must never be empty-strings or non-absolute entries;
-        // whatever cargo home resolves to, entries are real paths.
-        let cfg = FilesystemConfig::default();
-        assert!(
-            cfg.read_only_paths
-                .iter()
-                .all(|p| !p.trim().is_empty() && std::path::Path::new(p).is_absolute()),
-            "got: {:?}",
-            cfg.read_only_paths
+    fn existing_policy_does_not_inherit_extra_roots() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(FilesystemConfig::default().read_only_paths.is_empty());
+        let workspace = tempfile::tempdir()?;
+        let path = workspace.path().join("config.toml");
+        let init = || {
+            let mut config = SandboxConfig::default();
+            config.filesystem.read_only_paths.push("extra".into());
+            config
+        };
+        assert_eq!(
+            SandboxConfig::load_or_init(&path, init)?
+                .filesystem
+                .read_only_paths,
+            ["extra"]
         );
+        for existing in ["[filesystem]", "[filesystem]\nread_only_paths = []"] {
+            std::fs::write(&path, existing)?;
+            assert!(
+                SandboxConfig::load_or_init(&path, init)?
+                    .filesystem
+                    .read_only_paths
+                    .is_empty()
+            );
+        }
+        Ok(())
     }
 
     #[test]

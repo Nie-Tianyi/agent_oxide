@@ -16,6 +16,7 @@ mod replay_tests;
 #[cfg(test)]
 mod test_support;
 
+use super::event_sender::EventSender;
 use crate::engine::{AgentBuilder, EngineContext};
 use crate::events::{EventKind, MessageId, RunId, SessionId};
 use crate::memory::SharedMemory;
@@ -91,7 +92,7 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// Returns the final assistant text on success.
     pub async fn run(&self, user_input: &str) -> Result<String, AgentError> {
-        self.run_inner(user_input, None).await
+        self.run_inner(user_input, EventSender::default()).await
     }
 
     /// Run the same ReAct loop as [`run`](Self::run), forwarding events to `tx`.
@@ -110,53 +111,40 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         tx: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<String, AgentError> {
-        self.run_inner(user_input, Some(tx)).await
+        self.run_inner(user_input, EventSender::new(Some(tx))).await
     }
 
     /// Finalize only after the loop has returned and dropped all lock guards.
-    async fn run_inner(
-        &self,
-        user_input: &str,
-        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
-    ) -> Result<String, AgentError> {
+    async fn run_inner(&self, user_input: &str, events: EventSender) -> Result<String, AgentError> {
         let Some(_active) = self.commands.begin(self.session_id()) else {
             let error = AgentError::Session(crate::persistence::StoreError::Busy(
                 self.session_id().clone(),
             ));
-            if let Some(tx) = tx {
-                let _ = tx.send(AgentEvent::RunFailed {
-                    error: error.to_string(),
-                });
-                let _ = tx.send(AgentEvent::Done);
-            }
+            events.finish(Err(&error));
             return Err(error);
         };
-        self.run_reserved(user_input, tx).await
+        self.run_reserved(user_input, events).await
     }
 
     /// Execute one turn while the direct caller or managed driver holds the run guard.
     async fn run_reserved(
         &self,
         user_input: &str,
-        tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: EventSender,
     ) -> Result<String, AgentError> {
         let run_id = RunId::fresh();
         if let Some(session) = &self.ctx.session
             && let Err(error) = session.enter()
         {
-            if let Some(sender) = &tx {
-                let _ = sender.send(AgentEvent::RunFailed {
-                    error: error.to_string(),
-                });
-                let _ = sender.send(AgentEvent::Done);
-            }
-            return Err(error.into());
+            let error = AgentError::from(error);
+            events.finish(Err(&error));
+            return Err(error);
         }
-        let result = match self.begin_run(run_id, user_input, &tx).await {
+        let result = match self.begin_run(run_id, user_input, &events).await {
             Err(err) => Err(err),
-            Ok(()) => self.run_loop(run_id, &tx).await,
+            Ok(()) => self.run_loop(run_id, &events).await,
         };
-        let confirmed = self.finish_run(run_id, result, &tx).await;
+        let confirmed = self.finish_run(run_id, result, &events).await;
         if let Some(session) = &self.ctx.session
             && !matches!(confirmed, Err(AgentError::Record(_)))
         {
@@ -241,7 +229,7 @@ impl<C: LLMClient> Agent<C> {
         &self,
         run_id: RunId,
         user_input: &str,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &EventSender,
     ) -> Result<(), AgentError> {
         // Buffer start-hook measurements until RunStarted has been confirmed.
         let mut initial_calls = Vec::new();
@@ -266,13 +254,11 @@ impl<C: LLMClient> Agent<C> {
                 .await?;
             self.publish_auxiliary(run_id, initial_calls).await?;
         }
-        if let Some(tx) = tx {
-            let _ = tx.send(AgentEvent::RunStarted {
-                session_id: self.session_id().as_str().into(),
-                run_id,
-                user_input: user_input.to_string(),
-            });
-        }
+        events.send(|| AgentEvent::RunStarted {
+            session_id: self.session_id().as_str().into(),
+            run_id,
+            user_input: user_input.to_string(),
+        });
         self.ctx
             .manager()
             .append_input(run_id, Message::new(Role::User, user_input), false)
@@ -354,7 +340,7 @@ impl<C: LLMClient> Agent<C> {
         &self,
         run_id: RunId,
         result: Result<String, AgentError>,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &EventSender,
     ) -> Result<String, AgentError> {
         let mut result = result;
         // Hooks observe the execution outcome before any terminal storage error.
@@ -408,21 +394,7 @@ impl<C: LLMClient> Agent<C> {
                     .map_err(AgentError::from)
                     .and(result)
             };
-        if let Some(sender) = tx {
-            // A disconnected UI cannot revoke a confirmed run.
-            let terminal = match &confirmed {
-                Ok(answer) => AgentEvent::RunCompleted {
-                    answer: answer.clone(),
-                },
-                Err(AgentError::Cancelled) => AgentEvent::Cancelled,
-                Err(error) => AgentEvent::RunFailed {
-                    error: error.to_string(),
-                },
-            };
-            if sender.send(terminal).is_err() || sender.send(AgentEvent::Done).is_err() {
-                tracing::debug!(%run_id,"run event receiver disconnected");
-            }
-        }
+        events.finish(confirmed.as_deref());
         confirmed
     }
 
@@ -457,11 +429,7 @@ impl<C: LLMClient> Agent<C> {
     /// The last allowed step may still return a final answer.  If it calls
     /// tools, their results are committed before the loop reports
     /// [`AgentError::MaxStepsReached`].  A zero budget skips the first call.
-    async fn run_loop(
-        &self,
-        run_id: RunId,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
-    ) -> Result<String, AgentError> {
+    async fn run_loop(&self, run_id: RunId, events: &EventSender) -> Result<String, AgentError> {
         for step in (1..=self.ctx.max_steps).filter_map(std::num::NonZeroUsize::new) {
             if self.stopping() {
                 return Err(AgentError::Cancelled);
@@ -484,14 +452,16 @@ impl<C: LLMClient> Agent<C> {
                 usage,
                 action,
                 elapsed,
-            } = self.dispatch_model(run_id, step.get(), request, tx).await?;
+            } = self
+                .dispatch_model(run_id, step.get(), request, events)
+                .await?;
             let request_id = self
                 .ctx
                 .manager()
                 .accept_completion(run_id, step.get(), &message, reason, usage, elapsed)
                 .await?;
             if let Some(answer) = self
-                .handle_completion(run_id, request_id, message, action, tx)
+                .handle_completion(run_id, request_id, message, action, events)
                 .await?
             {
                 return Ok(answer);
@@ -510,7 +480,7 @@ impl<C: LLMClient> Agent<C> {
         request_id: Option<MessageId>,
         msg: Message,
         action: CompletionAction,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &EventSender,
     ) -> Result<Option<String>, AgentError> {
         for registration in &self.ctx.hooks {
             registration
@@ -523,19 +493,12 @@ impl<C: LLMClient> Agent<C> {
         }
 
         // Streaming already emitted previews while accumulating deltas.
-        if !self.ctx.streaming
-            && let Some(tx) = tx
-        {
-            if let Some(r) = &msg.reasoning_content
-                && !r.is_empty()
-            {
-                let _ = tx.send(AgentEvent::ReasoningToken(r.clone()));
-            }
-            let _ = tx.send(AgentEvent::Token(msg.content.clone()));
+        if !self.ctx.streaming {
+            events.completion(&msg);
         }
         match action {
             CompletionAction::ExecuteTools => {
-                self.execute_tool_calls(run_id, request_id, &msg, tx)
+                self.execute_tool_calls(run_id, request_id, &msg, events)
                     .await?
             }
             CompletionAction::ContinueGeneration => {}

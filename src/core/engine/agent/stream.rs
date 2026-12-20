@@ -1,7 +1,7 @@
 //! Consume provider deltas once, forwarding previews while retaining trailing usage.
 //! Timeouts and incomplete streams fail before any assistant message is committed.
 
-use super::{Agent, AgentError, AgentEvent};
+use super::{Agent, AgentError, AgentEvent, EventSender};
 use crate::events::{AttemptFailure, FailureStage};
 use crate::provider::{
     CompletionRequest, FinishReason, LLMClient, Message, Role, StreamChunk, ToolCall,
@@ -27,7 +27,7 @@ impl<C: LLMClient> Agent<C> {
     pub(super) async fn stream_completion(
         &self,
         request: CompletionRequest,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &EventSender,
         report: &mut AttemptFailure,
     ) -> Result<(Message, FinishReason), AgentError> {
         let mut stream = self.ctx.llm.stream(request).await?;
@@ -58,7 +58,7 @@ impl<C: LLMClient> Agent<C> {
                 }
             };
             let chunk = chunk_result?;
-            if let Some(tx) = tx {
+            if let Some(tx) = events.channel() {
                 emit_chunk_events(tx, &chunk, &mut acc);
             } else {
                 acc.ingest(&chunk);

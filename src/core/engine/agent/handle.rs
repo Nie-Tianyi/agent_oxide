@@ -2,6 +2,7 @@
 //! A blocking worker runs each turn so synchronous approval hooks cannot stall
 //! command handling. Only the engine publishes changes to conversation memory.
 
+use super::EventSender;
 use super::{Agent, AgentError, AgentEvent};
 use crate::engine::{AgentHandle, UserCommand, commands::Worker};
 use crate::provider::LLMClient;
@@ -74,6 +75,7 @@ impl<C: LLMClient + 'static> Agent<C> {
         mut commands: mpsc::UnboundedReceiver<UserCommand>,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), AgentError> {
+        let events = EventSender::new(Some(events));
         let mut next = None;
         loop {
             let input = match next.take() {
@@ -100,7 +102,7 @@ impl<C: LLMClient + 'static> Agent<C> {
             let runtime = Handle::current();
             let output = events.clone();
             let mut task = tokio::task::spawn_blocking(move || {
-                let result = runtime.block_on(self.run_reserved(&input, Some(output)));
+                let result = runtime.block_on(self.run_reserved(&input, output));
                 (self, result)
             });
             let mut boundary = Boundary::Next;
@@ -143,10 +145,7 @@ impl<C: LLMClient + 'static> Agent<C> {
                     // Never forward a panic payload containing application data.
                     let error =
                         AgentError::Worker("run task interrupted; reopen the session".into());
-                    let _ = events.send(AgentEvent::RunFailed {
-                        error: error.to_string(),
-                    });
-                    let _ = events.send(AgentEvent::Done);
+                    events.finish(Err(&error));
                     return Err(error);
                 }
             };

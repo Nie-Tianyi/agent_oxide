@@ -1,13 +1,13 @@
 //! Approve and confirm the entire batch before starting any tool.
 //! Record results as they arrive, then commit the complete group in request order.
 
-use super::{Agent, AgentError, AgentEvent, CallOrigin};
+use super::{Agent, AgentError, EventSender};
 use crate::ToolContext;
 use crate::events::{EventKind, MessageId, RecordedMessage, RunId, ToolExecution, ToolStatus};
 use crate::provider::{LLMClient, Message, ToolCall};
 use crate::tools::{Progress, ToolRegistry};
 use futures_util::StreamExt;
-use tokio::sync::mpsc;
+
 use tokio::time::Instant;
 
 /// One position in the assistant's original list, independent of completion order.
@@ -29,7 +29,7 @@ struct ToolBatch<'a, C: LLMClient> {
     /// Assistant message ID when recording is enabled.
     request: Option<MessageId>,
     /// Optional UI channel. Disconnecting does not cancel tools.
-    events: &'a Option<mpsc::UnboundedSender<AgentEvent>>,
+    events: &'a EventSender,
     /// Slots never move while tasks refer to them by index.
     slots: Vec<ToolSlot<'a>>,
     /// Approved positions whose hooks need a terminal callback.
@@ -43,10 +43,10 @@ impl<C: LLMClient> Agent<C> {
         run_id: RunId,
         request: Option<MessageId>,
         assistant: &Message,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &EventSender,
     ) -> Result<(), AgentError> {
         let calls = assistant.tool_calls.as_deref().unwrap_or_default();
-        let mut batch = ToolBatch::new(self, run_id, request, calls, tx);
+        let mut batch = ToolBatch::new(self, run_id, request, calls, events);
         batch.notify_calls();
         if let Err(error) = batch.prepare().await {
             batch.release_approvals("dispatch cancelled before execution");
@@ -75,13 +75,13 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
         run_id: RunId,
         request: Option<MessageId>,
         calls: &'a [ToolCall],
-        events: &'a Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &'a EventSender,
     ) -> Self {
         let slots = calls
             .iter()
             .map(|call| ToolSlot {
                 call,
-                context: ToolContext::new(agent.ctx.router.clone(), events.clone()),
+                context: ToolContext::new(agent.ctx.router.clone(), events.channel().cloned()),
                 result: None,
             })
             .collect();
@@ -97,15 +97,8 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
 
     /// Announce all calls before any approval can block or reject a call.
     fn notify_calls(&self) {
-        let Some(sender) = self.events else { return };
         for slot in &self.slots {
-            let call = slot.call;
-            let _ = sender.send(AgentEvent::ToolCall {
-                id: call.id.clone(),
-                name: call.function.name.clone(),
-                arguments: call.function.arguments.clone(),
-                origin: CallOrigin::Llm,
-            });
+            self.events.tool_call(slot.call);
         }
     }
 
@@ -176,14 +169,7 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
     ) -> Result<(), AgentError> {
         self.save_result(index, ToolStatus::Rejected, unstarted_execution(), content)
             .await?;
-        if let Some(sender) = self.events {
-            let call = self.slots[index].call;
-            let _ = sender.send(AgentEvent::ToolRejected {
-                id: call.id.clone(),
-                name: call.function.name.clone(),
-                reason,
-            });
-        }
+        self.events.tool_rejected(self.slots[index].call, reason);
         Ok(())
     }
 
@@ -211,14 +197,10 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
                 "Cancelled before dispatch",
             )
             .await?;
-            if let Some(sender) = self.events {
-                let call = self.slots[index].call;
-                let _ = sender.send(AgentEvent::ToolFailure {
-                    id: call.id.clone(),
-                    name: call.function.name.clone(),
-                    error: "cancelled before dispatch".into(),
-                });
-            }
+            self.events.tool_finished(
+                self.slots[index].call,
+                Err("cancelled before dispatch".into()),
+            );
         }
         Ok(())
     }
@@ -295,15 +277,7 @@ impl<'a, C: LLMClient> ToolBatch<'a, C> {
             Err(error) => (ToolStatus::Failed, error),
         };
         self.save_result(index, status, execution, content).await?;
-        if let Some(sender) = self.events {
-            let call = self.slots[index].call;
-            let id = call.id.clone();
-            let name = call.function.name.clone();
-            let _ = sender.send(match result {
-                Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
-                Err(error) => AgentEvent::ToolFailure { id, name, error },
-            });
-        }
+        self.events.tool_finished(self.slots[index].call, result);
         Ok(())
     }
 
@@ -361,7 +335,7 @@ fn unstarted_execution() -> ToolExecution {
 }
 
 /// Drive a single tool's [`ProgressStream`](crate::tools::ProgressStream) to completion, emitting
-/// [`AgentEvent::ToolProgress`] events in real-time.
+/// [`crate::AgentEvent::ToolProgress`] events in real-time.
 ///
 /// Called from spawned tasks (parallel path) or inline (fast path).
 async fn execute_one_tool(
@@ -378,13 +352,7 @@ async fn execute_one_tool(
     while let Some(progress) = stream.next().await {
         match progress {
             Progress::InProgress(msg) => {
-                if let Some(tx) = &context.events {
-                    let _ = tx.send(AgentEvent::ToolProgress {
-                        id: tc.id.clone(),
-                        name: tc.function.name.clone(),
-                        message: msg,
-                    });
-                }
+                context.events.tool_progress(tc, msg);
             }
             Progress::Done(output) => final_output = output,
         }
@@ -421,6 +389,7 @@ async fn execute_guarded(
 mod tests {
     use super::super::test_support::{ScriptedClient, plain_response};
     use super::*;
+    use crate::AgentEvent;
     use crate::engine::AgentHook;
     use crate::provider::{
         Choice, ChoiceMessage, CompletionResponse, FinishReason, Role, ToolCallFunction,
@@ -430,6 +399,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::sync::mpsc;
 
     /// Records every `on_tool_rejected` notification it receives.
     struct RecordingHook {

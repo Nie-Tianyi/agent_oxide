@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use super::event_sender::EventSender;
 use super::response_router::{ResponseRouter, next_request_id};
 use super::{AgentEvent, InterventionOption, InterventionRequest, InterventionResponse};
 use crate::events::{Intervention, InterventionOutcome};
@@ -30,7 +31,7 @@ pub struct ToolContext {
     /// The owning agent's reply router, shared across calls.
     router: Arc<ResponseRouter>,
     /// Absent for runs without a UI.
-    pub(super) events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    pub(super) events: EventSender,
     /// Only clones of this invocation share the log. Never lock while waiting.
     interventions: Arc<Mutex<Vec<Intervention>>>,
 }
@@ -43,7 +44,7 @@ impl ToolContext {
     ) -> Self {
         Self {
             router,
-            events,
+            events: EventSender::new(events),
             interventions: Arc::default(),
         }
     }
@@ -105,7 +106,7 @@ impl ToolContext {
     ) -> Result<InterventionResponse, InterventionError> {
         let events = self
             .events
-            .as_ref()
+            .channel()
             .ok_or(InterventionError::Disconnected)?;
         let request_id = request.request_id.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel(0);

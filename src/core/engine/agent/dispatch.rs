@@ -1,7 +1,7 @@
 //! Execute one model step with retries and cancellation.
 //! Only a validated response may return to the loop for publication.
 
-use super::{Agent, AgentError, AgentEvent};
+use super::{Agent, AgentError, EventSender};
 use crate::events::{AttemptFailure, EventKind, FailureStage, RunId};
 use crate::provider::{
     CompletionRequest, FinishReason, LLMClient, Message, ProviderError, Role, Usage,
@@ -9,7 +9,7 @@ use crate::provider::{
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::time::Duration;
-use tokio::sync::mpsc;
+
 use tokio::time::Instant;
 
 /// Next loop transition after validating the entire model response.
@@ -89,7 +89,7 @@ impl<C: LLMClient> Agent<C> {
         run_id: RunId,
         step: usize,
         request: CompletionRequest,
-        tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        events: &EventSender,
     ) -> Result<AcceptedResponse, AgentError> {
         let mut attempt = NonZeroUsize::MIN;
         let mut delay = Duration::from_millis(500);
@@ -144,7 +144,7 @@ impl<C: LLMClient> Agent<C> {
             let response = {
                 let generation = async {
                     if request.stream {
-                        self.stream_completion(request, tx, &mut report).await
+                        self.stream_completion(request, events, &mut report).await
                     } else {
                         self.generate_completion(request, &mut report).await
                     }
@@ -265,6 +265,7 @@ mod tests {
         tool_chunk, usage_only,
     };
     use super::*;
+    use crate::AgentEvent;
     use crate::engine::{AgentHook, EngineContext};
     use crate::provider::{
         CompletionResponse, StreamChunk, ToolCall, ToolCallFunction, ToolCallKind,
@@ -272,6 +273,7 @@ mod tests {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
 
     #[test]
     fn test_is_retryable() {

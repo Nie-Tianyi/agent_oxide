@@ -31,6 +31,7 @@ mod agent;
 mod builder;
 mod commands;
 mod context;
+mod event_sender;
 mod hooks;
 pub mod intervention;
 mod panic;

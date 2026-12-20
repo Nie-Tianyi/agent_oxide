@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Provided by two crates — `agent-oxide-macros` (`#[derive(Agent)]` +
 `#[agent_impl]` + `#[tool]`, compile time) and `agent_oxide` itself (runtime:
-`agent_oxide::agent_kit::{AgentBlueprint, Strategy, BuildConfig}`). Add both
+`agent_oxide::agent_kit::{AgentBlueprint, GenerationStrategy, BuildConfig}`). Add both
 to your dependencies and write:
 
 ```rust
@@ -111,7 +111,7 @@ Core concepts at a glance:
 | Tool | `fn method(&self, ...) { body }` | Sync method = tool; signature auto-derives the JSON Schema |
 | Generation | `async fn method(&self, ...) {}` | Empty-body async fn = LLM generation |
 | Structured output | `-> T where T: Deserialize + JsonSchema` | Pydantic-style typed returns (auto-retried on parse failure) |
-| Strategy | `#[strategy(predict)]` / `#[strategy(code_act, max_iterations = 15)]` | Single LLM call vs full ReAct loop with tools |
+| Generation strategy | `#[strategy(predict)]` / `#[strategy(code_act, max_iterations = 15)]` | Single LLM call vs full ReAct loop with tools |
 | Context | `#[context(static)]` / `#[context(dynamic)]` | Snapshot at hook creation or refresh before each model call |
 | Full agent | `.into_agent(model)` / `.into_agent_with(model, BuildConfig)` | Promote to `engine::Agent` — configure session, metrics and policy hooks |
 

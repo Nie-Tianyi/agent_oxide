@@ -68,7 +68,7 @@ fn resolve_completion(
 }
 
 /// One validated assistant body ready for a single atomic publication.
-pub(super) struct AcceptedResponse {
+pub(super) struct AcceptedCompletion {
     /// Provider body.
     pub(super) message: Message,
     /// Actual terminal reason.
@@ -90,7 +90,7 @@ impl<C: LLMClient> Agent<C> {
         step: usize,
         request: CompletionRequest,
         events: &EventSender,
-    ) -> Result<AcceptedResponse, AgentError> {
+    ) -> Result<AcceptedCompletion, AgentError> {
         let mut attempt = NonZeroUsize::MIN;
         let mut delay = Duration::from_millis(500);
         let mut pending = Some(request);
@@ -158,7 +158,7 @@ impl<C: LLMClient> Agent<C> {
             report.elapsed = started.elapsed();
             let validated = response.and_then(|(message, reason)| {
                 let action = resolve_completion(reason.clone(), &message)?;
-                Ok(AcceptedResponse {
+                Ok(AcceptedCompletion {
                     message,
                     reason,
                     usage: report.usage.take(),

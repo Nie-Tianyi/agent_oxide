@@ -99,9 +99,9 @@ impl ResourceTracker {
         self: &Arc<Self>,
         session_id: &str,
         tool_name: &str,
-    ) -> Result<OperationSlot, String> {
+    ) -> Result<QuotaReservation, String> {
         self.check(session_id, tool_name)?;
-        Ok(OperationSlot {
+        Ok(QuotaReservation {
             session_id: session_id.to_owned(),
             tool_name: tool_name.to_owned(),
             tracker: Arc::clone(self),
@@ -113,7 +113,10 @@ impl ResourceTracker {
     ///
     /// # Errors
     /// Returns the exhausted session or shell limit.
-    pub fn acquire_shell_slot(self: &Arc<Self>, session_id: &str) -> Result<ShellSlot, String> {
+    pub fn acquire_shell_slot(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<ShellQuotaReservation, String> {
         self.acquire_slot(session_id, "shell")
     }
 
@@ -153,8 +156,8 @@ impl ResourceTracker {
 
 /// A refundable reservation from [`ResourceTracker::acquire_slot`].
 /// Dropping an uncommitted guard releases all capacity reserved for this call.
-#[must_use = "dropping the slot immediately refunds the reservation"]
-pub struct OperationSlot {
+#[must_use = "dropping the reservation immediately refunds the quota"]
+pub struct QuotaReservation {
     /// Session whose budget covers this call.
     session_id: String,
     /// Selects the counter reserved by the original check.
@@ -165,10 +168,10 @@ pub struct OperationSlot {
     committed: bool,
 }
 
-/// Existing shell callers use the same reservation lifecycle as other tools.
-pub type ShellSlot = OperationSlot;
+/// A shell reservation holds both session quota and concurrent shell capacity.
+pub type ShellQuotaReservation = QuotaReservation;
 
-impl OperationSlot {
+impl QuotaReservation {
     /// Count the completed attempt once and release any concurrent shell slot.
     pub fn commit(mut self) {
         self.tracker.record(&self.session_id, &self.tool_name);
@@ -176,7 +179,7 @@ impl OperationSlot {
     }
 }
 
-impl Drop for OperationSlot {
+impl Drop for QuotaReservation {
     /// Refund rejected or abandoned approvals, including unwinding paths.
     fn drop(&mut self) {
         if !self.committed {
@@ -326,23 +329,23 @@ mod tests {
         ));
     }
 
-    // ── ShellSlot RAII ────────────────────────────────────────────
+    // ── ShellQuotaReservation RAII ────────────────────────────────────────────
 
     #[test]
-    fn test_slot_commit_records_operation() {
+    fn test_reservation_commit_records_operation() {
         let tracker = Arc::new(make_tracker_with_limits(100, 1));
-        let slot = tracker.acquire_shell_slot("s1").unwrap();
-        slot.commit();
+        let reservation = tracker.acquire_shell_slot("s1").unwrap();
+        reservation.commit();
         // Committed slot released the shell counter and counted the op.
         assert!(tracker.acquire_shell_slot("s1").is_ok());
     }
 
     #[test]
-    fn test_slot_drop_cancels_reservation() {
+    fn test_reservation_drop_cancels_reservation() {
         let tracker = Arc::new(make_tracker_with_limits(100, 1));
-        let slot = tracker.acquire_shell_slot("s1").unwrap();
+        let reservation = tracker.acquire_shell_slot("s1").unwrap();
         // Dropping without commit cancels — the slot is free again.
-        drop(slot);
+        drop(reservation);
         assert!(
             tracker.acquire_shell_slot("s1").is_ok(),
             "dropped slot must release the reservation"
@@ -350,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn test_slot_enforces_concurrent_limit() {
+    fn test_reservation_enforces_concurrent_limit() {
         let tracker = Arc::new(make_tracker_with_limits(100, 1));
         let first = tracker.acquire_shell_slot("s1").unwrap();
         assert!(

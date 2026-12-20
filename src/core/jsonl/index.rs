@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 
 /// Complete frame location with its original acknowledgement.
 #[derive(Clone, Copy)]
-struct Entry {
+struct FrameIndexEntry {
     /// Start of the frame.
     offset: u64,
     /// Encoded bytes including LF.
@@ -17,9 +17,9 @@ struct Entry {
 
 /// Rebuilt on lease acquisition, then extended only after synchronization.
 #[derive(Default)]
-pub(super) struct Index {
+pub(super) struct FrameIndex {
     /// Ordered frame offsets.
-    entries: Vec<Entry>,
+    entries: Vec<FrameIndexEntry>,
     /// Constant-time retry lookup.
     keys: HashMap<BatchId, usize>,
     /// Last confirmed display title.
@@ -29,7 +29,7 @@ pub(super) struct Index {
     /// End of the confirmed prefix in bytes.
     pub(super) end: u64,
 }
-impl Index {
+impl FrameIndex {
     /// Last committed position. Zero is internal to initial scanning.
     pub(super) fn tail(&self) -> u64 {
         self.entries
@@ -48,7 +48,7 @@ impl Index {
             }
         }
         self.keys.insert(receipt.batch_id, self.entries.len());
-        self.entries.push(Entry {
+        self.entries.push(FrameIndexEntry {
             offset: self.end,
             length,
             receipt,
@@ -140,7 +140,7 @@ impl Index {
         file: &mut File,
         path: &Path,
         id: &SessionId,
-        entry: Entry,
+        entry: FrameIndexEntry,
     ) -> Result<RecordBatch, StoreError> {
         let mut bytes = vec![0; entry.length];
         file.seek(SeekFrom::Start(entry.offset))

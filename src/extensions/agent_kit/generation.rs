@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 
 /// How a generation method should execute.
 #[derive(Clone, Debug)]
-pub enum Strategy {
+pub enum GenerationStrategy {
     /// Single LLM call, no tools. Best for classification/extraction.
     Predict {
         /// Max parse-and-retry attempts when structured output fails.
@@ -50,7 +50,7 @@ pub enum Strategy {
     },
 }
 
-impl Default for Strategy {
+impl Default for GenerationStrategy {
     fn default() -> Self {
         Self::CodeAct {
             max_iterations: 50,
@@ -91,14 +91,14 @@ pub async fn run_generation<C: LLMClient + Clone + 'static, T: DeserializeOwned 
     system_prompt: &str,
     method_prompt: &str,
     tools: Option<&ToolRegistry>,
-    strategy: &Strategy,
+    strategy: &GenerationStrategy,
 ) -> Result<T, GenerationError> {
     match strategy {
-        Strategy::Predict { max_retries } => {
+        GenerationStrategy::Predict { max_retries } => {
             predict_generate::<C, T>(client, model, system_prompt, method_prompt, *max_retries)
                 .await
         }
-        Strategy::CodeAct {
+        GenerationStrategy::CodeAct {
             max_iterations,
             max_retries,
         } => {

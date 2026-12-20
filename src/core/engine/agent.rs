@@ -21,7 +21,7 @@ use crate::engine::{AgentBuilder, EngineContext};
 use crate::events::{EventKind, MessageId, RunId, SessionId};
 use crate::memory::SharedMemory;
 use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role};
-use dispatch::{AcceptedResponse, CompletionAction};
+use dispatch::{AcceptedCompletion, CompletionAction};
 pub use protocol::{
     AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
     InterventionResponse, RunOutcome,
@@ -445,7 +445,7 @@ impl<C: LLMClient> Agent<C> {
                 .with_stream(self.ctx.streaming)
                 .with_tools(self.ctx.tools.to_tool_defs())
                 .with_reasoning_effort(ReasoningEffort::Max);
-            let AcceptedResponse {
+            let AcceptedCompletion {
                 message,
                 reason,
                 usage,

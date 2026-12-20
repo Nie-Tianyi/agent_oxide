@@ -16,7 +16,7 @@ use crate::provider::ToolCall;
 use crate::{InterventionOption, ToolContext};
 
 use super::audit_logger::AuditLogger;
-use super::resource_tracker::{OperationSlot, ResourceTracker};
+use super::resource_tracker::{QuotaReservation, ResourceTracker};
 use super::shell_filter::{CommandVerdict, ShellFilter};
 
 /// Applies operation limits to every tool and approval policy to shell commands.
@@ -28,7 +28,7 @@ pub struct SandboxHook {
     /// Append-only audit log.
     audit_logger: Arc<AuditLogger>,
     /// Session ID then call ID. Different sessions may reuse provider call IDs.
-    pending_slots: Mutex<HashMap<String, HashMap<String, OperationSlot>>>,
+    pending_reservations: Mutex<HashMap<String, HashMap<String, QuotaReservation>>>,
 }
 
 impl SandboxHook {
@@ -42,14 +42,14 @@ impl SandboxHook {
             shell_filter,
             resource_tracker,
             audit_logger,
-            pending_slots: Mutex::new(HashMap::new()),
+            pending_reservations: Mutex::new(HashMap::new()),
         }
     }
 
     /// Remove one approval before committing or dropping it outside the map lock.
-    fn take_slot(&self, session_id: &str, call_id: &str) -> Option<OperationSlot> {
+    fn take_reservation(&self, session_id: &str, call_id: &str) -> Option<QuotaReservation> {
         let mut sessions = self
-            .pending_slots
+            .pending_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         sessions.get_mut(session_id)?.remove(call_id)
@@ -59,7 +59,7 @@ impl SandboxHook {
     /// so the tracker lock is never nested inside the pending map lock.
     fn release_pending(&self, session_id: &str) {
         let abandoned = self
-            .pending_slots
+            .pending_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(session_id);
@@ -68,9 +68,9 @@ impl SandboxHook {
 
     /// Charge a success or failure once. Missing approvals cannot safely be
     /// reconstructed from a terminal callback.
-    fn commit_slot(&self, session_id: &str, call_id: &str) {
-        if let Some(slot) = self.take_slot(session_id, call_id) {
-            slot.commit();
+    fn commit_reservation(&self, session_id: &str, call_id: &str) {
+        if let Some(reservation) = self.take_reservation(session_id, call_id) {
+            reservation.commit();
         } else {
             tracing::warn!(session_id, "tool completed without a pending reservation");
         }
@@ -164,7 +164,7 @@ impl AgentHook for SandboxHook {
         ctx: &ToolContext,
     ) -> Result<(), AgentError> {
         let tool = tool_call.function.name.as_str();
-        let slot = self
+        let reservation = self
             .resource_tracker
             .acquire_slot(session_id, tool)
             .map_err(|reason| {
@@ -200,7 +200,7 @@ impl AgentHook for SandboxHook {
         // The engine validates unique IDs per batch. Never overwrite a live
         // guard if a direct caller violates that contract.
         let mut sessions = self
-            .pending_slots
+            .pending_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let calls = sessions.entry(session_id.to_owned()).or_default();
@@ -211,13 +211,13 @@ impl AgentHook for SandboxHook {
                 reason: "duplicate pending tool call ID".into(),
             });
         };
-        entry.insert(slot);
+        entry.insert(reservation);
         Ok(())
     }
 
     /// Charge a completed call without recording the observation body.
     fn after_tool_call(&self, session_id: &str, tool_call: &ToolCall, _observation: &str) {
-        self.commit_slot(session_id, &tool_call.id);
+        self.commit_reservation(session_id, &tool_call.id);
         self.audit_logger
             .record(session_id, &tool_call.function.name, "allowed");
     }
@@ -253,14 +253,14 @@ impl AgentHook for SandboxHook {
 
     /// A subsequent hook vetoed this call before execution. Refund its approval.
     fn on_tool_rejected(&self, session_id: &str, tool_call: &ToolCall, _error: &str) {
-        drop(self.take_slot(session_id, &tool_call.id));
+        drop(self.take_reservation(session_id, &tool_call.id));
         self.audit_logger
             .record(session_id, &tool_call.function.name, "hook_rejected");
     }
 
     /// Failed attempts count towards the limit. Error bodies can contain credentials.
     fn on_tool_failed(&self, session_id: &str, tool_call: &ToolCall, _error: &str) {
-        self.commit_slot(session_id, &tool_call.id);
+        self.commit_reservation(session_id, &tool_call.id);
         self.audit_logger
             .record(session_id, &tool_call.function.name, "tool_failed");
     }

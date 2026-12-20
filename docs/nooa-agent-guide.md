@@ -21,7 +21,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 - `agent-oxide-macros` — the three proc macros: `#[derive(Agent)]` +
   `#[agent_impl]` + `#[tool]`.
 - `agent_oxide` — everything else: the runtime
-  (`agent_oxide::agent_kit::{AgentBlueprint, Strategy, BuildConfig}`) and the
+  (`agent_oxide::agent_kit::{AgentBlueprint, GenerationStrategy, BuildConfig}`) and the
   reference `DeepSeekClient`.
 
 All macro-generated code resolves its paths through `agent_oxide::...`, so

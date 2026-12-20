@@ -13,8 +13,8 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// A serial request with an independent completion channel.
-struct Submission {
+/// A session append or flush request with its own confirmation channel.
+struct SessionWriteRequest {
     /// Stable retry identity.
     id: BatchId,
     /// Empty only for a confirmation barrier.
@@ -24,14 +24,14 @@ struct Submission {
 }
 
 /// Shared handle to a bounded writer queue.
-struct Queue {
+struct SessionWriteQueue {
     /// Requests are processed in channel order.
-    sender: mpsc::Sender<Submission>,
+    sender: mpsc::Sender<SessionWriteRequest>,
     /// Last known committed position, including administration records.
     tail: Arc<AtomicU64>,
 }
 
-impl Queue {
+impl SessionWriteQueue {
     /// Submit one batch or barrier. Cancellation after enqueue cannot revoke it.
     async fn submit(
         &self,
@@ -40,13 +40,13 @@ impl Queue {
     ) -> Result<Option<CommitReceipt>, StoreError> {
         let (reply, confirmation) = oneshot::channel();
         self.sender
-            .send(Submission { id, records, reply })
+            .send(SessionWriteRequest { id, records, reply })
             .await
             .map_err(|_| StoreError::Closed)?;
         confirmation.await.map_err(|_| StoreError::Closed)?
     }
 }
-impl EventRecorder for Queue {
+impl EventRecorder for SessionWriteQueue {
     fn commit(
         &self,
         batch: EventBatch,
@@ -92,11 +92,11 @@ async fn append<W: SessionWriter>(
 }
 
 /// Own the backend until all accepted submissions finish or a failure blocks the queue.
-async fn drive<W: SessionWriter>(
+async fn drive_session_writer<W: SessionWriter>(
     mut writer: W,
     id: SessionId,
     tail: Arc<AtomicU64>,
-    mut requests: mpsc::Receiver<Submission>,
+    mut requests: mpsc::Receiver<SessionWriteRequest>,
     policy: BodyPolicy,
 ) -> Result<(), StoreError> {
     let mut failed = false;
@@ -160,7 +160,7 @@ pub struct Session {
     /// Reserved read-only handle populated when the engine takes ownership.
     view: crate::SharedMemory,
     /// Only the engine may clone this recorder.
-    queue: Arc<Queue>,
+    write_queue: Arc<SessionWriteQueue>,
     /// Completion of final backend synchronization.
     task: JoinHandle<Result<(), StoreError>>,
     /// Reject concurrent runs and reuse after an abandoned or failed commit.
@@ -246,15 +246,15 @@ impl Session {
         }
         let mut restored = history.replay()?;
         let mut tail = history.through;
-        if let Some(group) = restored.group {
-            let missing = group.missing();
+        if let Some(tool_group) = restored.tool_group {
+            let missing = tool_group.missing();
             if !missing.is_empty() {
                 return Err(StoreError::Pending(missing));
             }
             let marker = EngineEvent {
                 session_id: id.clone(),
-                run_id: group.run,
-                kind: EventKind::ToolGroupCommitted(group.assistant.id),
+                run_id: tool_group.run,
+                kind: EventKind::ToolGroupCommitted(tool_group.assistant.id),
             };
             let repair = RecordBatch::new(
                 id.clone(),
@@ -263,7 +263,7 @@ impl Session {
                 vec![SessionRecord::Execution(marker)],
             )?;
             tail = append(&mut writer, &repair).await?.last;
-            group
+            tool_group
                 .apply(&mut restored.memory)
                 .ok_or_else(|| StoreError::Corrupt(id.clone(), tail.0.get()))?;
         }
@@ -284,12 +284,18 @@ impl Session {
             .map_err(|_| StoreError::Invalid("failed to reserve context"))?;
         let (sender, requests) = mpsc::channel(32);
         let tail = Arc::new(AtomicU64::new(sequence.0.get()));
-        let task = runtime.spawn(drive(writer, id.clone(), tail.clone(), requests, policy));
+        let task = runtime.spawn(drive_session_writer(
+            writer,
+            id.clone(),
+            tail.clone(),
+            requests,
+            policy,
+        ));
         Ok(Self {
             id,
             memory,
             view,
-            queue: Arc::new(Queue { sender, tail }),
+            write_queue: Arc::new(SessionWriteQueue { sender, tail }),
             task,
             running: AtomicBool::new(false),
         })
@@ -312,24 +318,26 @@ impl Session {
 
     /// Update metadata through the same ordered writer.
     pub async fn rename(&self, title: impl Into<String>) -> Result<(), StoreError> {
-        self.queue
+        self.write_queue
             .submit(BatchId::fresh(), vec![SessionRecord::Renamed(title.into())])
             .await?;
         Ok(())
     }
     /// Wait for all earlier submissions without appending another record.
     pub async fn flush(&self) -> Result<(), StoreError> {
-        self.queue.submit(BatchId::fresh(), Vec::new()).await?;
+        self.write_queue
+            .submit(BatchId::fresh(), Vec::new())
+            .await?;
         Ok(())
     }
     /// Drop the final sender and wait for every queued operation and writer close.
     pub async fn close(self) -> Result<(), StoreError> {
-        drop(self.queue);
+        drop(self.write_queue);
         self.task.await.map_err(|_| StoreError::Closed)?
     }
     /// Install the queue through the dynamic event boundary.
     pub(crate) fn recorder(&self) -> Arc<dyn EventRecorder> {
-        self.queue.clone()
+        self.write_queue.clone()
     }
     /// Reserve one top-level run. A dropped future requires explicit reopening.
     pub(crate) fn enter(&self) -> Result<(), StoreError> {

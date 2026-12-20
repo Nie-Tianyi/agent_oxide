@@ -72,8 +72,8 @@ impl Trajectory {
             return Err(StoreError::Invalid("masked archives have no exact context"));
         }
         let replay = self.replay()?;
-        if let Some(group) = replay.group {
-            let missing = group.missing();
+        if let Some(tool_group) = replay.tool_group {
+            let missing = tool_group.missing();
             return Err(if missing.is_empty() {
                 StoreError::RepairRequired
             } else {
@@ -86,7 +86,7 @@ impl Trajectory {
     /// Validate transitions in order. Only a writer may repair a missing group marker.
     pub(super) fn replay(&self) -> Result<Replay, StoreError> {
         let mut memory = Memory::new();
-        let mut group: Option<Group> = None;
+        let mut tool_group: Option<ReplayToolGroup> = None;
         let mut active = None;
         let mut ids = HashSet::new();
         for batch in &self.batches {
@@ -111,7 +111,7 @@ impl Trajectory {
                     SessionRecord::Execution(event) => event,
                 };
                 if let EventKind::RunStarted = event.kind {
-                    if group.is_some() {
+                    if tool_group.is_some() {
                         return Err(corrupt());
                     }
                     active = Some(event.run_id);
@@ -123,7 +123,7 @@ impl Trajectory {
                     return Err(corrupt());
                 }
                 match &event.kind {
-                    EventKind::Input { message, .. } if group.is_none() => {
+                    EventKind::Input { message, .. } if tool_group.is_none() => {
                         if !ids.insert(message.id) {
                             return Err(corrupt());
                         }
@@ -134,19 +134,21 @@ impl Trajectory {
                         usage,
                         reason,
                         ..
-                    } if group.is_none() => {
+                    } if tool_group.is_none() => {
                         if !ids.insert(message.id) {
                             return Err(corrupt());
                         }
                         memory.accept_usage(usage.clone());
                         if *reason == crate::FinishReason::ToolCalls {
-                            group = Some(Group::new(event.run_id, message).ok_or_else(corrupt)?);
+                            tool_group = Some(
+                                ReplayToolGroup::new(event.run_id, message).ok_or_else(corrupt)?,
+                            );
                         } else {
                             memory.push_with_id(message.id, (*message.body).clone());
                         }
                     }
                     EventKind::ToolIntent { request, call_id } => {
-                        let pending = group.as_mut().ok_or_else(corrupt)?;
+                        let pending = tool_group.as_mut().ok_or_else(corrupt)?;
                         if *request != pending.assistant.id
                             || !pending.requested.contains(call_id)
                             || pending.results.contains_key(call_id)
@@ -161,7 +163,7 @@ impl Trajectory {
                         message,
                         ..
                     } => {
-                        let pending = group.as_mut().ok_or_else(corrupt)?;
+                        let pending = tool_group.as_mut().ok_or_else(corrupt)?;
                         let call_id = message.body.tool_call_id.as_ref().ok_or_else(corrupt)?;
                         if *request != pending.assistant.id
                             || !ids.insert(message.id)
@@ -177,13 +179,13 @@ impl Trajectory {
                         }
                     }
                     EventKind::ToolGroupCommitted(request) => {
-                        let pending = group.take().ok_or_else(corrupt)?;
+                        let pending = tool_group.take().ok_or_else(corrupt)?;
                         if *request != pending.assistant.id {
                             return Err(corrupt());
                         }
                         pending.apply(&mut memory).ok_or_else(corrupt)?;
                     }
-                    EventKind::ContextEdited(patch) if group.is_none() => {
+                    EventKind::ContextEdited(patch) if tool_group.is_none() => {
                         memory = memory
                             .replay_patch(patch, &mut ids)
                             .map_err(|_| corrupt())?;
@@ -192,21 +194,23 @@ impl Trajectory {
                         context_len,
                         context_version,
                         ..
-                    } if group.is_none()
+                    } if tool_group.is_none()
                         && *context_len == memory.len()
                         && *context_version == memory.version() => {}
                     EventKind::Auxiliary(_)
                     | EventKind::StepStarted(_)
                     | EventKind::LlmFailed { .. }
-                        if group.is_none() => {}
-                    EventKind::RunCancelled | EventKind::RunFinished { .. } if group.is_none() => {
+                        if tool_group.is_none() => {}
+                    EventKind::RunCancelled | EventKind::RunFinished { .. }
+                        if tool_group.is_none() =>
+                    {
                         active = None
                     }
                     _ => return Err(corrupt()),
                 }
             }
         }
-        Ok(Replay { memory, group })
+        Ok(Replay { memory, tool_group })
     }
 }
 
@@ -215,10 +219,10 @@ pub(super) struct Replay {
     /// Last committed provider context.
     pub memory: Memory,
     /// Tool results awaiting their publication marker.
-    pub group: Option<Group>,
+    pub tool_group: Option<ReplayToolGroup>,
 }
-/// Intermediate bodies keyed by tool ID within the original assistant message.
-pub(super) struct Group {
+/// Tool calls and results held during replay until the group commit is confirmed.
+pub(super) struct ReplayToolGroup {
     /// Owning run.
     pub run: RunId,
     /// Ordered tool requests.
@@ -230,7 +234,7 @@ pub(super) struct Group {
     /// Bodies available for deterministic assembly.
     results: HashMap<String, (MessageId, Message)>,
 }
-impl Group {
+impl ReplayToolGroup {
     /// Open one validated request without publishing its assistant body.
     fn new(run: RunId, message: &RecordedMessage) -> Option<Self> {
         if message.body.role != crate::Role::Assistant {

@@ -14,19 +14,19 @@ use std::{
 /// In-memory session store. Clone to share history within this process.
 /// A new instance starts empty. No session data is written to disk.
 #[derive(Clone, Default)]
-pub struct InRAMStore(Arc<Mutex<Catalog>>);
+pub struct InRAMStore(Arc<Mutex<SessionCatalog>>);
 
 /// Creation order plus direct ID lookup.
 #[derive(Default)]
-struct Catalog {
+struct SessionCatalog {
     /// Stable pagination order.
     order: Vec<SessionId>,
     /// Log and position in the discovery list.
-    logs: HashMap<SessionId, (usize, Arc<Mutex<Log>>)>,
+    logs: HashMap<SessionId, (usize, Arc<Mutex<SessionLog>>)>,
 }
 
 /// One log with indexed idempotency keys and a weak exclusive lease.
-struct Log {
+struct SessionLog {
     /// Latest metadata, updated under the batch lock.
     metadata: SessionMetadata,
     /// Ascending contiguous batches.
@@ -40,7 +40,7 @@ struct Log {
 /// Exclusive writer. Dropping the ownership token also releases an abandoned lease.
 pub struct InRAMWriter {
     /// Shared session log.
-    log: Arc<Mutex<Log>>,
+    session_log: Arc<Mutex<SessionLog>>,
     /// Unique acquisition token.
     owner: Arc<()>,
 }
@@ -58,7 +58,7 @@ impl InRAMStore {
         Self::default()
     }
     /// Resolve an existing log without retaining the catalog lock.
-    fn find(&self, id: SessionId) -> Result<Arc<Mutex<Log>>, StoreError> {
+    fn find_session_log(&self, id: SessionId) -> Result<Arc<Mutex<SessionLog>>, StoreError> {
         lock(&self.0)?
             .logs
             .get(&id)
@@ -71,7 +71,7 @@ impl SessionStore for InRAMStore {
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError> {
         // A token is published under the same lock as the ownership check.
         let owner = Arc::new(());
-        let log = match request {
+        let session_log = match request {
             OpenWriterRequest::CreateNew(first) => {
                 if first.expected_last_sequence() != 0 {
                     return Err(StoreError::Invalid("missing creation record"));
@@ -81,7 +81,7 @@ impl SessionStore for InRAMStore {
                 if catalog.logs.contains_key(&id) {
                     return Err(StoreError::Exists(id));
                 }
-                let log = Arc::new(Mutex::new(Log {
+                let session_log = Arc::new(Mutex::new(SessionLog {
                     metadata: SessionMetadata {
                         id: id.clone(),
                         origin: HistoryOrigin::from_creation(&first),
@@ -94,26 +94,26 @@ impl SessionStore for InRAMStore {
                 }));
                 let position = catalog.order.len();
                 catalog.order.push(id.clone());
-                catalog.logs.insert(id, (position, log.clone()));
-                log
+                catalog.logs.insert(id, (position, session_log.clone()));
+                session_log
             }
             OpenWriterRequest::Resume(id) => {
-                let log = self.find(id.clone())?;
+                let session_log = self.find_session_log(id.clone())?;
                 {
-                    let mut state = lock(&log)?;
+                    let mut state = lock(&session_log)?;
                     if state.owner.upgrade().is_some() {
                         return Err(StoreError::Busy(id));
                     }
                     state.owner = Arc::downgrade(&owner);
                 }
-                log
+                session_log
             }
         };
-        Ok(InRAMWriter { log, owner })
+        Ok(InRAMWriter { session_log, owner })
     }
     async fn metadata(&self, id: SessionId) -> Result<SessionMetadata, StoreError> {
-        let log = self.find(id)?;
-        Ok(lock(&log)?.metadata.clone())
+        let session_log = self.find_session_log(id)?;
+        Ok(lock(&session_log)?.metadata.clone())
     }
     async fn list_sessions(&self, query: SessionQuery) -> Result<SessionPage, StoreError> {
         let catalog = lock(&self.0)?;
@@ -139,8 +139,8 @@ impl SessionStore for InRAMStore {
         Ok(SessionPage { sessions, next })
     }
     async fn read_page(&self, window: ReadWindow) -> Result<RecordPage, StoreError> {
-        let log = self.find(window.session_id)?;
-        let state = lock(&log)?;
+        let session_log = self.find_session_log(window.session_id)?;
+        let state = lock(&session_log)?;
         // Binary search avoids rescanning history on each page.
         let boundary = |sequence: u64| {
             if sequence == 0 {
@@ -166,7 +166,7 @@ impl SessionStore for InRAMStore {
 }
 impl SessionWriter for InRAMWriter {
     async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
-        let mut state = lock(&self.log)?;
+        let mut state = lock(&self.session_log)?;
         if !state.owner.ptr_eq(&Arc::downgrade(&self.owner))
             || &state.metadata.id != batch.session_id()
         {

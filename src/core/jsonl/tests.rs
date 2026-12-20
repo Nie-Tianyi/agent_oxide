@@ -112,7 +112,7 @@ async fn uncertain_writes_reconcile_or_preserve_incomplete_tail() {
         .unwrap()
     };
     let first = rename(1);
-    lock(&writer.slot).unwrap().fault = Some(Fault::LostAck);
+    lock(&writer.session_state).unwrap().fault = Some(Fault::LostAck);
     assert!(matches!(
         writer.append_batch(&first).await,
         Err(StoreError::Uncertain(_))
@@ -132,7 +132,7 @@ async fn uncertain_writes_reconcile_or_preserve_incomplete_tail() {
         Err(StoreError::Uncertain(_))
     ));
     assert_eq!(writer.append_batch(&first).await.unwrap(), first.receipt());
-    lock(&writer.slot).unwrap().fault = Some(Fault::Partial);
+    lock(&writer.session_state).unwrap().fault = Some(Fault::Partial);
     let next = rename(2);
     assert!(matches!(
         writer.append_batch(&next).await,

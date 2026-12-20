@@ -41,8 +41,11 @@ across runs, including when switching away from a session and back.
 Counters live in the shared `ResourceTracker` and are not persisted. Keep the
 same tracker to retain the budget. After draining and retiring a session, call
 `ResourceTracker::finish_session` to forget its counters. Direct users of
-`check` must pair every successful check with `record` or `cancel`. The
-`acquire_slot` guard refunds the reservation automatically unless committed.
+`check` must pair every successful check with `record` or `cancel`.
+`acquire_slot` returns a `QuotaReservation`. For shell calls,
+`acquire_shell_slot` returns a `ShellQuotaReservation` that also holds
+concurrent shell capacity. Dropping either guard before `commit` refunds
+the reserved quota.
 
 ### ShellFilter classification priority
 

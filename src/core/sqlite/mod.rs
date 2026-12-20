@@ -28,13 +28,13 @@ use std::{fs::File, path::Path, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
 /// Synchronous database access never escapes the worker.
-type Job = Box<dyn FnOnce(&mut Database) + Send>;
+type DatabaseJob = Box<dyn FnOnce(&mut Database) + Send>;
 
 /// Shared queue for one file connection.
 #[derive(Clone)]
 pub struct SqliteStore {
     /// Dropping the last sender lets the worker drain and exit.
-    jobs: mpsc::Sender<Job>,
+    job_sender: mpsc::Sender<DatabaseJob>,
 }
 
 impl SqliteStore {
@@ -46,7 +46,7 @@ impl SqliteStore {
         let path = path.as_ref().to_owned();
         let target = path.clone();
         // Bound outstanding closures independently of session recorder queues.
-        let (jobs, mut receiver) = mpsc::channel::<Job>(32);
+        let (job_sender, mut job_receiver) = mpsc::channel::<DatabaseJob>(32);
         let (ready, started) = oneshot::channel();
         std::thread::Builder::new()
             .name("oxide-sqlite".into())
@@ -61,7 +61,7 @@ impl SqliteStore {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(job) = receiver.blocking_recv() {
+                while let Some(job) = job_receiver.blocking_recv() {
                     job(&mut database);
                     if database.retired {
                         break;
@@ -74,7 +74,7 @@ impl SqliteStore {
                 source,
             })?;
         started.await.map_err(|_| StoreError::Closed)??;
-        Ok(Self { jobs })
+        Ok(Self { job_sender })
     }
 
     /// Transfer owned arguments and return the result without blocking Tokio.
@@ -85,7 +85,7 @@ impl SqliteStore {
         work: impl FnOnce(&mut Database) -> DbResult<T> + Send + 'static,
     ) -> Result<T, StoreError> {
         let (reply, result) = oneshot::channel();
-        self.jobs
+        self.job_sender
             .send(Box::new(move |db| {
                 let outcome = work(db).map_err(|error| error.context(operation, &db.path, id));
                 // Cancellation discards only the response, including any unused lease.

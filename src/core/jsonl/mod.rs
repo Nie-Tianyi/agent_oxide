@@ -8,7 +8,7 @@ mod index;
 
 use crate::{events::*, persistence::*};
 use fs2::FileExt;
-use index::Index;
+use index::FrameIndex;
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -174,11 +174,11 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
 
 /// Per-session coordination shared by clones of this store.
 #[derive(Default)]
-struct Slot {
+struct JsonlSessionState {
     /// Weak access allows readers to borrow the writer's locked file.
     writer: Weak<Mutex<File>>,
     /// Offsets up to the last confirmed frame.
-    index: Index,
+    index: FrameIndex,
     /// Idle readers reuse offsets for an unchanged file across pages.
     stamp: Option<(u64, SystemTime)>,
     /// Unacknowledged write, blocking any different request.
@@ -209,7 +209,7 @@ pub struct JsonlStore {
     /// Caller-selected session directory.
     root: PathBuf,
     /// Cloned handles share the same writer coordination map.
-    slots: Arc<Mutex<HashMap<SessionId, Arc<Mutex<Slot>>>>>,
+    sessions: Arc<Mutex<HashMap<SessionId, Arc<Mutex<JsonlSessionState>>>>>,
     /// Admission limit for new frames.
     limit: usize,
 }
@@ -218,7 +218,7 @@ impl JsonlStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            slots: Arc::default(),
+            sessions: Arc::default(),
             limit: MAX_FRAME,
         }
     }
@@ -232,18 +232,18 @@ impl JsonlStore {
         self.root.join(format!("{}.jsonl", id.as_str()))
     }
     /// Release the catalog lock before accessing any session.
-    fn slot(&self, id: &SessionId) -> Result<Arc<Mutex<Slot>>, StoreError> {
-        Ok(lock(&self.slots)?.entry(id.clone()).or_default().clone())
+    fn session_state(&self, id: &SessionId) -> Result<Arc<Mutex<JsonlSessionState>>, StoreError> {
+        Ok(lock(&self.sessions)?.entry(id.clone()).or_default().clone())
     }
     /// Use a live confirmed boundary or coordinate a cold read with other processes.
     fn read<T>(
         &self,
         id: &SessionId,
-        inspect: impl FnOnce(&Index, &mut File, &Path) -> Result<T, StoreError>,
+        inspect: impl FnOnce(&FrameIndex, &mut File, &Path) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let path = self.path(id);
-        let slot = self.slot(id)?;
-        let mut state = lock(&slot)?;
+        let session_state = self.session_state(id)?;
+        let mut state = lock(&session_state)?;
         if let Some(writer) = state.writer.upgrade() {
             let mut file = lock(&writer)?;
             return inspect(&state.index, &mut file, &path);
@@ -255,7 +255,7 @@ impl JsonlStore {
             .ok()
             .map(|modified| (metadata.len(), modified));
         if stamp.is_none() || state.stamp != stamp {
-            state.index = Index::scan(&mut file, &path, id, false)?;
+            state.index = FrameIndex::scan(&mut file, &path, id, false)?;
             state.stamp = stamp;
         }
         inspect(&state.index, &mut file, &path)
@@ -281,8 +281,8 @@ impl SessionStore for JsonlStore {
                 OpenWriterRequest::Resume(id) => id.clone(),
             };
             let path = store.path(&id);
-            let slot = store.slot(&id)?;
-            let mut state = lock(&slot)?;
+            let session_state = store.session_state(&id)?;
+            let mut state = lock(&session_state)?;
             if state.writer.upgrade().is_some() {
                 return Err(match request {
                     OpenWriterRequest::CreateNew(_) => StoreError::Exists(id),
@@ -294,7 +294,7 @@ impl SessionStore for JsonlStore {
                 OpenWriterRequest::Resume(_) => existing(&path, &id, true)?,
             };
             state.stamp = None;
-            state.index = Index::scan(&mut file, &path, &id, true)?;
+            state.index = FrameIndex::scan(&mut file, &path, &id, true)?;
             state.pending = None;
             let file = Arc::new(Mutex::new(file));
             state.writer = Arc::downgrade(&file);
@@ -302,7 +302,7 @@ impl SessionStore for JsonlStore {
             Ok(JsonlWriter {
                 id,
                 path,
-                slot,
+                session_state,
                 file,
                 limit: store.limit,
             })
@@ -386,7 +386,7 @@ pub struct JsonlWriter {
     /// Path for diagnostics.
     path: PathBuf,
     /// Shared confirmed prefix.
-    slot: Arc<Mutex<Slot>>,
+    session_state: Arc<Mutex<JsonlSessionState>>,
     /// Locked file reused for every operation.
     file: Arc<Mutex<File>>,
     /// Maximum encoded bytes.
@@ -404,15 +404,15 @@ impl SessionWriter for JsonlWriter {
         if batch.session_id() != &self.id {
             return Err(StoreError::Invalid("wrong JSONL writer"));
         }
-        let (slot, file, path, limit, batch) = (
-            self.slot.clone(),
+        let (session_state, file, path, limit, batch) = (
+            self.session_state.clone(),
             self.file.clone(),
             self.path.clone(),
             self.limit,
             batch.clone(),
         );
         blocking(move || {
-            let mut state = lock(&slot)?;
+            let mut state = lock(&session_state)?;
             let mut file = lock(&file)?;
             if let Some(receipt) = state.index.duplicate(&mut file, &path, &batch)? {
                 return Ok(receipt);
@@ -480,7 +480,7 @@ impl SessionWriter for JsonlWriter {
     }
     async fn close(self) -> Result<(), StoreError> {
         blocking(move || {
-            let state = lock(&self.slot)?;
+            let state = lock(&self.session_state)?;
             let file = lock(&self.file)?;
             file.sync_all()
                 .map_err(io_error("close sync", &self.path))?;

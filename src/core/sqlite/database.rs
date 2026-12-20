@@ -12,7 +12,7 @@ use std::{
 
 /// Defer path and operation attribution until returning to the queue.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum Failure {
+pub(super) enum DatabaseError {
     /// Preserve contract errors exactly for callers.
     #[error(transparent)]
     Contract(#[from] StoreError),
@@ -24,9 +24,9 @@ pub(super) enum Failure {
     Encode(#[from] serde_json::Error),
 }
 /// Worker-local result before adding diagnostic context.
-pub(super) type DbResult<T> = Result<T, Failure>;
+pub(super) type DbResult<T> = Result<T, DatabaseError>;
 
-impl Failure {
+impl DatabaseError {
     /// Only lock contention permits a retry before commit.
     pub(super) fn context(
         self,
@@ -165,7 +165,7 @@ impl Database {
         // retires the worker so later jobs cannot see an uncommitted transaction.
         let outcome = write_batch(db, batch, create).and_then(|receipt| {
             db.execute("COMMIT").map_err(|error| {
-                StoreError::Uncertain(Box::new(Failure::Sql(error).context(
+                StoreError::Uncertain(Box::new(DatabaseError::Sql(error).context(
                     "commit",
                     &self.path,
                     Some(batch.session_id().clone()),

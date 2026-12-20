@@ -39,7 +39,7 @@ impl<C: LLMClient> Agent<C> {
         const STREAM_CHUNK_TIMEOUT_SECS: u64 = 120;
 
         // ── Inner loop: drain the SSE stream chunk by chunk ──
-        let mut acc = StreamAccumulator::new();
+        let mut completion = CompletionStreamAccumulator::new();
         loop {
             let chunk_result = match tokio::time::timeout(
                 Duration::from_secs(STREAM_CHUNK_TIMEOUT_SECS),
@@ -59,15 +59,15 @@ impl<C: LLMClient> Agent<C> {
             };
             let chunk = chunk_result?;
             if let Some(tx) = events.channel() {
-                emit_chunk_events(tx, &chunk, &mut acc);
+                emit_chunk_events(tx, &chunk, &mut completion);
             } else {
-                acc.ingest(&chunk);
+                completion.ingest(&chunk);
             }
-            report.usage = acc.usage.clone();
-            report.reason = acc.finish_reason.clone();
+            report.usage = completion.usage.clone();
+            report.reason = completion.finish_reason.clone();
         }
         report.stage = FailureStage::Validation;
-        acc.finish()
+        completion.finish()
     }
 }
 
@@ -107,10 +107,10 @@ impl<C: LLMClient> Agent<C> {
 /// # `BTreeMap` ordering
 ///
 /// A [`BTreeMap<u32, _>`] is used instead of [`HashMap`](std::collections::HashMap) so that when we
-/// materialize the tool calls in [`StreamAccumulator::finish`], they are emitted
+/// materialize the tool calls in [`CompletionStreamAccumulator::finish`], they are emitted
 /// in the same order the LLM declared them.  Tool execution order matters:
 /// the LLM may intend `tool[0]` to run before `tool[1]`.
-struct StreamAccumulator {
+struct CompletionStreamAccumulator {
     /// Usage-only chunks do not count as model choices.
     saw_choice: bool,
     /// Accumulated text content (the assistant's "answer" text).
@@ -144,7 +144,7 @@ struct ToolCallAccumulator {
     arguments: String,
 }
 
-impl StreamAccumulator {
+impl CompletionStreamAccumulator {
     /// Start a response without a choice or a terminal reason.
     fn new() -> Self {
         Self {
@@ -227,7 +227,7 @@ impl StreamAccumulator {
     /// Called after [`ingest`](Self::ingest) in the streaming loop.  A tool call is
     /// "announceable" when its name is non-empty and its index has not
     /// yet been announced.  Once announced, an index is tracked in the
-    /// [`announced`](StreamAccumulator::announced) set to prevent duplicates.
+    /// [`announced`](CompletionStreamAccumulator::announced) set to prevent duplicates.
     fn take_announcements(&mut self) -> Vec<(String, String)> {
         let mut announcements = Vec::new();
         for (&idx, tc) in &self.tool_calls {
@@ -262,13 +262,13 @@ impl StreamAccumulator {
         let tool_calls: Vec<ToolCall> = self
             .tool_calls
             .into_values()
-            .map(|acc| ToolCall {
+            .map(|tool_call| ToolCall {
                 index: 0,
-                id: acc.id,
+                id: tool_call.id,
                 kind: ToolCallKind::Function,
                 function: ToolCallFunction {
-                    name: acc.name,
-                    arguments: acc.arguments,
+                    name: tool_call.name,
+                    arguments: tool_call.arguments,
                 },
             })
             .collect();
@@ -308,7 +308,7 @@ impl StreamAccumulator {
 ///   chain-of-thought display (typically rendered in a collapsible section or
 ///   dimmed style in the TUI).
 ///
-/// After emitting events, the chunk is passed to [`StreamAccumulator::ingest`]
+/// After emitting events, the chunk is passed to [`CompletionStreamAccumulator::ingest`]
 /// so the full message can be materialized later.
 ///
 /// # Why two paths?
@@ -319,12 +319,12 @@ impl StreamAccumulator {
 /// when the TUI has gone away), while accumulation is infallible.
 ///
 /// When `tx` is `None` (library mode — no TUI attached), this function is
-/// not called at all; the inner loop calls `acc.ingest()` directly to skip
+/// not called at all; the inner loop calls `completion.ingest()` directly to skip
 /// the event-send overhead.
 fn emit_chunk_events(
     tx: &mpsc::UnboundedSender<AgentEvent>,
     chunk: &StreamChunk,
-    acc: &mut StreamAccumulator,
+    completion: &mut CompletionStreamAccumulator,
 ) {
     for choice in &chunk.choices {
         if let Some(ref c) = choice.delta.content {
@@ -334,12 +334,12 @@ fn emit_chunk_events(
             let _ = tx.send(AgentEvent::ReasoningToken(r.clone()));
         }
     }
-    acc.ingest(chunk);
+    completion.ingest(chunk);
 
     // Emit ToolCallStart for tool calls whose name just became known.
     // This gives the TUI immediate feedback — the tool name appears
     // with a spinner while arguments are still streaming in.
-    for (id, name) in acc.take_announcements() {
+    for (id, name) in completion.take_announcements() {
         let _ = tx.send(AgentEvent::ToolCallStart { id, name });
     }
 }
@@ -354,35 +354,38 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn test_stream_accumulator_text_only() {
-        let mut acc = StreamAccumulator::new();
+    fn completion_without_finish_reason_is_incomplete() {
+        let mut completion = CompletionStreamAccumulator::new();
         let chunk: StreamChunk = serde_json::from_str(
             r#"{"id":"1","object":"c","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}],"usage":null}"#,
         )
         .unwrap();
-        acc.ingest(&chunk);
-        assert!(matches!(acc.finish(), Err(AgentError::IncompleteStream)));
+        completion.ingest(&chunk);
+        assert!(matches!(
+            completion.finish(),
+            Err(AgentError::IncompleteStream)
+        ));
     }
 
     #[test]
-    fn test_stream_accumulator_captures_usage() {
-        let mut acc = StreamAccumulator::new();
+    fn completion_accumulates_trailing_usage() {
+        let mut completion = CompletionStreamAccumulator::new();
 
         // Intermediate chunk — usage is null
         let chunk1: StreamChunk = serde_json::from_str(
             r#"{"id":"1","object":"c","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}],"usage":null}"#,
         )
         .unwrap();
-        acc.ingest(&chunk1);
-        assert!(acc.usage.is_none());
+        completion.ingest(&chunk1);
+        assert!(completion.usage.is_none());
 
         // Final chunk — carries usage alongside finish_reason
         let chunk2: StreamChunk = serde_json::from_str(
             r#"{"id":"1","object":"c","created":1,"model":"m","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":297,"completion_tokens":48,"total_tokens":345}}"#,
         )
         .unwrap();
-        acc.ingest(&chunk2);
-        let usage = acc.usage.as_ref().unwrap();
+        completion.ingest(&chunk2);
+        let usage = completion.usage.as_ref().unwrap();
         assert_eq!(usage.prompt_tokens, 297);
         assert_eq!(usage.completion_tokens, 48);
         assert_eq!(usage.total_tokens, 345);

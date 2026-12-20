@@ -162,7 +162,7 @@ impl NoteTakingAgent {
             &system,
             &prompt,
             None,
-            &agent_oxide::agent_kit::Strategy::Predict { max_retries: 2 },
+            &agent_oxide::agent_kit::GenerationStrategy::Predict { max_retries: 2 },
         )
         .await
     }

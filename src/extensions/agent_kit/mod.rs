@@ -81,7 +81,7 @@ pub mod generation;
 pub use blueprint::AgentBlueprint;
 pub use builder::{AgentAssembler, BuildConfig};
 pub use context::{ContextBlock, ContextBlockHook};
-pub use generation::{GenerationError, Strategy, run_generation};
+pub use generation::{GenerationError, GenerationStrategy, run_generation};
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 //

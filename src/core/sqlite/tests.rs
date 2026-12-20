@@ -207,7 +207,7 @@ async fn cancelled_waiter_preserves_lease_and_exact_retry() -> TestResult {
     // FIFO order makes this independent of thread scheduling and disk latency.
     let (release, gate) = oneshot::channel();
     owner
-        .jobs
+        .job_sender
         .send(Box::new(move |_| {
             let _ = gate.blocking_recv();
         }))

@@ -56,11 +56,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-// ── Strategy attribute ────────────────────────────────────────────────────────
+// ── Generation strategy attribute ────────────────────────────────────────────────────────
 
 /// The execution strategy for a generation method, mirroring
 /// `#[strategy(PredictStrategy())]` / `#[strategy(CodeActStrategy(...))]`.
-enum Strategy {
+enum GenerationStrategy {
     /// Generate one answer without tools.
     Predict {
         /// Additional attempts for malformed outputs.
@@ -75,7 +75,7 @@ enum Strategy {
     },
 }
 
-impl Default for Strategy {
+impl Default for GenerationStrategy {
     fn default() -> Self {
         Self::CodeAct {
             max_iterations: 50,
@@ -136,7 +136,7 @@ impl Parse for StrategyArgs {
 
 impl StrategyArgs {
     /// Apply defaults only for absent settings. Out-of-range integers fail expansion.
-    fn to_strategy(&self) -> syn::Result<Strategy> {
+    fn to_strategy(&self) -> syn::Result<GenerationStrategy> {
         let max_retries = self
             .max_retries
             .as_ref()
@@ -144,8 +144,8 @@ impl StrategyArgs {
             .transpose()?
             .unwrap_or(2);
         match self.kind.to_string().as_str() {
-            "predict" => Ok(Strategy::Predict { max_retries }),
-            "code_act" => Ok(Strategy::CodeAct {
+            "predict" => Ok(GenerationStrategy::Predict { max_retries }),
+            "code_act" => Ok(GenerationStrategy::CodeAct {
                 max_iterations: self
                     .max_iterations
                     .as_ref()
@@ -163,7 +163,7 @@ impl StrategyArgs {
 }
 
 /// Return the sole method strategy or use the default if none was specified.
-fn parse_strategy(attrs: &[Attribute]) -> syn::Result<Strategy> {
+fn parse_strategy(attrs: &[Attribute]) -> syn::Result<GenerationStrategy> {
     let mut result = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("strategy")) {
         if result.is_some() {
@@ -326,20 +326,20 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
     }
     let prompt_lit = LitStr::new(&prompt, name.span());
 
-    // Strategy → generated expression + whether tools are available.
+    // GenerationStrategy → generated expression + whether tools are available.
     let (strategy_expr, use_tools) = match &strategy {
-        Strategy::Predict { max_retries } => (
+        GenerationStrategy::Predict { max_retries } => (
             quote! {
-                ::agent_oxide::agent_kit::Strategy::Predict { max_retries: #max_retries }
+                ::agent_oxide::agent_kit::GenerationStrategy::Predict { max_retries: #max_retries }
             },
             false,
         ),
-        Strategy::CodeAct {
+        GenerationStrategy::CodeAct {
             max_iterations,
             max_retries,
         } => (
             quote! {
-                ::agent_oxide::agent_kit::Strategy::CodeAct {
+                ::agent_oxide::agent_kit::GenerationStrategy::CodeAct {
                     max_iterations: #max_iterations,
                     max_retries: #max_retries,
                 }

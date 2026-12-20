@@ -126,14 +126,14 @@ impl ShellRunner {
 
         // Start the bounded pipe readers before waiting, so the pipes
         // never fill and block the child.
-        let capture = Capture::start(&mut child, self.config.max_output_bytes);
+        let output_capture = ProcessOutputCapture::start(&mut child, self.config.max_output_bytes);
         let watchdog = Watchdog::spawn_tree(pid, timeout);
 
         // Poll until the child exits, the watchdog kills it, or the
         // output budget overflows (kill early — no point waiting for
         // the timeout while gigabytes stream in).
         let exit_status = loop {
-            if capture.truncated() {
+            if output_capture.truncated() {
                 tracing::warn!(pid, "Output budget exceeded — killing process tree");
                 watchdog::kill_tree(pid);
                 break child.wait().map_err(ShellRunnerError::Io)?;
@@ -158,8 +158,8 @@ impl ShellRunner {
         let timed_out = watchdog.fired();
         watchdog.disarm();
 
-        let truncated = capture.truncated();
-        let (stdout_bytes, stderr_bytes) = capture.finish(pid);
+        let truncated = output_capture.truncated();
+        let (stdout_bytes, stderr_bytes) = output_capture.finish(pid);
 
         let stdout = truncate_output(&decode_stdout(&stdout_bytes), self.config.max_output_bytes);
         let stderr = truncate_output(
@@ -240,12 +240,12 @@ impl ShellRunner {
 /// while a shared [`AtomicUsize`] enforces a single output budget across
 /// both streams.  Crossing the budget sets `truncated` and stops the
 /// reader — the runner reacts by killing the process tree.
-struct Capture {
+struct ProcessOutputCapture {
     rx: std::sync::mpsc::Receiver<(bool, Vec<u8>)>,
     truncated: Arc<AtomicBool>,
 }
 
-impl Capture {
+impl ProcessOutputCapture {
     fn start(child: &mut Child, max_output_bytes: usize) -> Self {
         let remaining = Arc::new(AtomicUsize::new(max_output_bytes + CAPTURE_SLACK));
         let truncated = Arc::new(AtomicBool::new(false));

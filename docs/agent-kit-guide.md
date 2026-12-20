@@ -6,7 +6,7 @@ paradigm in Agent Oxide. The paradigm is provided by two new crates:
 | Component | Location | Role |
 |-----------|----------|------|
 | **`agent-oxide-macros`** | `agent_oxide-macros/` | Proc-macros (compile time): `#[derive(Agent)]` + `#[agent_impl]`, generating all the boilerplate |
-| **`agent_oxide::agent_kit`** | `src/extensions/agent_kit/` | Runtime: `AgentBlueprint` trait, `run_generation`, `Strategy`, `ContextBlockHook`, `AgentAssembler` |
+| **`agent_oxide::agent_kit`** | `src/extensions/agent_kit/` | Runtime: `AgentBlueprint` trait, `run_generation`, `GenerationStrategy`, `ContextBlockHook`, `AgentAssembler` |
 
 Design principle: **zero changes to the core engine**. The macro expansion
 compiles down to existing `Tool` trait, `ToolRegistry`, `agent_oxide::engine::Agent`, and
@@ -169,7 +169,7 @@ than `&self` are rejected.
 | `#[strategy(code_act, max_iterations = 15)]` | Cap the loop iterations | — |
 | `#[strategy(code_act, max_iterations = 10, max_retries = 3)]` | Configure both | — |
 
-Maps to the runtime [`Strategy`](../src/extensions/agent_kit/generation.rs#L38-L59) enum.
+Maps to the runtime [`GenerationStrategy`](../src/extensions/agent_kit/generation.rs#L38-L59) enum.
 
 ### 2.6 Structured output
 
@@ -338,7 +338,7 @@ let sentiment: Sentiment = agent_oxide::agent_kit::run_generation::<_, Sentiment
     &system,
     &prompt,
     None,                                     // no tools
-    &agent_oxide::agent_kit::Strategy::Predict { max_retries: 2 },
+    &agent_oxide::agent_kit::GenerationStrategy::Predict { max_retries: 2 },
 ).await?;
 
 // CodeAct strategy with tools.
@@ -347,7 +347,7 @@ agent_oxide::agent_kit::AgentBlueprint::blueprint_register_tools(&agent, &mut re
 let out: String = agent_oxide::agent_kit::run_generation::<_, String>(
     agent.agent_client(), &agent.agent_model(), &system, &prompt,
     Some(&reg),
-    &agent_oxide::agent_kit::Strategy::CodeAct { max_iterations: 10, max_retries: 2 },
+    &agent_oxide::agent_kit::GenerationStrategy::CodeAct { max_iterations: 10, max_retries: 2 },
 ).await?;
 ```
 

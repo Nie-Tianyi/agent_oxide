@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- Replace `agent_kit::Strategy` with `agent_kit::GenerationStrategy`.
+  Update the macros crate alongside the framework. The `#[strategy(...)]`
+  attribute keeps its existing syntax.
+- In `sandbox::resource_tracker`, replace `OperationSlot` with
+  `QuotaReservation` and `ShellSlot` with `ShellQuotaReservation`.
+  The `acquire_slot` and `acquire_shell_slot` methods keep their names.
+
 - Intervention options are now `InterventionOption::Choice` or `TextInput`.
   Render `option.label()` and request text only for `TextInput`.
 

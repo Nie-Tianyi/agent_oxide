@@ -45,8 +45,8 @@ pub enum UserCommandError {
     Hint(#[from] ContextError),
 }
 
-/// A single state transition reserves the writer and binds hints to its session.
-enum State {
+/// Run ownership shared by agent handles. Entering Running binds hints to the session.
+enum AgentRunState {
     /// No invocation owns the agent.
     Idle,
     /// The current run accepts hints and approvals.
@@ -57,7 +57,7 @@ enum State {
 
 /// Mailbox and shared completion receipt for all external handle clones.
 #[derive(Clone)]
-pub(super) struct Worker {
+pub(super) struct AgentWorkerHandle {
     /// Take the only sender on shutdown so every clone rejects later submissions.
     pub(super) input: Arc<Mutex<Option<mpsc::UnboundedSender<UserCommand>>>>,
     /// Published after the writer has closed, including shutdown failures.
@@ -72,11 +72,11 @@ pub type UserCommandSender = AgentHandle;
 #[derive(Clone)]
 pub struct AgentHandle {
     /// Only spawned handles schedule new turns.
-    pub(super) worker: Option<Worker>,
+    pub(super) worker_handle: Option<AgentWorkerHandle>,
     /// Read-only view shared with the agent.
     memory: SharedMemory,
     /// Wake asynchronous waits and serialize run transitions.
-    state: watch::Sender<State>,
+    run_state: watch::Sender<AgentRunState>,
     /// Shared queue drained before preparing the next request.
     hints: PendingHints,
     /// The same router used by the application's hooks and tools.
@@ -91,9 +91,9 @@ impl AgentHandle {
         router: Arc<ResponseRouter>,
     ) -> Self {
         Self {
-            worker: None,
+            worker_handle: None,
             memory,
-            state: watch::channel(State::Idle).0,
+            run_state: watch::channel(AgentRunState::Idle).0,
             hints,
             router,
         }
@@ -108,9 +108,12 @@ impl AgentHandle {
     /// A reply can block briefly on a rendezvous channel. A successful enqueue
     /// does not imply completion. Direct handles only accept input during a run.
     pub fn send(&self, command: UserCommand) -> Result<(), UserCommandError> {
-        if let Some(worker) = &self.worker {
+        if let Some(worker_handle) = &self.worker_handle {
             // Linearize submissions with shutdown, releasing the lock before routing a reply.
-            let mut input = worker.input.lock().map_err(|_| UserCommandError::Closed)?;
+            let mut input = worker_handle
+                .input
+                .lock()
+                .map_err(|_| UserCommandError::Closed)?;
             let sender = input
                 .as_ref()
                 .filter(|tx| !tx.is_closed())
@@ -132,8 +135,8 @@ impl AgentHandle {
             }
             UserCommand::Run(text) => {
                 // Keep the session stable through the short synchronous enqueue.
-                let state = self.state.borrow();
-                let State::Running(session) = &*state else {
+                let run_state = self.run_state.borrow();
+                let AgentRunState::Running(session) = &*run_state else {
                     return Err(UserCommandError::Inactive);
                 };
                 self.hints.push(session, text)?;
@@ -142,7 +145,7 @@ impl AgentHandle {
                 request_id,
                 response,
             } => {
-                if !matches!(*self.state.borrow(), State::Running(_)) {
+                if !matches!(*self.run_state.borrow(), AgentRunState::Running(_)) {
                     return Err(UserCommandError::Inactive);
                 }
                 // Release the state guard before a potentially blocking send.
@@ -157,11 +160,11 @@ impl AgentHandle {
     /// Request shutdown and await the same close result from any handle clone.
     /// Dropping this future does not interrupt shutdown once requested.
     pub async fn shutdown(&self) -> Result<(), super::AgentError> {
-        let worker = self
-            .worker
+        let worker_handle = self
+            .worker_handle
             .as_ref()
             .ok_or_else(|| super::AgentError::Worker("direct agents use Agent::close".into()))?;
-        let mut finished = worker.finished.clone();
+        let mut finished = worker_handle.finished.clone();
         // The mailbox may already be closed by an earlier shutdown or a fatal run.
         let _ = self.send(UserCommand::Shutdown);
         let receipt = finished.wait_for(Option::is_some).await.map_err(|_| {
@@ -181,25 +184,25 @@ impl AgentHandle {
 
     /// Stop the current invocation once, releasing any pending approvals.
     pub(super) fn cancel(&self) {
-        self.state.send_if_modified(|state| {
-            if !matches!(state, State::Running(_)) {
+        self.run_state.send_if_modified(|run_state| {
+            if !matches!(run_state, AgentRunState::Running(_)) {
                 return false;
             }
             // Prevent a late registration from blocking after the signal.
             self.router.suspend();
-            *state = State::Cancelling;
+            *run_state = AgentRunState::Cancelling;
             true
         });
     }
     /// Reserve exclusive run ownership. Dropping the guard resets command state
     /// even when the run future is abandoned. Session recovery is independent.
     pub(super) fn begin(&self, session: &SessionId) -> Option<ActiveRun<'_>> {
-        self.state
-            .send_if_modified(|state| {
-                if !matches!(state, State::Idle) {
+        self.run_state
+            .send_if_modified(|run_state| {
+                if !matches!(run_state, AgentRunState::Idle) {
                     return false;
                 }
-                *state = State::Running(session.clone());
+                *run_state = AgentRunState::Running(session.clone());
                 true
             })
             .then(|| ActiveRun(self))
@@ -207,15 +210,15 @@ impl AgentHandle {
 
     /// Check the current invocation without retaining a watch guard.
     pub(super) fn stopping(&self) -> bool {
-        matches!(*self.state.borrow(), State::Cancelling)
+        matches!(*self.run_state.borrow(), AgentRunState::Cancelling)
     }
 
     /// Wake immediately on cancellation, including a signal sent before subscription.
     pub(super) async fn cancelled(&self) {
-        let mut state = self.state.subscribe();
+        let mut run_state = self.run_state.subscribe();
         // This sender remains alive throughout the wait.
-        let _ = state
-            .wait_for(|state| matches!(state, State::Cancelling))
+        let _ = run_state
+            .wait_for(|run_state| matches!(run_state, AgentRunState::Cancelling))
             .await;
     }
 }
@@ -225,11 +228,11 @@ pub(super) struct ActiveRun<'a>(&'a AgentHandle);
 
 impl Drop for ActiveRun<'_> {
     fn drop(&mut self) {
-        self.0.state.send_modify(|state| {
-            if matches!(state, State::Cancelling) {
+        self.0.run_state.send_modify(|run_state| {
+            if matches!(run_state, AgentRunState::Cancelling) {
                 self.0.router.resume();
             }
-            *state = State::Idle;
+            *run_state = AgentRunState::Idle;
         });
     }
 }

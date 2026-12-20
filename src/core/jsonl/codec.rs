@@ -41,13 +41,13 @@ struct Version {
 }
 
 /// Bounded encoder. Stop serialization as soon as a frame cannot fit.
-struct Buffer {
+struct BoundedWriteBuffer {
     /// In-progress payload.
     bytes: Vec<u8>,
     /// Upper bound before adding the envelope.
     limit: usize,
 }
-impl Write for Buffer {
+impl Write for BoundedWriteBuffer {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if input.len() > self.limit - self.bytes.len() {
             return Err(io::Error::other("frame limit exceeded"));
@@ -74,17 +74,17 @@ pub(super) fn encode(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>, Store
         session: batch.session_id().clone(),
         limit,
     };
-    let mut buffer = Buffer {
+    let mut payload_buffer = BoundedWriteBuffer {
         bytes: Vec::new(),
         limit,
     };
-    serde_json::to_writer(&mut buffer, &payload).map_err(|_| too_large())?;
-    let checksum = crc32fast::hash(&buffer.bytes);
+    serde_json::to_writer(&mut payload_buffer, &payload).map_err(|_| too_large())?;
+    let checksum = crc32fast::hash(&payload_buffer.bytes);
     let mut line = format!(r#"{{"crc32":{checksum},"batch":"#).into_bytes();
-    if line.len() + buffer.bytes.len() + 2 > limit {
+    if line.len() + payload_buffer.bytes.len() + 2 > limit {
         return Err(too_large());
     }
-    line.extend_from_slice(&buffer.bytes);
+    line.extend_from_slice(&payload_buffer.bytes);
     line.extend_from_slice(b"}\n");
     Ok(line)
 }

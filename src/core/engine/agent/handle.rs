@@ -4,23 +4,23 @@
 
 use super::EventSender;
 use super::{Agent, AgentError, AgentEvent};
-use crate::engine::{AgentHandle, UserCommand, commands::Worker};
+use crate::engine::{AgentHandle, UserCommand, commands::AgentWorkerHandle};
 use crate::provider::LLMClient;
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
 };
 
-/// A barrier that must take effect before the next submitted message.
-enum Boundary {
-    /// The turn finished without a pending barrier.
-    Next,
+/// Action the worker takes once the current run has drained.
+enum PostRunAction {
+    /// Check for another prompt before waiting for a command.
+    Continue,
     /// Clear messages and discard pending prompts at the idle boundary.
-    Clear,
+    ClearContext,
     /// Stop after draining a turn whose input queue failed.
-    Failed(AgentError),
+    Abort(AgentError),
     /// Stop accepting commands and close storage.
-    Close,
+    Shutdown,
 }
 
 impl<C: LLMClient + 'static> Agent<C> {
@@ -57,12 +57,12 @@ impl<C: LLMClient + 'static> Agent<C> {
         let (input, commands) = mpsc::unbounded_channel();
         let (finish, finished) = watch::channel(None);
         let mut handle = self.commands();
-        handle.worker = Some(Worker {
+        handle.worker_handle = Some(AgentWorkerHandle {
             input: std::sync::Arc::new(std::sync::Mutex::new(Some(input))),
             finished,
         });
         runtime.spawn(async move {
-            let result = self.drive(commands, events).await;
+            let result = self.drive_conversation(commands, events).await;
             finish.send_replace(Some(result.map_err(|error| error.to_string())));
         });
         Ok(handle)
@@ -70,7 +70,7 @@ impl<C: LLMClient + 'static> Agent<C> {
 
     /// Serialize idle operations. A prompt left over after a final reply starts
     /// the next turn without asking the user to submit it again.
-    async fn drive(
+    async fn drive_conversation(
         mut self,
         mut commands: mpsc::UnboundedReceiver<UserCommand>,
         events: mpsc::UnboundedSender<AgentEvent>,
@@ -105,7 +105,7 @@ impl<C: LLMClient + 'static> Agent<C> {
                 let result = runtime.block_on(self.run_reserved(&input, output));
                 (self, result)
             });
-            let mut boundary = Boundary::Next;
+            let mut post_run_action = PostRunAction::Continue;
             let result = loop {
                 let command = tokio::select! {
                     biased;
@@ -117,20 +117,20 @@ impl<C: LLMClient + 'static> Agent<C> {
                         // A cancelling turn still owns the agent until tools finish.
                         if let Err(error) = control.enqueue(&session, prompt) {
                             control.cancel();
-                            boundary = Boundary::Failed(error.into());
+                            post_run_action = PostRunAction::Abort(error.into());
                             break task.await;
                         }
                     }
                     Some(UserCommand::CancelGeneration) => control.cancel(),
                     Some(UserCommand::ClearContext) => {
                         control.cancel();
-                        boundary = Boundary::Clear;
+                        post_run_action = PostRunAction::ClearContext;
                         break task.await;
                     }
                     Some(UserCommand::Shutdown) | None => {
                         commands.close();
                         control.cancel();
-                        boundary = Boundary::Close;
+                        post_run_action = PostRunAction::Shutdown;
                         break task.await;
                     }
                     // Replies are dispatched synchronously by AgentHandle::send.
@@ -156,14 +156,14 @@ impl<C: LLMClient + 'static> Agent<C> {
                 self.close().await?;
                 return Err(error);
             }
-            match boundary {
-                Boundary::Close => break,
-                Boundary::Failed(error) => {
+            match post_run_action {
+                PostRunAction::Shutdown => break,
+                PostRunAction::Abort(error) => {
                     self.close().await?;
                     return Err(error);
                 }
-                Boundary::Clear => self.clear_context().await?,
-                Boundary::Next => next = self.ctx.pending_hints.next_prompt(&session)?,
+                PostRunAction::ClearContext => self.clear_context().await?,
+                PostRunAction::Continue => next = self.ctx.pending_hints.next_prompt(&session)?,
             }
         }
         self.close().await

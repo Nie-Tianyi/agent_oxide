@@ -339,63 +339,62 @@ impl<C: LLMClient> Agent<C> {
     async fn finish_run(
         &self,
         run_id: RunId,
-        result: Result<String, AgentError>,
+        mut result: Result<String, AgentError>,
         events: &EventSender,
     ) -> Result<String, AgentError> {
-        let mut result = result;
-        // Hooks observe the execution outcome before any terminal storage error.
-        if !self.ctx.hooks.is_empty() {
-            let outcome = match &result {
-                Ok(answer) => RunOutcome::Success {
-                    answer: answer.clone(),
-                },
-                Err(AgentError::Cancelled) => RunOutcome::Cancelled,
-                Err(error) => RunOutcome::Error {
-                    error: error.to_string(),
-                },
-            };
-            for registration in &self.ctx.hooks {
-                let mut context = registration.context(&self.ctx.llm);
-                registration
-                    .hook
-                    .on_run_finish(
-                        self.session_id().as_str(),
-                        &outcome,
-                        &self.ctx.memory,
-                        &mut context,
-                    )
-                    .await;
-                if !matches!(result, Err(AgentError::Record(_)))
-                    && let Err(error) = self.publish_auxiliary(run_id, context.calls).await
-                {
-                    result = Err(error);
-                }
-            }
-        }
-        // Never submit a second batch after an uncertain or failed commit.
-        let confirmed =
-            if !self.ctx.delivery.enabled() || matches!(result, Err(AgentError::Record(_))) {
-                result
-            } else {
-                self.ctx
-                    .delivery
-                    .publish(
-                        self.session_id(),
-                        run_id,
-                        if matches!(result, Err(AgentError::Cancelled)) {
-                            EventKind::RunCancelled
-                        } else {
-                            EventKind::RunFinished {
-                                succeeded: result.is_ok(),
-                            }
-                        },
-                    )
-                    .await
-                    .map_err(AgentError::from)
-                    .and(result)
-            };
+        self.notify_finish_hooks(run_id, &mut result).await;
+        let confirmed = self.confirm_run_result(run_id, result).await;
         events.finish(confirmed.as_deref());
         confirmed
+    }
+
+    /// Give every hook the original outcome. A recording failure replaces the
+    /// caller's result and stops further writes, but remaining hooks still run.
+    async fn notify_finish_hooks(&self, run_id: RunId, result: &mut Result<String, AgentError>) {
+        if self.ctx.hooks.is_empty() {
+            return;
+        }
+        let outcome = RunOutcome::from_result(result);
+        for registration in &self.ctx.hooks {
+            let mut context = registration.context(&self.ctx.llm);
+            registration
+                .hook
+                .on_run_finish(
+                    self.session_id().as_str(),
+                    &outcome,
+                    &self.ctx.memory,
+                    &mut context,
+                )
+                .await;
+            if !matches!(result, Err(AgentError::Record(_)))
+                && let Err(error) = self.publish_auxiliary(run_id, context.calls).await
+            {
+                *result = Err(error);
+            }
+        }
+    }
+
+    /// Publish the terminal event unless a prior commit failed. If confirmation
+    /// fails, propagate that error so the session cannot be reused.
+    async fn confirm_run_result(
+        &self,
+        run_id: RunId,
+        result: Result<String, AgentError>,
+    ) -> Result<String, AgentError> {
+        if !self.ctx.delivery.enabled() || matches!(result, Err(AgentError::Record(_))) {
+            return result;
+        }
+        let event = match &result {
+            Err(AgentError::Cancelled) => EventKind::RunCancelled,
+            _ => EventKind::RunFinished {
+                succeeded: result.is_ok(),
+            },
+        };
+        self.ctx
+            .delivery
+            .publish(self.session_id(), run_id, event)
+            .await?;
+        result
     }
 
     /// Drive the ReAct loop shared by streaming and non-streaming runs.

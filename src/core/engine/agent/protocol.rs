@@ -161,6 +161,21 @@ pub enum RunOutcome {
     Cancelled,
 }
 
+impl RunOutcome {
+    /// Snapshot the execution result before any finish hook can encounter a recording error.
+    pub(super) fn from_result(result: &Result<String, AgentError>) -> Self {
+        match result {
+            Ok(answer) => Self::Success {
+                answer: answer.clone(),
+            },
+            Err(AgentError::Cancelled) => Self::Cancelled,
+            Err(error) => Self::Error {
+                error: error.to_string(),
+            },
+        }
+    }
+}
+
 // ── AgentEvent ────────────────────────────────────────────────────────────────
 
 /// Streaming events produced during an agent run.

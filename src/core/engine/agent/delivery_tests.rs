@@ -185,6 +185,71 @@ async fn runs_share_session_and_confirm_before_ordered_observers() {
     }
 }
 
+/// Fail the first finish-hook write. Both hooks still see success and run their
+/// model calls, but neither the second measurement nor a terminal write follows.
+#[tokio::test]
+async fn finish_record_error_preserves_hook_outcome_and_stops_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    /// Each instance consumes one response from the two-step scripted client.
+    struct Finish;
+    #[crate::async_trait]
+    impl AgentHook for Finish {
+        async fn on_run_finish(
+            &self,
+            _: &str,
+            outcome: &crate::engine::RunOutcome,
+            _: &SharedMemory,
+            ctx: &mut crate::HookContext<'_>,
+        ) {
+            assert!(
+                matches!(outcome, crate::engine::RunOutcome::Success { answer } if answer == "ok")
+            );
+            assert!(
+                ctx.generate(crate::provider::CompletionRequest::new("small", Vec::new()))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    let log = Log::default();
+    // Non-streaming calls return a single response per hook.
+    let model = ScriptedStreamClient::new([
+        vec![Ok(super::test_support::usage_only())],
+        vec![Ok(super::test_support::usage_only())],
+    ]);
+    let agent = Agent::builder(model, "main")
+        .hook(Finish)
+        .hook(Finish)
+        .recorder(Arc::new(Writer {
+            log: log.clone(),
+            fail_at: 1,
+        }))
+        .build()?;
+    let result = agent
+        .finish_run(
+            crate::events::RunId::fresh(),
+            Ok("ok".into()),
+            &super::EventSender::default(),
+        )
+        .await;
+    assert!(matches!(result, Err(AgentError::Record(_))));
+    assert_eq!(
+        agent
+            .ctx
+            .llm
+            .requests
+            .lock()
+            .map_err(|_| "requests poisoned")?
+            .len(),
+        2
+    );
+    let attempts = log.lock().map_err(|_| "log poisoned")?;
+    assert_eq!(attempts.len(), 1);
+    assert!(matches!(attempts[0].1.kind, EventKind::Auxiliary(_)));
+    Ok(())
+}
+
 /// Inject errors at start, step and terminal commit using the advanced builder.
 #[tokio::test]
 async fn failed_commit_stops_delivery_and_sends_one_failure_before_done() {

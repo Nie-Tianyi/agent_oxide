@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.10.0] - 2026-12-21
 
+We extensively refactored the memory and persistence modules to prepare for future agent evaluations.
+
 See the [0.9 to 0.10 migration guide](docs/migration-guide-0.9.0-to-0.10.0.md)
 for saved session compatibility, hook signatures and tool outcomes.
 

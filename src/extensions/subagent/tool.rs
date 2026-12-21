@@ -44,6 +44,8 @@ pub struct SubagentTool<C: LLMClient + Clone + 'static> {
     config: SubagentConfig,
     subagent_tools: Arc<ToolRegistry>,
     parent_memory: SharedMemory,
+    /// Construct fresh policy hooks for each independent child invocation.
+    child_hooks: Arc<dyn Fn() -> Vec<Box<dyn crate::AgentHook>> + Send + Sync>,
     /// Tool name — the definition name the parent LLM calls.
     tool_name: String,
     /// Tool description — the routing signal the parent LLM sees when
@@ -113,9 +115,21 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
             config,
             subagent_tools,
             parent_memory,
+            child_hooks: Arc::new(Vec::new),
             tool_name,
             tool_description,
         }
+    }
+
+    /// Install a factory for child approval, quota and audit hooks. Parent
+    /// hooks are not copied. Only allow tools safe under the chosen policy.
+    /// Interactive approval requests return Disconnected in a child.
+    pub fn with_child_hooks(
+        mut self,
+        factory: impl Fn() -> Vec<Box<dyn crate::AgentHook>> + Send + Sync + 'static,
+    ) -> Self {
+        self.child_hooks = Arc::new(factory);
+        self
     }
 }
 
@@ -161,6 +175,7 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
         let child_metrics = Arc::new(RunMetrics::new());
         let run = SubagentRun {
             child_metrics: child_metrics.clone(),
+            hooks: (self.child_hooks)(),
             description: args.description,
             prompt: args.prompt,
             progress_tx,
@@ -186,24 +201,30 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
 
 /// Inputs and per-run state for one invocation of a subagent.
 struct SubagentRun {
+    /// Per-invocation policy hooks registered before the first request.
+    hooks: Vec<Box<dyn crate::AgentHook>>,
     /// Isolated counters remain readable after cancellation.
     child_metrics: Arc<RunMetrics>,
     /// User-visible task label.
     description: String,
+    /// The task sent to the child as user input.
     prompt: String,
+    /// Reports activity and one terminal result to the parent tool.
     progress_tx: mpsc::UnboundedSender<Progress>,
 }
 
+/// Run a child with separate hooks, router and metrics. Forward progress,
+/// disconnect unsupported approvals and abort the child on its own timeout.
 async fn run_subagent<C: LLMClient + 'static>(
     llm: C,
     config: SubagentConfig,
     subagent_tools: Arc<ToolRegistry>,
     parent_memory: SharedMemory,
-
     run: SubagentRun,
 ) {
     let SubagentRun {
         child_metrics,
+        hooks,
         description,
         prompt,
         progress_tx,
@@ -214,7 +235,10 @@ async fn run_subagent<C: LLMClient + 'static>(
     let memory = build_subagent_memory(&config, &parent_memory);
 
     // Child events never enter the parent context. Return only a bounded summary.
-    let ctx = EngineContext::builder(llm, memory.clone(), subagent_tools, &config.model)
+    let router = Arc::new(crate::ResponseRouter::new());
+    let ctx = EngineContext::builder(llm, memory, subagent_tools, &config.model)
+        .response_router(router.clone())
+        .hooks(hooks)
         .max_steps(config.max_steps)
         .max_retries(config.max_retries)
         .streaming(config.streaming)
@@ -254,7 +278,7 @@ async fn run_subagent<C: LLMClient + 'static>(
         tokio::select! {
             event = sub_rx.recv() => {
                 match event {
-                    Some(evt) => forward_event_to_progress(evt, &progress_tx),
+                    Some(evt) => forward_event_to_progress(evt, &progress_tx, &router),
                     None => {
                         // Channel closed — agent task finished or panicked.
                         break agent_handle.await;
@@ -302,6 +326,8 @@ async fn run_subagent<C: LLMClient + 'static>(
 
 // ── Memory builder ───────────────────────────────────────────────────────────
 
+/// Copy the largest complete suffix within the configured limit. A poisoned
+/// parent is reported through tracing and yields only the child system prompt.
 fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) -> SharedMemory {
     let mut memory = Memory::new();
 
@@ -315,17 +341,25 @@ fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) 
     {
         // Walk backwards to find the requested suffix, copying only inherited bodies.
         match parent_memory.with_read(|parent| {
-            parent
-                .messages()
+            let messages = parent.messages();
+            let start = messages
                 .iter()
+                .enumerate()
                 .rev()
-                .filter(|msg| msg.role != Role::System)
-                .take(n)
+                .filter(|(_, message)| message.role != Role::System)
+                .nth(n - 1)
+                .map_or(0, |(index, _)| index);
+            // A cut inside a group loses its assistant. Drop its remaining
+            // results rather than exposing older history beyond the limit.
+            messages[start..]
+                .iter()
+                .filter(|message| message.role != Role::System)
+                .skip_while(|message| message.role == Role::Tool)
                 .cloned()
                 .collect::<Vec<_>>()
         }) {
             Ok(recent) => {
-                for message in recent.into_iter().rev() {
+                for message in recent {
                     memory.push(message);
                 }
             }
@@ -353,6 +387,7 @@ fn progress_line(status: &str, subject: &str, detail: &str) -> Progress {
 fn forward_event_to_progress(
     event: crate::engine::AgentEvent,
     tx: &mpsc::UnboundedSender<Progress>,
+    router: &crate::ResponseRouter,
 ) {
     use crate::engine::AgentEvent;
 
@@ -383,8 +418,13 @@ fn forward_event_to_progress(
         | AgentEvent::RunFailed { .. }
         | AgentEvent::Cancelled
         | AgentEvent::Done
-        | AgentEvent::RunStarted { .. }
-        | AgentEvent::InterventionRequired(_) => return,
+        | AgentEvent::RunStarted { .. } => return,
+        AgentEvent::InterventionRequired(request) => {
+            // Progress has no reply channel. Disconnect the waiting tool now
+            // instead of leaving it blocked until the entire child times out.
+            router.unregister(&request.request_id);
+            return;
+        }
     };
     let _ = tx.send(progress);
 }
@@ -518,6 +558,64 @@ mod tests {
         ) -> Result<ProgressStream, ToolError> {
             Ok(ProgressStream::done("ok".into()))
         }
+    }
+
+    /// Every possible cut through two tool results must preserve the hard cap.
+    #[test]
+    fn inherited_history_never_starts_with_orphan_results() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let calls = serde_json::from_value(serde_json::json!([
+            {"id":"a","function":{"name":"one","arguments":"{}"}},
+            {"id":"b","function":{"name":"two","arguments":"{}"}}
+        ]))?;
+        let parent: SharedMemory = Memory::from(vec![
+            Message::assistant_with_tools("", calls),
+            Message::tool_result("a", "one"),
+            Message::tool_result("b", "two"),
+            Message::new(Role::User, "tail"),
+        ])
+        .into();
+        for (limit, retained) in [0, 1, 1, 1, 4].into_iter().enumerate() {
+            let config = SubagentConfig {
+                inherit_context_messages: Some(limit),
+                ..Default::default()
+            };
+            let child = build_subagent_memory(&config, &parent).read()?;
+            assert_eq!(child.len(), retained + 1);
+            crate::memory::validate_pairs(child.messages())?;
+        }
+        Ok(())
+    }
+
+    /// A child approval without a return path must fail before its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn unsupported_intervention_disconnects_without_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let router = Arc::new(crate::ResponseRouter::new());
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        let (progress, _receiver) = mpsc::unbounded_channel();
+        let context = ToolContext::new(router.clone(), Some(events));
+        let started = tokio::time::Instant::now();
+        let (reply, forwarded) = tokio::join!(
+            context.request_intervention(
+                "approve".into(),
+                String::new(),
+                vec![],
+                std::time::Duration::from_secs(60)
+            ),
+            async {
+                let event = incoming.recv().await.ok_or("missing request")?;
+                forward_event_to_progress(event, &progress, &router);
+                Ok::<_, &'static str>(())
+            }
+        );
+        forwarded?;
+        assert!(matches!(
+            reply,
+            Err(crate::engine::intervention::InterventionError::Disconnected)
+        ));
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        Ok(())
     }
 
     fn parent_memory() -> SharedMemory {
@@ -785,6 +883,7 @@ mod tests {
             let (progress_tx, mut rx) = mpsc::unbounded_channel();
             let run = SubagentRun {
                 child_metrics: child.clone(),
+                hooks: Vec::new(),
                 description: case.into(),
                 prompt: "go".into(),
                 progress_tx,

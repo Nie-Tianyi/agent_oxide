@@ -37,12 +37,13 @@ pub mod intervention;
 mod panic;
 mod response_router;
 
+pub(in crate::core) use agent::valid_recorded_completion;
 pub use agent::{
     Agent, AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
     InterventionResponse, RunOutcome, ToolOutcome,
 };
 pub use builder::AgentBuilder;
-pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender};
+pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender, WorkerFailure};
 pub use context::{EngineContext, EngineContextBuilder};
 pub use hooks::{AgentHook, HookContext, HookRegistration};
 pub use panic::panic_message;

@@ -94,4 +94,42 @@ pub(crate) async fn writer_contract<S: SessionStore>(store: &S) {
         Some("later")
     );
     resumed.close().await.unwrap();
+
+    assert!(reject_orphan_input(store).await.is_ok());
+}
+
+/// Import an otherwise well-formed frame through each backend. Restore
+/// must identify the orphan at its exact position before exposing memory.
+async fn reject_orphan_input<S: SessionStore>(store: &S) -> Result<(), StoreError> {
+    let session_id = SessionId::fresh();
+    let mut writer = store
+        .open_writer(OpenWriterRequest::CreateNew(creation(&session_id)))
+        .await?;
+    let run_id = RunId::fresh();
+    let record = |kind| {
+        SessionRecord::Execution(EngineEvent {
+            session_id: session_id.clone(),
+            run_id,
+            kind,
+        })
+    };
+    let invalid = RecordBatch::new(
+        session_id.clone(),
+        BatchId::fresh(),
+        1,
+        vec![
+            record(EventKind::RunStarted),
+            record(EventKind::Input {
+                hint: false,
+                message: RecordedMessage::new(crate::Message::tool_result("orphan", "unexpected")),
+            }),
+        ],
+    )?;
+    writer.append_batch(&invalid).await?;
+    writer.close().await?;
+    let history = load_trajectory(store, session_id.clone()).await?;
+    assert!(
+        matches!(history.restore_memory(), Err(StoreError::Corrupt(id, 3)) if id == session_id)
+    );
+    Ok(())
 }

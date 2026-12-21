@@ -101,7 +101,7 @@ Applied to a struct, it generates:
 | `#[agent(client)]` | Marks the LLM client field. Omit and name it `client`/`llm` to auto-detect |
 | `#[agent(model)]` | Marks a `String` field as the default model name |
 | `#[agent(skip)]` | Skips the field entirely |
-| `#[tool]` / `#[tool(name = "...")]` | The field is an external tool (requires `Clone + Tool`), auto-registered |
+| `#[tool]` / `#[tool(name = "...")]` | Register a `Clone + Tool` field under `Tool::name()`. The optional field label is available via `blueprint_field_tool_labels()`. |
 | `#[context]` / `#[context(static)]` | Static context block: rendered once when the hook is built |
 | `#[context(dynamic)]` | Dynamic context block: re-rendered before every LLM call (see §2.7) |
 
@@ -159,6 +159,12 @@ CodeAct runs one agent and returns execution errors immediately. If the final
 answer fails to parse, `max_retries` bounds additional non-streaming requests
 to reformat that answer without any tools. Set it to zero to return the first
 parse error. The engine handles transient provider failures separately.
+
+Generation method comments may contain literal JSON examples. Structured
+answers accept complete JSON values including numbers, booleans and null.
+Predict selects choice zero and requires a successful stop before parsing.
+CodeAct joins consecutive length-limited answer fragments. Tool calls start
+a new answer, so earlier narration stays in history.
 
 Constraints: a return type is mandatory (the macro wraps it in `Result`, so do
 **not** write `-> Result<T, E>`); methods cannot be generic; receivers other

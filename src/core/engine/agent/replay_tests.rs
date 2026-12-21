@@ -463,7 +463,8 @@ async fn session_reopens_with_original_context_and_continues_without_duplicate_p
             .streaming(streaming)
             .build()
             .unwrap();
-        assert_eq!(agent.run("hi").await.unwrap(), "end");
+        // The caller sees a complete answer. Replay retains both provider messages.
+        assert_eq!(agent.run("hi").await.unwrap(), "partialend");
         agent.flush().await.unwrap();
         let original = agent.memory().read().unwrap();
         agent.close().await.unwrap();

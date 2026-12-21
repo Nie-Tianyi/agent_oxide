@@ -55,13 +55,35 @@ enum AgentRunState {
     Cancelling,
 }
 
+/// The original managed run failure, plus any subsequent close failure.
+/// Shared by every handle so a non-cloneable backend cause remains inspectable.
+#[derive(Debug, thiserror::Error)]
+#[error("{primary}")]
+pub struct WorkerFailure {
+    /// The first operation that prevented the worker from continuing.
+    #[source]
+    pub primary: super::AgentError,
+    /// An independent failure while draining after the primary error.
+    pub cleanup: Option<Box<super::AgentError>>,
+}
+
+impl From<super::AgentError> for WorkerFailure {
+    /// A standalone failure has no secondary close error.
+    fn from(primary: super::AgentError) -> Self {
+        Self {
+            primary,
+            cleanup: None,
+        }
+    }
+}
+
 /// Mailbox and shared completion receipt for all external handle clones.
 #[derive(Clone)]
 pub(super) struct AgentWorkerHandle {
     /// Take the only sender on shutdown so every clone rejects later submissions.
     pub(super) input: Arc<Mutex<Option<mpsc::UnboundedSender<UserCommand>>>>,
     /// Published after the writer has closed, including shutdown failures.
-    pub(super) finished: watch::Receiver<Option<Result<(), String>>>,
+    pub(super) finished: watch::Receiver<Option<Result<(), Arc<WorkerFailure>>>>,
 }
 
 /// Compatibility name for controls obtained from Agent::commands.
@@ -159,22 +181,36 @@ impl AgentHandle {
 
     /// Request shutdown and await the same close result from any handle clone.
     /// Dropping this future does not interrupt shutdown once requested.
+    /// Use [Self::shutdown_detailed] to inspect the underlying backend error.
     pub async fn shutdown(&self) -> Result<(), super::AgentError> {
-        let worker_handle = self
+        self.shutdown_detailed()
+            .await
+            .map_err(|failure| super::AgentError::Worker(failure.to_string()))
+    }
+
+    /// Request shutdown and retain the typed original failure and any cleanup
+    /// error. Concurrent callers receive the same receipt. Dropping a waiter
+    /// does not cancel shutdown. Direct agents must use Agent::close instead.
+    pub async fn shutdown_detailed(&self) -> Result<(), Arc<WorkerFailure>> {
+        let missing = |reason: &str| {
+            Arc::new(WorkerFailure::from(super::AgentError::Worker(
+                reason.to_owned(),
+            )))
+        };
+        let worker = self
             .worker_handle
             .as_ref()
-            .ok_or_else(|| super::AgentError::Worker("direct agents use Agent::close".into()))?;
-        let mut finished = worker_handle.finished.clone();
-        // The mailbox may already be closed by an earlier shutdown or a fatal run.
+            .ok_or_else(|| missing("direct agents use Agent::close"))?;
+        let mut finished = worker.finished.clone();
+        // A fatal run or a different handle may already have closed the mailbox.
         let _ = self.send(UserCommand::Shutdown);
-        let receipt = finished.wait_for(Option::is_some).await.map_err(|_| {
-            super::AgentError::Worker("worker exited without a close receipt".into())
-        })?;
-        match receipt.as_ref() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(error)) => Err(super::AgentError::Worker(error.clone())),
-            None => Err(super::AgentError::Worker("missing close receipt".into())),
-        }
+        let receipt = finished
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| missing("worker exited without a close receipt"))?;
+        receipt
+            .clone()
+            .ok_or_else(|| missing("missing close receipt"))?
     }
 
     /// Queue accepted text during a managed turn, including its cancellation drain.

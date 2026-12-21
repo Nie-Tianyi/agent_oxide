@@ -31,10 +31,8 @@ pub(crate) struct SubagentConfig {
     /// for `None`; [`SubagentDef`](crate::subagent::SubagentDef) maps it.)
     pub timeout_secs: Option<u64>,
 
-    /// If `Some(n)`, copy the last `n` non-System messages from the
-    /// parent's conversation memory into the subagent's fresh memory
-    /// as inherited context.  Useful for maintaining continuity across
-    /// delegation calls.  `None` means no context is inherited.
+    /// Copy at most this many non-system messages, dropping leading tool
+    /// results whose assistant falls outside the limit. None inherits nothing.
     pub inherit_context_messages: Option<usize>,
 }
 

@@ -21,6 +21,7 @@ use crate::engine::{AgentBuilder, EngineContext};
 use crate::events::{EventKind, MessageId, RunId, SessionId};
 use crate::memory::SharedMemory;
 use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role};
+pub(in crate::core) use dispatch::valid_recorded_completion;
 use dispatch::{AcceptedCompletion, CompletionAction};
 pub use protocol::{
     AgentError, AgentEvent, CallOrigin, InterventionOption, InterventionRequest,
@@ -90,7 +91,9 @@ impl<C: LLMClient> Agent<C> {
     /// This is the simplest entry point.  Use [`run_with_events`](Self::run_with_events)
     /// if you need real-time streaming events (e.g. for a TUI).
     ///
-    /// Returns the final assistant text on success.
+    /// Returns the complete final text from choice zero. Consecutive
+    /// length-limited segments are joined until a tool call starts a new
+    /// answer. Each provider response remains a separate memory entry.
     pub async fn run(&self, user_input: &str) -> Result<String, AgentError> {
         self.run_inner(user_input, EventSender::default()).await
     }
@@ -429,6 +432,9 @@ impl<C: LLMClient> Agent<C> {
     /// tools, their results are committed before the loop reports
     /// [`AgentError::MaxStepsReached`].  A zero budget skips the first call.
     async fn run_loop(&self, run_id: RunId, events: &EventSender) -> Result<String, AgentError> {
+        // Only consecutive length-limited segments belong to the final reply.
+        // Keep the original messages separate for replay and provider context.
+        let mut partial_answer = String::new();
         for step in (1..=self.ctx.max_steps).filter_map(std::num::NonZeroUsize::new) {
             if self.stopping() {
                 return Err(AgentError::Cancelled);
@@ -460,7 +466,14 @@ impl<C: LLMClient> Agent<C> {
                 .accept_completion(run_id, step.get(), &message, reason, usage, elapsed)
                 .await?;
             if let Some(answer) = self
-                .handle_completion(run_id, request_id, message, action, events)
+                .handle_completion(
+                    run_id,
+                    request_id,
+                    message,
+                    action,
+                    events,
+                    &mut partial_answer,
+                )
                 .await?
             {
                 return Ok(answer);
@@ -480,6 +493,7 @@ impl<C: LLMClient> Agent<C> {
         msg: Message,
         action: CompletionAction,
         events: &EventSender,
+        partial_answer: &mut String,
     ) -> Result<Option<String>, AgentError> {
         for registration in &self.ctx.hooks {
             registration
@@ -497,11 +511,19 @@ impl<C: LLMClient> Agent<C> {
         }
         match action {
             CompletionAction::ExecuteTools => {
+                // A tool exchange ends the preceding narration.
+                partial_answer.clear();
                 self.execute_tool_calls(run_id, request_id, &msg, events)
                     .await?
             }
-            CompletionAction::ContinueGeneration => {}
-            CompletionAction::FinalAnswer => return Ok(Some(msg.content)),
+            CompletionAction::ContinueGeneration => partial_answer.push_str(&msg.content),
+            CompletionAction::FinalAnswer if partial_answer.is_empty() => {
+                return Ok(Some(msg.content));
+            }
+            CompletionAction::FinalAnswer => {
+                partial_answer.push_str(&msg.content);
+                return Ok(Some(std::mem::take(partial_answer)));
+            }
         }
         Ok(None)
     }

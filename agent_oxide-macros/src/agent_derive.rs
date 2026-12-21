@@ -364,6 +364,10 @@ fn expand_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
             }
 
             fn blueprint_field_tool_names(&self) -> Vec<String> {
+                vec![#( ::agent_oxide::Tool::name(&self.#tool_idents).to_string() ),*]
+            }
+
+            fn blueprint_field_tool_labels(&self) -> Vec<String> {
                 vec![#( #tool_name_lits.to_string() ),*]
             }
         }

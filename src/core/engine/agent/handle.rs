@@ -4,7 +4,7 @@
 
 use super::EventSender;
 use super::{Agent, AgentError, AgentEvent};
-use crate::engine::{AgentHandle, UserCommand, commands::AgentWorkerHandle};
+use crate::engine::{AgentHandle, UserCommand, WorkerFailure, commands::AgentWorkerHandle};
 use crate::provider::LLMClient;
 use tokio::{
     runtime::Handle,
@@ -63,7 +63,7 @@ impl<C: LLMClient + 'static> Agent<C> {
         });
         runtime.spawn(async move {
             let result = self.drive_conversation(commands, events).await;
-            finish.send_replace(Some(result.map_err(|error| error.to_string())));
+            finish.send_replace(Some(result.map_err(std::sync::Arc::new)));
         });
         Ok(handle)
     }
@@ -74,7 +74,7 @@ impl<C: LLMClient + 'static> Agent<C> {
         mut self,
         mut commands: mpsc::UnboundedReceiver<UserCommand>,
         events: mpsc::UnboundedSender<AgentEvent>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), WorkerFailure> {
         let events = EventSender::new(Some(events));
         let mut next = None;
         loop {
@@ -145,27 +145,37 @@ impl<C: LLMClient + 'static> Agent<C> {
                     let error =
                         AgentError::Worker("run task interrupted; reopen the session".into());
                     events.finish(Err(&error));
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             // Ordinary failures have already emitted their terminal events. An
             // uncertain recorder or session must never be reused by another turn.
             if let Err(error @ (AgentError::Record(_) | AgentError::Session(_))) = outcome {
                 commands.close();
-                self.close().await?;
-                return Err(error);
+                return Err(self.close_after_failure(error).await);
             }
             match post_run_action {
                 PostRunAction::Shutdown => break,
                 PostRunAction::Abort(error) => {
-                    self.close().await?;
-                    return Err(error);
+                    return Err(self.close_after_failure(error).await);
                 }
                 PostRunAction::ClearContext => self.clear_context().await?,
-                PostRunAction::Continue => next = self.ctx.pending_hints.next_prompt(&session)?,
+                PostRunAction::Continue => {
+                    next = self
+                        .ctx
+                        .pending_hints
+                        .next_prompt(&session)
+                        .map_err(AgentError::from)?
+                }
             }
         }
-        self.close().await
+        self.close().await.map_err(WorkerFailure::from)
+    }
+
+    /// Drain a failed worker while retaining the original error for every waiter.
+    async fn close_after_failure(self, primary: AgentError) -> WorkerFailure {
+        let cleanup = self.close().await.err().map(Box::new);
+        WorkerFailure { primary, cleanup }
     }
 }
 
@@ -196,6 +206,51 @@ mod tests {
             received.push(event);
         }
         Err("worker closed before Done".into())
+    }
+
+    /// An oversized input fails after RunStarted. The writer then reports
+    /// Closed, which must not replace the original confirmed position or cause.
+    #[tokio::test]
+    async fn shutdown_clones_share_the_first_record_failure() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let limit = std::num::NonZeroUsize::new(1200).ok_or("invalid test limit")?;
+        let store = Arc::new(crate::jsonl::JsonlStore::new(dir.path()).with_max_batch_bytes(limit));
+        let session = crate::persistence::Session::create(store).await?;
+        let (handle, mut events) = Agent::builder(client(), "test")
+            .session(session)
+            .build()?
+            .spawn()?;
+        handle.send(UserCommand::Run("x".repeat(2048)))?;
+        let terminal = turn(&mut events).await?;
+        let other = handle.clone();
+        let (a, b) = tokio::join!(handle.shutdown_detailed(), other.shutdown_detailed());
+        let failure = a.err().ok_or("expected record failure")?;
+        assert!(Arc::ptr_eq(&failure, &b.err().ok_or("lost receipt")?));
+        let AgentError::Record(record) = &failure.primary else {
+            return Err("lost record error".into());
+        };
+        assert_eq!(record.last_confirmed.map(|seq| seq.0.get()), Some(2));
+        assert!(matches!(
+            record
+                .source
+                .downcast_ref::<crate::persistence::StoreError>(),
+            Some(crate::persistence::StoreError::TooLarge { limit: 1200, .. })
+        ));
+        assert!(matches!(
+            failure.cleanup.as_deref(),
+            Some(AgentError::Session(crate::persistence::StoreError::Closed))
+        ));
+        let batch = record.batch_id.to_string();
+        assert!(terminal.iter().any(
+            |event| matches!(event, AgentEvent::RunFailed { error } if error.contains(&batch))
+        ));
+        assert!(
+            handle
+                .shutdown()
+                .await
+                .is_err_and(|error| error.to_string().contains(&batch))
+        );
+        Ok(())
     }
 
     /// Pause the first reply after publication so input cannot join its request.

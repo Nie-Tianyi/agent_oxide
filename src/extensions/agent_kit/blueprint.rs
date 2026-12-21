@@ -44,6 +44,12 @@ pub trait AgentBlueprint {
         Vec::new()
     }
 
+    /// Display labels in field order. Dispatch and authorization always
+    /// use the corresponding names from `blueprint_field_tool_names`.
+    fn blueprint_field_tool_labels(&self) -> Vec<String> {
+        self.blueprint_field_tool_names()
+    }
+
     /// Fallback for structs without an inherent method-tool listing.
     fn blueprint_method_tool_names(&self) -> Vec<String> {
         Vec::new()

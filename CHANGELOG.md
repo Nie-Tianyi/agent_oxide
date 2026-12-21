@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `AgentHandle::shutdown_detailed` shares the original worker error and any
+  later cleanup error across handle clones.
+- `SubagentTool::with_child_hooks` creates per-child hooks for approval,
+  quotas and auditing. Child requests without a reply path disconnect promptly.
+
+### Changed
+
+- `SkillHook::new` restores session skills from saved messages on first use
+  and session changes. Use `SkillHook::global` for application-wide selection.
+- Model responses select choice zero. Runs join consecutive length-limited
+  answer segments while retaining separate messages in history. Predict
+  requires a complete answer with a stop reason.
+- Field tool listings use the registered tool name. Display labels remain
+  available from `AgentBlueprint::blueprint_field_tool_labels`.
+
 ### Fixed
 
+- Subagents inherit only complete tool groups within their message limit.
+  Detached memory and replay reject invalid tool pairing. Recovery also
+  checks message roles, completion reasons and model dispatch order.
+- Streaming rejects conflicting tool identities and content after completion.
+  Structured outputs accept JSON scalars. Generation method documentation
+  can contain literal braces, including JSON examples.
 - CodeAct now runs the task once and propagates execution errors. Structured
   output repairs use standalone non-streaming requests without tools.
 - Workspace file edits enforce the same final byte limit and file policies

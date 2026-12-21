@@ -267,7 +267,7 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     /// Validate configuration without starting workers or opening storage.
     ///
     /// # Errors
-    /// Reject multiple recorders and previously poisoned shared memory.
+    /// Reject multiple recorders, poisoned memory and unpaired tool messages.
     pub fn build(mut self) -> Result<EngineContext<C>, AgentError> {
         // A session already owns a recorder. Validate before attaching its memory.
         let recorders = self.delivery.recorders.len() + usize::from(self.session.is_some());
@@ -281,8 +281,12 @@ impl<C: LLMClient> EngineContextBuilder<C> {
         } else {
             let memory = self.memory.unwrap_or_default();
             let id = memory
-                .with_read(|memory| memory.context_id().clone())
-                .map_err(|_| AgentError::Memory("memory lock poisoned".into()))?;
+                .with_read(|memory| {
+                    // Detached histories must meet the same pairing contract as session seeds.
+                    crate::memory::validate_pairs(memory.messages())
+                        .map(|()| memory.context_id().clone())
+                })
+                .map_err(|_| AgentError::Memory("memory lock poisoned".into()))??;
             (id, memory)
         };
 

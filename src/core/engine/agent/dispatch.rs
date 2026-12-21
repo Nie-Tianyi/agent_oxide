@@ -22,6 +22,13 @@ pub(super) enum CompletionAction {
     ContinueGeneration,
 }
 
+/// Check a durable assistant body against the same rules used before dispatch.
+pub(in crate::core) fn valid_recorded_completion(reason: &FinishReason, message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.tool_call_id.is_none()
+        && resolve_completion(reason.clone(), message).is_ok()
+}
+
 /// Reject inconsistent finish reasons and malformed calls before dispatch.
 fn resolve_completion(
     reason: FinishReason,
@@ -227,7 +234,7 @@ impl<C: LLMClient> Agent<C> {
         let choice = response
             .choices
             .into_iter()
-            .next()
+            .find(|choice| choice.index == 0)
             .ok_or(AgentError::NoChoices)?;
         report.reason = choice.finish_reason.clone();
         let reason = choice
@@ -274,6 +281,42 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
+
+    /// Reordered alternatives must never leak into previews, history or answers.
+    #[tokio::test]
+    async fn only_choice_zero_reaches_the_user_and_memory() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for streaming in [true, false] {
+            let mut frame = delta(serde_json::json!({"content":"apple"}), Some("stop"));
+            let mut alternative = frame.choices[0].clone();
+            alternative.index = 1;
+            alternative.delta.content = Some("orange".into());
+            frame.choices.insert(0, alternative);
+            let agent = Agent::builder(ScriptedStreamClient::new([vec![Ok(frame)]]), "test")
+                .streaming(streaming)
+                .build()?;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            assert_eq!(agent.run_with_events("hi", tx).await?, "apple");
+            let mut preview = String::new();
+            while let Ok(event) = rx.try_recv() {
+                if let AgentEvent::Token(text) = event {
+                    preview.push_str(&text);
+                }
+            }
+            assert_eq!(preview, "apple");
+            assert_eq!(
+                agent
+                    .memory()
+                    .read()?
+                    .messages()
+                    .last()
+                    .ok_or("no reply")?
+                    .content,
+                "apple"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_is_retryable() {
@@ -518,7 +561,7 @@ mod tests {
             .observer(Arc::new(TracingObserver))
             .max_retries(2)
             .build()?;
-        agent.run("first").await?;
+        assert_eq!(agent.run("first").await?, "partialdone");
         let first = metrics.snapshot();
         assert_eq!(
             (

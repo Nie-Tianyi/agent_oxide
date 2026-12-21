@@ -30,7 +30,11 @@ pub const SKILL_MARKER: &str = "[SKILL]";
 /// hooks) — the ordering inside the System tail follows registration order.
 #[derive(Debug)]
 pub struct SkillHook {
+    /// Mutable view used by this agent's skill tool.
     active: ActiveSkills,
+    /// None selects explicit application-wide sharing. Otherwise bind the
+    /// view to one session at a time, restoring committed blocks on handoff.
+    owner: Option<std::sync::Mutex<Option<crate::events::SessionId>>>,
 }
 
 impl SkillHook {
@@ -47,10 +51,49 @@ impl SkillHook {
         Some((serde_json::from_str(key).ok()?, content))
     }
 
-    /// Create a new skill-injection hook sharing the tool's
-    /// [`ActiveSkills`] state.
+    /// Bind one tool and hook pair to a single agent. A preloaded map seeds
+    /// the first fresh session. Saved blocks take precedence on recovery.
     pub fn new(active: ActiveSkills) -> Self {
-        Self { active }
+        Self {
+            active,
+            owner: Some(Default::default()),
+        }
+    }
+
+    /// Use the supplied map across sessions, ignoring saved skill selections.
+    pub fn global(active: ActiveSkills) -> Self {
+        Self {
+            active,
+            owner: None,
+        }
+    }
+
+    /// Rebind only on entry. Clearing the active set within the same session
+    /// must remove saved blocks instead of resurrecting them on the next call.
+    fn bind(&self, memory: &crate::Memory) -> Result<(), crate::AgentError> {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
+        let mut current = owner
+            .lock()
+            .map_err(|_| crate::AgentError::Memory("skill binding poisoned".into()))?;
+        if current.as_ref() == Some(memory.context_id()) {
+            return Ok(());
+        }
+        let saved: std::collections::HashMap<_, _> = memory
+            .messages()
+            .iter()
+            .filter_map(Self::saved_skill)
+            .map(|(name, body)| (name, body.to_owned()))
+            .collect();
+        if current.is_some() || !saved.is_empty() {
+            *self
+                .active
+                .write()
+                .map_err(|_| crate::AgentError::Memory("active skills poisoned".into()))? = saved;
+        }
+        *current = Some(memory.context_id().clone());
+        Ok(())
     }
 }
 
@@ -62,6 +105,7 @@ impl AgentHook for SkillHook {
         mem: &crate::Memory,
         _ctx: &mut crate::HookContext<'_>,
     ) -> Result<Option<crate::memory::ContextPatch>, crate::AgentError> {
+        self.bind(mem)?;
         let skills = self
             .active
             .read()
@@ -140,6 +184,26 @@ mod tests {
             .map(|m| SkillHook::saved_skill(m).unwrap().1)
             .collect();
         assert_eq!(injected, vec!["First.", "Striped."]);
+    }
+
+    /// Switch through a blank session and then simulate a cold reopen of A.
+    #[tokio::test]
+    async fn session_changes_restore_only_their_own_saved_skills()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let active = active_with(&[("first", "only A")]);
+        let hook = SkillHook::new(active.clone());
+        let a = memory_with("A", "one");
+        let b = memory_with("B", "two");
+        let original = inject(&hook, &a).await;
+        assert_eq!(inject(&hook, &b).await.len(), 2);
+        assert!(active.read().map_err(|_| "skills poisoned")?.is_empty());
+        assert_eq!(inject(&hook, &a).await, original);
+        let fresh = active_with(&[]);
+        let reopened = SkillHook::new(fresh.clone());
+        assert_eq!(inject(&reopened, &a).await, original);
+        fresh.write().map_err(|_| "skills poisoned")?.clear();
+        assert_eq!(inject(&reopened, &a).await.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]

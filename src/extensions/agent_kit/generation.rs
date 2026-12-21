@@ -160,7 +160,25 @@ async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
 /// Borrow the first prediction verbatim. An absent choice and a choice
 /// without usable text signal distinct provider errors before schema parsing.
 fn prediction_text(response: &CompletionResponse) -> Result<&str, AgentError> {
-    let choice = response.choices.first().ok_or(AgentError::NoChoices)?;
+    let choice = response
+        .choices
+        .iter()
+        .find(|choice| choice.index == 0)
+        .ok_or(AgentError::NoChoices)?;
+    // A partial answer may already parse successfully. Check termination first.
+    match choice
+        .finish_reason
+        .as_ref()
+        .ok_or(AgentError::MissingFinishReason)?
+    {
+        crate::FinishReason::Stop
+            if choice.message.tool_calls.as_ref().is_none_or(Vec::is_empty) => {}
+        crate::FinishReason::ContentFilter => return Err(AgentError::ContentFiltered),
+        crate::FinishReason::InsufficientSystemResource => {
+            return Err(crate::ProviderError::InsufficientSystemResource.into());
+        }
+        reason => return Err(AgentError::InvalidFinishReason(reason.clone())),
+    }
     choice
         .message
         .content
@@ -248,8 +266,9 @@ pub fn schema_pretty<T: JsonSchema>() -> String {
 /// and leading prose.
 pub fn extract_json(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    // Prefer one complete value, including scalars and strings containing braces.
+    if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
+        return Some(trimmed.to_owned());
     }
 
     // Code fence: ```json ... ```
@@ -264,18 +283,34 @@ pub fn extract_json(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Bare JSON: find the first { or [ and the matching last } or ]
+    // Decode exactly one embedded object or array. Never splice separate
+    // values together or silently choose between multiple answers.
     let start = trimmed.find(['{', '['])?;
-    let end = trimmed.rfind(['}', ']'])?;
-    if end > start {
-        Some(trimmed[start..=end].to_owned())
-    } else {
-        None
+    let mut values =
+        serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<serde::de::IgnoredAny>();
+    values.next()?.ok()?;
+    let end = start + values.byte_offset();
+    if trimmed[end..].contains(['{', '[']) {
+        return None;
     }
+    Some(trimmed[start..end].to_owned())
 }
 
 /// Parse `raw` into `T`, returning a human-readable error on failure.
 pub fn parse_structured<T: DeserializeOwned + JsonSchema>(raw: &str) -> Result<T, String> {
+    // The common case needs neither a second parse nor an owned copy.
+    match serde_json::from_str::<T>(raw) {
+        Ok(value) => return Ok(value),
+        Err(error)
+            if error.is_data() && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() =>
+        {
+            return Err(format!(
+                "JSON parse error: {error}\nExpected schema:\n{}",
+                schema_pretty::<T>()
+            ));
+        }
+        Err(_) => {}
+    }
     let json = extract_json(raw).ok_or_else(|| {
         format!(
             "no JSON found in response. Expected schema:\n{}",
@@ -323,6 +358,17 @@ mod tests {
         assert!(extract_json("no json here").is_none());
     }
 
+    /// Valid scalars and quoted JSON must retain their original types.
+    #[test]
+    fn structured_scalars_preserve_json_types() -> Result<(), String> {
+        assert_eq!(parse_structured::<u32>("42")?, 42);
+        assert_eq!(parse_structured::<Option<u32>>("null")?, None);
+        assert!(parse_structured::<bool>("true")?);
+        assert!(parse_structured::<Vec<u32>>(r#""[42]""#).is_err());
+        assert!(extract_json("answers: [1] [2]").is_none());
+        Ok(())
+    }
+
     #[test]
     fn test_parse_structured_fail() {
         let err = parse_structured::<Mock>("not json").unwrap_err();
@@ -356,7 +402,7 @@ mod tests {
     fn prediction_requires_a_choice_with_text() -> Result<(), Box<dyn std::error::Error>> {
         let mut response: CompletionResponse = serde_json::from_value(serde_json::json!({
             "id": "fixture", "object": "completion", "created": 1, "model": "local",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "  ok  "}}]
+            "choices": [{"index": 0, "finish_reason":"stop", "message": {"role": "assistant", "content": "  ok  "}}]
         }))?;
         assert_eq!(prediction_text(&response)?, "  ok  ");
         for missing in [Some("  ".to_owned()), None] {
@@ -366,6 +412,17 @@ mod tests {
                 Err(AgentError::NoOutput)
             ));
         }
+        response.choices[0].message.content = Some("partial".into());
+        response.choices[0].finish_reason = Some(crate::FinishReason::Length);
+        assert!(matches!(
+            prediction_text(&response),
+            Err(AgentError::InvalidFinishReason(crate::FinishReason::Length))
+        ));
+        response.choices[0].finish_reason = None;
+        assert!(matches!(
+            prediction_text(&response),
+            Err(AgentError::MissingFinishReason)
+        ));
         response.choices.clear();
         assert!(matches!(
             prediction_text(&response),
@@ -423,6 +480,9 @@ mod tests {
             let step = self.steps.fetch_add(1, Ordering::SeqCst);
             assert_eq!(req.messages[0].role, Role::System);
             assert!(req.messages[1].content.contains("question"));
+            if req.messages[1].content.contains("Answer the question") {
+                assert!(req.messages[1].content.contains(r#"{"value": 7}"#));
+            }
             assert_eq!(req.tools.as_ref().map(Vec::len), Some(3));
             let choice = match step {
                 0 => {
@@ -470,7 +530,7 @@ mod tests {
         /// Predict calls are unreachable on this client, catching early dispatch.
         client: RetryClient,
         /// A standalone tool registered before the method adapters.
-        #[tool]
+        #[tool(name = "display_echo")]
         echo: Echo,
         /// Snapshot taken when the hook is created.
         #[context(static)]
@@ -510,6 +570,7 @@ mod tests {
         let agent = mixed_agent();
         let mut registry = ToolRegistry::new();
         AgentBlueprint::blueprint_register_tools(&agent, &mut registry);
+        assert_eq!(agent.blueprint_field_tool_labels(), ["display_echo"]);
         assert_eq!(agent.blueprint_tool_names(), ["echo", "increment"]);
         assert_eq!(registry.len(), 2);
         for (name, expected) in [("echo", "4"), ("increment", "5")] {
@@ -644,7 +705,7 @@ mod tests {
         fn divide(&self, x: i32, y: i32) -> Result<i32, String> {
             x.checked_div(y).ok_or("bad division".into())
         }
-        /// Answer the question.
+        /// Answer the question with {"value": 7}.
         #[strategy(code_act, max_retries = 1)]
         async fn answer(&self, question: String) -> Mock {}
     }

@@ -111,7 +111,7 @@ pub use engine::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentHandle, AgentHook, CallOrigin, EngineContext,
     EngineContextBuilder, HookContext, InterventionOption, InterventionRequest,
     InterventionResponse, ResponseRouter, RunOutcome, ToolOutcome, UserCommand, UserCommandError,
-    UserCommandSender, next_request_id,
+    UserCommandSender, WorkerFailure, next_request_id,
 };
 
 /// Shared workspace utilities.

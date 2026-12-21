@@ -313,11 +313,10 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
     let strategy = parse_strategy(&method.attrs)?;
 
     // Prompt: doc comment + serialized arguments (Debug rendering).
+    // Only macro-generated placeholders belong in the format string.
+    // Method documentation may contain literal JSON or named braces.
     let doc = doc_comment(&method.attrs);
-    let mut prompt = String::new();
-    if !doc.is_empty() {
-        prompt.push_str(&doc);
-    }
+    let mut prompt = String::from("{}");
     if !args.is_empty() {
         prompt.push_str("\n\nArguments:");
         for (arg, _) in &args {
@@ -366,7 +365,7 @@ fn transform_generation_method(mut method: ImplItemFn) -> syn::Result<TokenStrea
 
     let body: Block = syn::parse_quote! {
         {
-            let __prompt = format!(#prompt_lit, #(#arg_idents),*);
+            let __prompt = format!(#prompt_lit, #doc, #(#arg_idents),*);
             // Generation calls bypass the hook pipeline, so `#[context]`
             // blocks are inlined into the system prompt here.
             let __system = format!(

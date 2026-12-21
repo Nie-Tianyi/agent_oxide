@@ -738,10 +738,20 @@ The original `discover` methods log the same issues and return only the registry
 (YAML frontmatter + body) from user-configured skill directories. The
 framework ships the full activation loop: `SkillTool` lets the LLM load a
 skill by name (writing it into the shared `ActiveSkills` state), and
-`SkillHook` (src/extensions/hooks) injects active skills as System messages
-before every LLM call. The harness only wires the registry, the shared
-`ActiveSkills` state, and `registry.system_prompt_section()` into its static
-prompt.
+`SkillHook` injects active skills as System messages before each model call.
+Give each agent its own `ActiveSkills` map and share it with its tool and hook.
+`SkillHook::new` seeds the first fresh session from that map, restores saved
+blocks on reopen and replaces the map on the first model call after a switch.
+Use `SkillHook::global` when sessions should share the application's selection.
+
+#### Subagent boundaries
+
+`inherit_context_messages` is a hard upper bound. A tool exchange that would
+be split at the boundary is omitted. The child receives allowed tools but
+has its own hook chain. Install any required approval, quota and audit hooks
+with `SubagentTool::with_child_hooks`. Child progress offers no reply channel,
+so interactive requests return `InterventionError::Disconnected`. Treat this
+as a denial when a tool needs approval.
 
 #### Persistence
 
@@ -780,7 +790,7 @@ handle.shutdown().await?;
 | `UserCommand::CancelGeneration` | Stop model waits, release approvals and drain dispatched tools. |
 | `UserCommand::InterventionResponse { request_id, response }` | Answer one pending approval or question. |
 | `UserCommand::ClearContext` | Stop the current turn and clear messages and pending input before later commands. |
-| `UserCommand::Shutdown` | Stop accepting input and drain the worker. Await `handle.shutdown()` for the close result. |
+| `UserCommand::Shutdown` | Stop accepting input and drain the worker. Await `handle.shutdown()` for the result or `handle.shutdown_detailed()` for typed primary and cleanup errors. |
 
 Messages received during inference never interrupt the model or split tool groups.
 After a final answer, the oldest pending prompt starts another turn automatically.

@@ -152,8 +152,13 @@ The macro replaces the body with a call equivalent to
 2. **system** combines `agent_system_prompt()` and `try_agent_context_prompt()?` before dispatch.
 3. Execute per strategy: `Predict` = single call; `CodeAct` = register all tools
    (field tools + method tools) then run the ReAct loop
-4. Return type `T`: if `DeserializeOwned + JsonSchema`, structured output
-   (`response_format` + parse + retry up to `max_retries`); if `String`, raw text passthrough
+4. Return raw text for `String`. For structured values, include the schema in the
+   prompt and deserialize the answer into `T` with Serde.
+
+CodeAct runs one agent and returns execution errors immediately. If the final
+answer fails to parse, `max_retries` bounds additional non-streaming requests
+to reformat that answer without any tools. Set it to zero to return the first
+parse error. The engine handles transient provider failures separately.
 
 Constraints: a return type is mandatory (the macro wraps it in `Result`, so do
 **not** write `-> Result<T, E>`); methods cannot be generic; receivers other

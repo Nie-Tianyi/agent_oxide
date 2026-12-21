@@ -328,6 +328,26 @@ impl WorkspaceFs {
     pub fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
         let (resolved, lock) = self.resolve_for_write(path)?;
 
+        // ── Serialize concurrent writes to the same file ───────────────
+        // Without this, a parallel `edit` on the same file could read the
+        // pre-write state and write back stale content, silently wiping
+        // this write (or vice versa). The lock makes overlapping
+        // operations apply in a clean order.
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Identity re-check under the per-file lock — a concurrent
+        // in-process write of equal-length content would otherwise flip
+        // the mtime between the check's two metadata calls and be
+        // misreported as a symlink swap.
+        self.recheck_identity(&resolved, &[&self.workspace_root])?;
+
+        self.commit_write(path, &resolved, content)
+    }
+
+    /// Apply every write policy to the final bytes before creating directories
+    /// or modifying a file. The caller holds the per-file lock and has checked
+    /// target identity. Re-entering write here would deadlock on that lock.
+    fn commit_write(&self, path: &str, resolved: &Path, content: &str) -> Result<(), FsError> {
         // ── Content size limit ──────────────────────────────────────────
         if content.len() > self.max_write_bytes {
             tracing::warn!(
@@ -374,20 +394,6 @@ impl WorkspaceFs {
             tracing::warn!(path = %path, "Write blocked: hidden file");
             return Err(FsError::HiddenFileBlocked(path.to_string()));
         }
-
-        // ── Serialize concurrent writes to the same file ───────────────
-        // Without this, a parallel `edit` on the same file could read the
-        // pre-write state and write back stale content, silently wiping
-        // this write (or vice versa). The lock makes overlapping
-        // operations apply in a clean order.
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Identity re-check under the per-file lock — a concurrent
-        // in-process write of equal-length content would otherwise flip
-        // the mtime between the check's two metadata calls and be
-        // misreported as a symlink swap.
-        self.recheck_identity(&resolved, &[&self.workspace_root])?;
-
         if resolved.exists() && resolved.is_dir() {
             return Err(FsError::NotAFile(path.to_string()));
         }
@@ -396,7 +402,7 @@ impl WorkspaceFs {
             fs::create_dir_all(parent).map_err(FsError::Io)?;
         }
 
-        fs::write(&resolved, content).map_err(FsError::Io)?;
+        fs::write(resolved, content).map_err(FsError::Io)?;
         tracing::debug!(path = %path, size = content.len(), "Wrote file");
         Ok(())
     }
@@ -472,7 +478,7 @@ impl WorkspaceFs {
             new_file
         };
 
-        fs::write(&resolved, &new_file).map_err(FsError::Io)?;
+        self.commit_write(path, &resolved, &new_file)?;
 
         Ok(format!(
             "Replaced lines {start}-{end} in {path} ({} lines removed, {} lines inserted)",
@@ -545,19 +551,21 @@ impl WorkspaceFs {
 
         let (start, end) = matches[0];
         let line_end = detect_line_end(&content);
-        let new_content = if line_end == "\n" {
-            new.to_string()
+        // Normalize existing CRLF pairs before expanding LF, preserving lone CR.
+        let normalized = new.replace("\r\n", "\n");
+        let replacement = if line_end == "\n" {
+            normalized
         } else {
-            new.replace('\n', &line_end)
+            normalized.replace('\n', &line_end)
         };
-        let edited = format!("{}{}{}", &content[..start], new_content, &content[end..]);
-        fs::write(&resolved, &edited).map_err(FsError::Io)?;
+        let edited = format!("{}{}{}", &content[..start], replacement, &content[end..]);
+        self.commit_write(path, &resolved, &edited)?;
 
         // Newline counts work for fragments that start or end mid-line,
         // which `lines().count()` misreports (a trailing partial line
         // counts as one).
         let start_line = content[..start].matches('\n').count() + 1;
-        let end_line = start_line + new_content.matches('\n').count();
+        let end_line = start_line + replacement.matches('\n').count();
         Ok(EditSpan {
             start_line,
             end_line,
@@ -1033,6 +1041,70 @@ mod tests {
         let (_dir, fs) = setup_fs();
         fs.write("a/b/c/file.txt", "nested").unwrap();
         assert!(_dir.path().join("a/b/c/file.txt").exists());
+    }
+
+    /// Seed outside the API so blocked targets also exercise both edit paths.
+    #[test]
+    fn edits_apply_write_policy_before_changing_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let policy = FilesystemConfig {
+            max_write_bytes: 8,
+            forbid_hidden_file_writes: true,
+            blocked_write_extensions: vec![".bin".into()],
+            ..test_config()
+        };
+        let workspace = WorkspaceFs::new(dir.path(), &policy)?;
+        for (path, replacement) in [
+            ("a.txt", "中文abc"),
+            ("a.txt", "x\0"),
+            (".hidden", "x"),
+            ("a.BIN", "x"),
+        ] {
+            let file = dir.path().join(path);
+            fs::write(&file, "old")?;
+            let expected = workspace
+                .write(path, replacement)
+                .err()
+                .ok_or("expected write rejection")?;
+            for result in [
+                workspace.edit_content(path, "old", replacement).map(|_| ()),
+                workspace.edit_lines(path, 1, 1, replacement).map(|_| ()),
+            ] {
+                assert_eq!(
+                    result.err().as_ref().map(std::mem::discriminant),
+                    Some(std::mem::discriminant(&expected))
+                );
+                assert_eq!(fs::read(&file)?, b"old");
+            }
+        }
+        Ok(())
+    }
+
+    /// Both edit operations must count the final CRLF bytes exactly once.
+    #[test]
+    fn edits_preserve_crlf_at_the_byte_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let workspace = WorkspaceFs::new(
+            dir.path(),
+            &FilesystemConfig {
+                max_write_bytes: 6,
+                ..test_config()
+            },
+        )?;
+        workspace.write("f", "x\r\n")?;
+        workspace.edit_content("f", "x", "a\r\nb")?;
+        assert_eq!(fs::read(dir.path().join("f"))?, b"a\r\nb\r\n");
+        workspace.edit_lines("f", 1, 2, "c\r\nd")?;
+        assert!(matches!(
+            workspace.edit_content("f", "c", "cc"),
+            Err(FsError::FileTooLarge { .. })
+        ));
+        assert!(matches!(
+            workspace.edit_lines("f", 1, 1, "cc"),
+            Err(FsError::FileTooLarge { .. })
+        ));
+        assert_eq!(fs::read(dir.path().join("f"))?, b"c\r\nd\r\n");
+        Ok(())
     }
 
     #[test]

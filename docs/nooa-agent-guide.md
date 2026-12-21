@@ -126,9 +126,10 @@ struct OrderResult {
 ```
 
 When the return type of a generation method implements `Deserialize +
-JsonSchema`, the method returns a **validated, typed value**: parse failures
-are fed back into the next request and retried, so by the time you receive
-the value it is always a valid `OrderResult`. The `crate = ...` attributes
+JsonSchema`, the method prompts with the schema and deserializes the answer
+into `OrderResult`. CodeAct can repair a malformed answer with up to
+`max_retries` non-streaming requests without tools. An execution error ends
+the task immediately. The `crate = ...` attributes
 are required — they make the derives resolve the same serde/schemars
 instance as the macro-generated code.
 

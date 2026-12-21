@@ -53,7 +53,7 @@ pub enum ShellRunnerError {
     /// The child process could not be spawned (bad workspace root,
     /// missing shell binary, …).
     Spawn(std::io::Error),
-    /// An I/O error while waiting for or reaping the child.
+    /// Invalid execution limits or an I/O error waiting for the child.
     Io(std::io::Error),
 }
 
@@ -117,16 +117,31 @@ impl ShellRunner {
             return Err(ShellRunnerError::EmptyCommand);
         }
 
+        // Reject impossible limits before creating a process that needs reaping.
+        let invalid_limit = |message| {
+            ShellRunnerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            ))
+        };
+        if self.config.max_timeout_secs == 0 {
+            return Err(invalid_limit("max_timeout_secs must be positive"));
+        }
+        let timeout = self.resolve_timeout(timeout_secs);
+        let capture_bytes = self
+            .config
+            .max_output_bytes
+            .checked_add(CAPTURE_SLACK)
+            .ok_or_else(|| invalid_limit("shell capture budget exceeds usize"))?;
         let mut child = self
             .build_command(command)
             .spawn()
             .map_err(ShellRunnerError::Spawn)?;
         let pid = child.id();
-        let timeout = self.resolve_timeout(timeout_secs);
 
         // Start the bounded pipe readers before waiting, so the pipes
         // never fill and block the child.
-        let output_capture = ProcessOutputCapture::start(&mut child, self.config.max_output_bytes);
+        let output_capture = ProcessOutputCapture::start(&mut child, capture_bytes);
         let watchdog = Watchdog::spawn_tree(pid, timeout);
 
         // Poll until the child exits, the watchdog kills it, or the
@@ -158,8 +173,10 @@ impl ShellRunner {
         let timed_out = watchdog.fired();
         watchdog.disarm();
 
-        let truncated = output_capture.truncated();
+        // A fast child can exit before its readers observe the final chunk.
+        let truncation_flag = Arc::clone(&output_capture.truncated);
         let (stdout_bytes, stderr_bytes) = output_capture.finish(pid);
+        let truncated = truncation_flag.load(Ordering::Relaxed);
 
         let stdout = truncate_output(&decode_stdout(&stdout_bytes), self.config.max_output_bytes);
         let stderr = truncate_output(
@@ -246,8 +263,9 @@ struct ProcessOutputCapture {
 }
 
 impl ProcessOutputCapture {
-    fn start(child: &mut Child, max_output_bytes: usize) -> Self {
-        let remaining = Arc::new(AtomicUsize::new(max_output_bytes + CAPTURE_SLACK));
+    /// Share the validated raw byte allowance, including slack, across both pipes.
+    fn start(child: &mut Child, capture_bytes: usize) -> Self {
+        let remaining = Arc::new(AtomicUsize::new(capture_bytes));
         let truncated = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
 
@@ -326,6 +344,25 @@ impl ProcessOutputCapture {
     }
 }
 
+/// Atomically reserve up to `requested` bytes for one pipe. Return the
+/// actual grant. Only the counter is shared, so relaxed ordering suffices.
+fn reserve_capture_bytes(remaining: &AtomicUsize, requested: usize) -> usize {
+    let mut available = remaining.load(Ordering::Relaxed);
+    loop {
+        let grant = available.min(requested);
+        match remaining.compare_exchange_weak(
+            available,
+            available - grant,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return grant,
+            // A competing pipe may have consumed some or all of the allowance.
+            Err(current) => available = current,
+        }
+    }
+}
+
 /// Drain `pipe` into a buffer, stopping as soon as the shared budget is
 /// exhausted (setting `truncated`).  Never blocks on a full pipe.
 fn read_bounded(
@@ -339,18 +376,12 @@ fn read_bounded(
         match pipe.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                // fetch_sub returns the budget before this read.
-                let prev = remaining.fetch_sub(n, Ordering::Relaxed);
-                if prev < n {
-                    // This read crosses the budget — keep only the part
-                    // that fits and stop draining this pipe.
+                let accepted = reserve_capture_bytes(remaining, n);
+                buf.extend_from_slice(&chunk[..accepted]);
+                if accepted < n {
                     truncated.store(true, Ordering::Relaxed);
-                    if prev > 0 {
-                        buf.extend_from_slice(&chunk[..prev]);
-                    }
                     break;
                 }
-                buf.extend_from_slice(&chunk[..n]);
             }
             Err(_) => break,
         }
@@ -370,6 +401,48 @@ pub(super) const SLOW_COMMAND: &str = if cfg!(windows) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drain two pipes in a deterministic order, including exact fits and empty budgets.
+    #[test]
+    fn shared_capture_budget_never_wraps_after_truncation() {
+        for limit in 0..=7 {
+            for first_len in 0..=7 {
+                let remaining = Arc::new(AtomicUsize::new(limit));
+                let truncated = Arc::new(AtomicBool::new(false));
+                let data = [0; 7];
+                let first = read_bounded(&mut &data[..first_len], &remaining, &truncated);
+                let second = read_bounded(&mut &data[..], &remaining, &truncated);
+                assert_eq!(first.len(), first_len.min(limit));
+                assert_eq!(first.len() + second.len(), limit);
+                assert_eq!(remaining.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    truncated.load(Ordering::Relaxed),
+                    first_len + data.len() > limit
+                );
+            }
+        }
+    }
+
+    /// An absent working directory would yield Spawn if validation ran too late.
+    #[test]
+    fn invalid_limits_fail_before_spawn() -> Result<(), std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        for config in [
+            ShellConfig {
+                max_timeout_secs: 0,
+                ..test_config()
+            },
+            ShellConfig {
+                max_output_bytes: usize::MAX,
+                ..test_config()
+            },
+        ] {
+            let runner = ShellRunner::new(dir.path().join("missing"), config);
+            assert!(matches!(runner.run("echo test", None),
+                Err(ShellRunnerError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput));
+        }
+        Ok(())
+    }
 
     /// Small test config: tight timeout and tiny output budget so
     /// timeout/truncation tests run fast.

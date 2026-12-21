@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- CodeAct now runs the task once and propagates execution errors. Structured
+  output repairs use standalone non-streaming requests without tools.
+- Workspace file edits enforce the same final byte limit and file policies
+  as direct writes. Replacing CRLF text preserves a single line ending.
+- Shell output readers share a non-wrapping capture budget. Invalid timeout
+  and capture limits fail before process creation.
+
 ## [0.10.0] - 2026-12-21
 
 We extensively refactored the memory and persistence modules to prepare for future agent evaluations.

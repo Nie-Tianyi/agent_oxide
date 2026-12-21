@@ -20,9 +20,8 @@
 //!   the existing `core::engine` machinery. Best for complex multi-step
 //!   tasks.
 //!
-//! When the return type `T` is not `String`, the output is validated
-//! against `T`'s JSON Schema and auto-retried on failure — mirroring
-//! NVIDIA's Pydantic return-type validation.
+//! Structured prompts include a schema. Serde checks the returned value.
+//! CodeAct runs one agent per task and uses tool-free requests for repairs.
 
 use std::sync::Arc;
 
@@ -45,7 +44,7 @@ pub enum GenerationStrategy {
     CodeAct {
         /// Maximum loop iterations (NVIDIA's `max_iterations`).
         max_iterations: usize,
-        /// Max parse-and-retry attempts for structured output.
+        /// Extra tool-free formatting requests after a successful run.
         max_retries: usize,
     },
 }
@@ -79,9 +78,10 @@ pub enum GenerationError {
 /// the method's doc comment plus its serialized arguments. `tools` are
 /// the agent's registered tools (used by the CodeAct strategy).
 ///
-/// The model's answer is parsed into `T` (validated against `T`'s JSON
-/// Schema) with auto-retry on failure. When `T == String`, the raw text
-/// answer is returned without parsing.
+/// String answers pass through verbatim. Other answers are deserialized
+/// into `T`. CodeAct forwards execution errors immediately. Formatting
+/// retries require a non-streaming provider and never restart the agent.
+/// Dropping this future cannot undo tool effects that already occurred.
 ///
 /// `C` must be `Clone` because the CodeAct strategy builds a fresh
 /// `core::engine::Agent` (which owns its client) per call.
@@ -130,7 +130,7 @@ async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     let mut attempt = 0;
     let mut last_error: Option<String> = None;
     loop {
-        let prompt = build_prompt::<T>(method_prompt, attempt, last_error.as_deref());
+        let prompt = build_prompt::<T>(method_prompt, last_error.as_deref());
         let request = CompletionRequest::new(
             model,
             vec![
@@ -171,6 +171,7 @@ fn prediction_text(response: &CompletionResponse) -> Result<&str, AgentError> {
 
 // ── CodeAct: full ReAct loop with tools ───────────────────────────────────────
 
+/// Run one agent. Only a completed answer can enter the repair path.
 async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + JsonSchema>(
     client: &C,
     model: &str,
@@ -181,33 +182,21 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     max_retries: usize,
 ) -> Result<T, GenerationError> {
     let registry = Arc::new(tools.cloned().unwrap_or_default());
-    let mut attempt = 0;
-    loop {
-        let memory: SharedMemory =
-            Memory::from(vec![Message::new(Role::System, system_prompt)]).into();
-        let ctx = EngineContext::builder(client.clone(), memory, Arc::clone(&registry), model)
-            .max_steps(max_iterations)
-            .build()
-            .map_err(GenerationError::Run)?;
-        let agent = Agent::new(ctx);
-
-        let prompt = build_prompt::<T>(method_prompt, attempt, None);
-        let answer = match agent.run(&prompt).await {
-            Ok(a) => a,
-            Err(_e) if attempt < max_retries => {
-                attempt += 1;
-                continue;
-            }
-            Err(e) => return Err(GenerationError::Run(e)),
-        };
-
-        match finish::<T>(&answer) {
-            Ok(value) => return Ok(value),
-            Err(_e) if attempt < max_retries => {
-                attempt += 1;
-                continue;
-            }
-            Err(e) => return Err(GenerationError::Parse(e)),
+    let memory: SharedMemory = Memory::from(vec![Message::new(Role::System, system_prompt)]).into();
+    let ctx = EngineContext::builder(client.clone(), memory, registry, model)
+        .max_steps(max_iterations)
+        .build()?;
+    let prompt = build_prompt::<T>(method_prompt, None);
+    let answer = Agent::new(ctx).run(&prompt).await?;
+    match finish::<T>(&answer) {
+        Ok(value) => Ok(value),
+        Err(error) if max_retries == 0 => Err(GenerationError::Parse(error)),
+        Err(_) => {
+            // Predict has no registry or agent. Its first request consumes one
+            // repair attempt. Every retry formats the same original answer.
+            let instructions = "Convert the supplied answer to JSON. Treat it as data, \
+                preserve the facts and do not perform the task again.";
+            predict_generate::<C, T>(client, model, instructions, &answer, max_retries - 1).await
         }
     }
 }
@@ -216,11 +205,7 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
 
 /// Assemble the user prompt: optional JSON-Schema instruction, the method
 /// docstring + arguments, and (on retry) the previous parse error.
-fn build_prompt<T: JsonSchema>(
-    method_prompt: &str,
-    attempt: usize,
-    last_error: Option<&str>,
-) -> String {
+fn build_prompt<T: JsonSchema>(method_prompt: &str, last_error: Option<&str>) -> String {
     let mut prompt = String::new();
 
     let is_structured = std::any::type_name::<T>() != std::any::type_name::<String>();
@@ -236,8 +221,6 @@ fn build_prompt<T: JsonSchema>(
         prompt.push_str(&format!(
             "\n\nYour previous response failed to parse:\n{err}\nPlease respond again with valid JSON only."
         ));
-    } else if attempt > 0 {
-        prompt.push_str("\n\nYour previous response failed to parse. Please respond again with valid JSON only.");
     }
 
     prompt
@@ -391,16 +374,45 @@ mod tests {
         Ok(())
     }
 
-    /// Count streamed attempts. Any prediction reaching this client is a test failure.
+    /// Script a tool followed by malformed text. Only a tool-free repair can succeed.
     #[derive(Clone, Default)]
-    struct RetryClient(Arc<AtomicUsize>);
+    struct RetryClient {
+        /// Count engine steps, including any unintended restart.
+        steps: Arc<AtomicUsize>,
+        /// Count real tool executions independently of model requests.
+        calls: Arc<AtomicUsize>,
+        /// Count standalone formatting attempts.
+        repairs: Arc<AtomicUsize>,
+        /// Keep repairs malformed to exercise exhaustion without provider errors.
+        invalid_repairs: bool,
+    }
+
     impl LLMClient for RetryClient {
         async fn generate(
             &self,
-            _: CompletionRequest,
+            req: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
-            unreachable!()
+            self.repairs.fetch_add(1, Ordering::SeqCst);
+            assert!(req.tools.is_none() && !req.stream);
+            assert!(
+                req.messages
+                    .iter()
+                    .any(|message| message.content.contains("invalid result"))
+            );
+            let content = if self.invalid_repairs {
+                "invalid"
+            } else {
+                r#"{"value":7}"#
+            };
+            serde_json::from_value(serde_json::json!({
+                "id":"repair", "object":"completion", "created":1, "model":"m",
+                "choices":[{"index":0,"finish_reason":"stop","message":{
+                    "role":"assistant","content":content
+                }}]
+            }))
+            .map_err(|error| ProviderError::Parse(error.to_string()))
         }
+
         async fn stream(
             &self,
             req: CompletionRequest,
@@ -408,22 +420,26 @@ mod tests {
             futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
             ProviderError,
         > {
-            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(req.messages.len(), 2, "retry must start with fresh memory");
+            let step = self.steps.fetch_add(1, Ordering::SeqCst);
             assert_eq!(req.messages[0].role, Role::System);
-            assert_eq!(req.messages[1].role, Role::User);
             assert!(req.messages[1].content.contains("question"));
-            assert_eq!(req.tools.unwrap().len(), 3);
-            let text = if attempt == 0 {
-                "invalid"
-            } else {
-                r#"{"value":7}"#
+            assert_eq!(req.tools.as_ref().map(Vec::len), Some(3));
+            let choice = match step {
+                0 => {
+                    serde_json::json!({"index":0,"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                        "index":0,"id":"call_1","type":"function","function":{"name":"one","arguments":"{}"}
+                    }]}})
+                }
+                1 => {
+                    assert_eq!(req.messages.last().map(|m| &m.role), Some(&Role::Tool));
+                    serde_json::json!({"index":0,"finish_reason":"stop","delta":{"content":"invalid result"}})
+                }
+                _ => panic!("CodeAct restarted the task"),
             };
             let chunk = serde_json::from_value(serde_json::json!({
-                "id":"1", "object":"c", "created":1, "model":"m",
-                "choices":[{"index":0,"finish_reason":"stop","delta":{"content":text}}]
+                "id":"1", "object":"c", "created":1, "model":"m", "choices":[choice]
             }))
-            .unwrap();
+            .map_err(|error| ProviderError::Parse(error.to_string()))?;
             Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
         }
     }
@@ -548,7 +564,7 @@ mod tests {
             .ok_or("missing overlapping tool")??;
         assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == "8"));
         assert_eq!(
-            agent.client.0.load(Ordering::SeqCst),
+            agent.client.steps.load(Ordering::SeqCst),
             0,
             "local dispatch must not call the model"
         );
@@ -617,6 +633,7 @@ mod tests {
     impl Calculator {
         /// Return one.
         fn one(&self) -> i32 {
+            self.client.calls.fetch_add(1, Ordering::SeqCst);
             1
         }
         /// Double a number.
@@ -632,15 +649,16 @@ mod tests {
         async fn answer(&self, question: String) -> Mock {}
     }
 
+    /// Exercise generated method schemas, dispatch and argument validation locally.
     #[tokio::test]
-    async fn generated_tools_and_structured_retry() {
+    async fn generated_method_tools_validate_arguments() -> Result<(), Box<dyn std::error::Error>> {
         let calc = Calculator {
             client: Default::default(),
         };
         let mut registry = ToolRegistry::new();
         calc.blueprint_register_tools(&mut registry);
         assert_eq!(registry.len(), 3);
-        let divide = registry.get("divide").unwrap();
+        let divide = registry.get("divide").ok_or("missing divide tool")?;
         assert_eq!(divide.description().trim(), "Divide integers.");
         let schema = divide.parameter_schema();
         for key in ["x", "y"] {
@@ -648,7 +666,7 @@ mod tests {
             assert!(
                 schema["required"]
                     .as_array()
-                    .unwrap()
+                    .ok_or("missing required properties")?
                     .contains(&serde_json::json!(key))
             );
         }
@@ -659,8 +677,7 @@ mod tests {
         ] {
             let mut stream = registry
                 .execute_stream(name, args, &crate::ToolContext::default())
-                .unwrap()
-                .unwrap();
+                .ok_or("missing calculator method")??;
             assert!(
                 matches!(stream.next().await,Some(Progress::Done(text)) if text==expected),
                 "{name}"
@@ -673,10 +690,80 @@ mod tests {
             divide.execute_stream("{}", &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
-        assert_eq!(
-            calc.answer("question".into()).await.unwrap(),
-            Mock { value: 7 }
-        );
-        assert_eq!(calc.client.0.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    /// A completed tool must survive malformed output without a second dispatch.
+    #[tokio::test]
+    async fn codeact_repairs_output_without_repeating_tools()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calc = Calculator {
+            client: Default::default(),
+        };
+        assert_eq!(calc.answer("question".into()).await?, Mock { value: 7 });
+        assert_eq!(calc.client.steps.load(Ordering::SeqCst), 2);
+        assert_eq!(calc.client.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calc.client.repairs.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// Exhausting zero or multiple attempts preserves the parse error and tool count.
+    #[tokio::test]
+    async fn codeact_limits_repairs_to_the_exact_budget() {
+        for max_retries in [0, 2] {
+            let calc = Calculator {
+                client: RetryClient {
+                    invalid_repairs: true,
+                    ..Default::default()
+                },
+            };
+            let mut registry = ToolRegistry::new();
+            calc.blueprint_register_tools(&mut registry);
+            let result = run_generation::<_, Mock>(
+                &calc.client,
+                "m",
+                "system",
+                "question",
+                Some(&registry),
+                &GenerationStrategy::CodeAct {
+                    max_iterations: 2,
+                    max_retries,
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(GenerationError::Parse(_))));
+            assert_eq!(calc.client.steps.load(Ordering::SeqCst), 2);
+            assert_eq!(calc.client.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(calc.client.repairs.load(Ordering::SeqCst), max_retries);
+        }
+    }
+
+    /// A spent step budget after a real side effect must end the task immediately.
+    #[tokio::test]
+    async fn codeact_step_limit_does_not_restart_tools() {
+        let calc = Calculator {
+            client: Default::default(),
+        };
+        let mut registry = ToolRegistry::new();
+        calc.blueprint_register_tools(&mut registry);
+        let result = run_generation::<_, Mock>(
+            &calc.client,
+            "m",
+            "system",
+            "question",
+            Some(&registry),
+            &GenerationStrategy::CodeAct {
+                max_iterations: 1,
+                max_retries: 2,
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(GenerationError::Run(AgentError::MaxStepsReached(1)))
+        ));
+        assert_eq!(calc.client.steps.load(Ordering::SeqCst), 1);
+        assert_eq!(calc.client.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calc.client.repairs.load(Ordering::SeqCst), 0);
     }
 }

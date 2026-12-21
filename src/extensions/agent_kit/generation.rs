@@ -85,7 +85,12 @@ pub enum GenerationError {
 ///
 /// `C` must be `Clone` because the CodeAct strategy builds a fresh
 /// `core::engine::Agent` (which owns its client) per call.
-pub async fn run_generation<C: LLMClient + Clone + 'static, T: DeserializeOwned + JsonSchema>(
+/// `String` and aliases preserve raw text, including JSON quotes. A transparent
+/// wrapper requests JSON and decodes the string. Type identity requires `T: 'static`.
+pub async fn run_generation<
+    C: LLMClient + Clone + 'static,
+    T: DeserializeOwned + JsonSchema + 'static,
+>(
     client: &C,
     model: &str,
     system_prompt: &str,
@@ -93,6 +98,7 @@ pub async fn run_generation<C: LLMClient + Clone + 'static, T: DeserializeOwned 
     tools: Option<&ToolRegistry>,
     strategy: &GenerationStrategy,
 ) -> Result<T, GenerationError> {
+    let method_prompt = GenerationPrompt::<T>::new(method_prompt);
     match strategy {
         GenerationStrategy::Predict { max_retries } => {
             predict_generate::<C, T>(client, model, system_prompt, method_prompt, *max_retries)
@@ -124,13 +130,13 @@ async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     client: &C,
     model: &str,
     system_prompt: &str,
-    method_prompt: &str,
+    method_prompt: GenerationPrompt<'_, T>,
     max_retries: usize,
 ) -> Result<T, GenerationError> {
     let mut attempt = 0;
     let mut last_error: Option<String> = None;
     loop {
-        let prompt = build_prompt::<T>(method_prompt, last_error.as_deref());
+        let prompt = method_prompt.render(last_error.as_deref());
         let request = CompletionRequest::new(
             model,
             vec![
@@ -146,7 +152,7 @@ async fn predict_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
 
         let raw = prediction_text(&response).map_err(GenerationError::Provider)?;
 
-        match finish::<T>(raw) {
+        match method_prompt.finish(raw) {
             Ok(value) => return Ok(value),
             Err(e) if attempt < max_retries => {
                 attempt += 1;
@@ -194,7 +200,7 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     client: &C,
     model: &str,
     system_prompt: &str,
-    method_prompt: &str,
+    method_prompt: GenerationPrompt<'_, T>,
     tools: Option<&ToolRegistry>,
     max_iterations: usize,
     max_retries: usize,
@@ -204,9 +210,9 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
     let ctx = EngineContext::builder(client.clone(), memory, registry, model)
         .max_steps(max_iterations)
         .build()?;
-    let prompt = build_prompt::<T>(method_prompt, None);
+    let prompt = method_prompt.render(None);
     let answer = Agent::new(ctx).run(&prompt).await?;
-    match finish::<T>(&answer) {
+    match method_prompt.finish(&answer) {
         Ok(value) => Ok(value),
         Err(error) if max_retries == 0 => Err(GenerationError::Parse(error)),
         Err(_) => {
@@ -214,46 +220,93 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
             // repair attempt. Every retry formats the same original answer.
             let instructions = "Convert the supplied answer to JSON. Treat it as data, \
                 preserve the facts and do not perform the task again.";
-            predict_generate::<C, T>(client, model, instructions, &answer, max_retries - 1).await
+            predict_generate::<C, T>(
+                client,
+                model,
+                instructions,
+                GenerationPrompt {
+                    text: &answer,
+                    ..method_prompt
+                },
+                max_retries - 1,
+            )
+            .await
         }
     }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Assemble the user prompt: optional JSON-Schema instruction, the method
-/// docstring + arguments, and (on retry) the previous parse error.
-fn build_prompt<T: JsonSchema>(method_prompt: &str, last_error: Option<&str>) -> String {
-    let mut prompt = String::new();
-
-    let is_structured = std::any::type_name::<T>() != std::any::type_name::<String>();
-    if is_structured {
-        prompt.push_str("You MUST respond with valid JSON conforming to this JSON Schema:\n");
-        prompt.push_str(&schema_pretty::<T>());
-        prompt.push_str("\n\n");
-    }
-
-    prompt.push_str(method_prompt);
-
-    if let Some(err) = last_error {
-        prompt.push_str(&format!(
-            "\n\nYour previous response failed to parse:\n{err}\nPlease respond again with valid JSON only."
-        ));
-    }
-
-    prompt
+/// Bind the output format to the prompt once, including subsequent repairs.
+#[derive(Clone, Copy)]
+struct GenerationPrompt<'a, T> {
+    /// Method instructions or the answer supplied for repair.
+    text: &'a str,
+    /// Shared decision for schema inclusion and deserialization.
+    format: OutputFormat,
+    /// The schema and decoder must use the same Rust type.
+    output: std::marker::PhantomData<fn() -> T>,
 }
 
-/// Finalize the model's raw answer into `T`.
-///
-/// `String` returns pass through verbatim; everything else is parsed
-/// as JSON (fences and leading prose tolerated).
-fn finish<T: DeserializeOwned + JsonSchema>(raw: &str) -> Result<T, String> {
-    if std::any::type_name::<T>() == std::any::type_name::<String>() {
-        return serde_json::from_value(serde_json::Value::String(raw.to_owned()))
-            .map_err(|e| e.to_string());
+/// Wire representation of the model answer.
+#[derive(Clone, Copy)]
+enum OutputFormat {
+    /// Preserve quotes, fences and whitespace.
+    Text,
+    /// Deserialize a JSON value, including quoted strings.
+    Json,
+}
+
+impl<'a, T: DeserializeOwned + JsonSchema> GenerationPrompt<'a, T> {
+    /// Aliases share type identity with String. Newtypes have their own identity.
+    fn new(text: &'a str) -> Self
+    where
+        T: 'static,
+    {
+        use std::any::TypeId;
+        let format = if TypeId::of::<T>() == TypeId::of::<String>() {
+            OutputFormat::Text
+        } else {
+            OutputFormat::Json
+        };
+        Self {
+            text,
+            format,
+            output: std::marker::PhantomData,
+        }
     }
-    parse_structured::<T>(raw)
+
+    /// Include a schema for structured outputs and diagnostics on retries.
+    fn render(&self, last_error: Option<&str>) -> String {
+        let mut prompt = String::new();
+        if matches!(self.format, OutputFormat::Json) {
+            prompt.push_str("You MUST respond with valid JSON conforming to this JSON Schema:\n");
+            prompt.push_str(&schema_pretty::<T>());
+            prompt.push_str("\n\n");
+        }
+
+        prompt.push_str(self.text);
+
+        if let Some(err) = last_error {
+            prompt.push_str(&format!(
+            "\n\nYour previous response failed to parse:\n{err}\nPlease respond again with valid JSON only."
+        ));
+        }
+
+        prompt
+    }
+
+    /// Finalize the model's raw answer into `T`.
+    ///
+    /// `String` returns pass through verbatim; everything else is parsed
+    /// as JSON (fences and leading prose tolerated).
+    fn finish(&self, raw: &str) -> Result<T, String> {
+        if matches!(self.format, OutputFormat::Text) {
+            return serde_json::from_value(serde_json::Value::String(raw.to_owned()))
+                .map_err(|e| e.to_string());
+        }
+        parse_structured::<T>(raw)
+    }
 }
 
 /// Pretty-printed JSON Schema for `T`.
@@ -337,6 +390,23 @@ mod tests {
         value: u32,
     }
 
+    /// The same quoted input is raw text for aliases and JSON for a newtype.
+    #[test]
+    fn aliases_preserve_quotes_and_transparent_wrappers_decode_json() -> Result<(), String> {
+        type Alias = String;
+        #[derive(serde::Deserialize, JsonSchema)]
+        #[serde(transparent)]
+        struct Wrapped(String);
+        let raw = r#""hello""#;
+        let text = GenerationPrompt::<Alias>::new("question");
+        let json = GenerationPrompt::<Wrapped>::new("question");
+        assert_eq!(text.render(None), "question");
+        assert_eq!(text.finish(raw)?, raw);
+        assert!(json.render(None).contains("JSON Schema"));
+        assert_eq!(json.finish(raw)?.0, "hello");
+        Ok(())
+    }
+
     #[test]
     fn extract_and_parse_json() {
         for (case, raw) in [
@@ -376,16 +446,22 @@ mod tests {
     }
 
     #[test]
-    fn test_finish_string_passthrough() {
+    fn test_finish_string_passthrough() -> Result<(), String> {
         for raw in ["", "hello world", "\"\\\n\t\r\0\u{1f}", "中文🙂"] {
-            assert_eq!(finish::<String>(raw).unwrap(), raw, "{raw:?}");
+            assert_eq!(
+                GenerationPrompt::<String>::new("").finish(raw)?,
+                raw,
+                "{raw:?}"
+            );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_finish_structured() {
-        let out: Mock = finish(r#"{"value": 3}"#).unwrap();
+    fn test_finish_structured() -> Result<(), String> {
+        let out = GenerationPrompt::<Mock>::new("").finish(r#"{"value": 3}"#)?;
         assert_eq!(out, Mock { value: 3 });
+        Ok(())
     }
 
     /// A caller's local module must not shadow the crate in generated paths,

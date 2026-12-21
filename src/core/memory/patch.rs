@@ -94,6 +94,9 @@ impl ContextPatch {
 /// Rejected edits never change live memory or enter the session log.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ContextError {
+    /// No prompt was accepted. Retry after queued input drains.
+    #[error("pending prompt queue is full")]
+    PromptQueueFull,
     /// A different context or newer state superseded this proposal.
     #[error("stale context patch")]
     Stale,

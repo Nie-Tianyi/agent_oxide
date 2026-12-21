@@ -3,6 +3,10 @@
 
 use super::{AgentError, AgentEvent, CallOrigin};
 use crate::provider::{Message, ToolCall};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// An optional UI endpoint. Clones share the same receiver.
@@ -10,12 +14,46 @@ use tokio::sync::mpsc::UnboundedSender;
 pub(super) struct EventSender {
     /// Absent for a run without a UI.
     channel: Option<UnboundedSender<AgentEvent>>,
+    /// Shared by all preview producers within one run only.
+    remaining: Option<Arc<AtomicUsize>>,
 }
 
 impl EventSender {
     /// Attach the caller's channel without creating a background task.
     pub(super) fn new(channel: Option<UnboundedSender<AgentEvent>>) -> Self {
-        Self { channel }
+        Self {
+            channel,
+            remaining: None,
+        }
+    }
+
+    /// Start an independent budget on each invocation, including managed turns.
+    pub(super) fn for_run(mut self, limit: Option<usize>) -> Self {
+        self.remaining = limit.map(|n| Arc::new(AtomicUsize::new(n)));
+        self
+    }
+
+    /// Only transient previews are eligible for suppression. A lost race
+    /// retries against the new remaining count without copying any payload.
+    pub(super) fn preview(&self, event: impl FnOnce() -> AgentEvent) {
+        if let Some(remaining) = &self.remaining {
+            let mut available = remaining.load(Ordering::Relaxed);
+            loop {
+                if available == 0 {
+                    return;
+                }
+                match remaining.compare_exchange_weak(
+                    available,
+                    available - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => available = current,
+                }
+            }
+        }
+        self.send(event);
     }
 
     /// Borrow the channel for streaming batches and requests that need a reply.
@@ -36,9 +74,9 @@ impl EventSender {
         if let Some(reasoning) = &message.reasoning_content
             && !reasoning.is_empty()
         {
-            self.send(|| AgentEvent::ReasoningToken(reasoning.clone()));
+            self.preview(|| AgentEvent::ReasoningToken(reasoning.clone()));
         }
-        self.send(|| AgentEvent::Token(message.content.clone()));
+        self.preview(|| AgentEvent::Token(message.content.clone()));
     }
 
     /// Announce the complete call before approval.
@@ -62,7 +100,7 @@ impl EventSender {
 
     /// Forward a tool's intermediate output.
     pub(super) fn tool_progress(&self, call: &ToolCall, message: String) {
-        self.send(|| AgentEvent::ToolProgress {
+        self.preview(|| AgentEvent::ToolProgress {
             id: call.id.clone(),
             name: call.function.name.clone(),
             message,

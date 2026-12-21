@@ -9,6 +9,15 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProviderError {
+    /// A configured limit cannot be represented or is zero.
+    #[error("invalid execution limit: {0}")]
+    InvalidLimit(&'static str),
+    /// No response or open stream within one attempt's budget.
+    #[error("model request exceeded {0:?}")]
+    RequestTimeout(std::time::Duration),
+    /// A logical dispatch exhausted its budget across attempts and backoff.
+    #[error("model step exceeded {0:?}")]
+    StepTimeout(std::time::Duration),
     /// Network / transport error (connection, TLS, timeout, …).
     #[error("provider HTTP error: {0}")]
     Http(#[source] Box<dyn std::error::Error + Send + Sync>),

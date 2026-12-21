@@ -41,7 +41,7 @@ impl MemoryManager<'_> {
         let id = next.id();
         self.memory.replace_session(&mut next.memory, || {
             self.hints
-                .bind(Some(self.id), id, || reader.follow(self.memory))
+                .bind(Some(self.id), id, None, || reader.follow(self.memory))
         })?;
         Ok(())
     }

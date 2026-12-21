@@ -211,6 +211,20 @@ impl<C: LLMClient> AgentBuilder<C> {
         self
     }
 
+    /// Set the main model's reasoning effort, or pass `None` for the provider
+    /// default. Other limits stay intact. A later `execution_policy` replaces
+    /// the whole policy, including this setting.
+    pub fn reasoning_effort(mut self, effort: impl Into<Option<crate::ReasoningEffort>>) -> Self {
+        self.inner = self.inner.reasoning_effort(effort);
+        self
+    }
+
+    /// Replace all model parameters and resource limits. Validation runs at build time.
+    pub fn execution_policy(mut self, policy: crate::engine::ExecutionPolicy) -> Self {
+        self.inner = self.inner.execution_policy(policy);
+        self
+    }
+
     /// Attach a new or restored session. Seed prompts via Session::create_with_messages.
     /// Explicit memory, prompt, recorder or a second session will fail validation.
     pub fn session(mut self, session: crate::persistence::Session) -> Self {

@@ -4,7 +4,12 @@
 
 use super::EventSender;
 use super::{Agent, AgentError, AgentEvent};
-use crate::engine::{AgentHandle, UserCommand, WorkerFailure, commands::AgentWorkerHandle};
+#[cfg(test)]
+use crate::UserCommand;
+use crate::engine::{
+    AgentHandle, WorkerFailure,
+    commands::{AgentWorkerHandle, WorkerCommand},
+};
 use crate::provider::LLMClient;
 use tokio::{
     runtime::Handle,
@@ -72,7 +77,7 @@ impl<C: LLMClient + 'static> Agent<C> {
     /// the next turn without asking the user to submit it again.
     async fn drive_conversation(
         mut self,
-        mut commands: mpsc::UnboundedReceiver<UserCommand>,
+        mut commands: mpsc::UnboundedReceiver<WorkerCommand>,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), WorkerFailure> {
         let events = EventSender::new(Some(events));
@@ -81,16 +86,13 @@ impl<C: LLMClient + 'static> Agent<C> {
             let input = match next.take() {
                 Some(prompt) => prompt,
                 None => match commands.recv().await {
-                    Some(UserCommand::Run(prompt)) => prompt,
-                    Some(UserCommand::ClearContext) => {
+                    Some(WorkerCommand::Run(prompt)) => prompt.text,
+                    Some(WorkerCommand::ClearContext) => {
                         self.clear_context().await?;
                         continue;
                     }
-                    Some(UserCommand::Shutdown) | None => break,
-                    // Replies bypass the mailbox. Idle cancellation has no effect.
-                    Some(
-                        UserCommand::CancelGeneration | UserCommand::InterventionResponse { .. },
-                    ) => continue,
+                    None => break,
+                    Some(WorkerCommand::CancelGeneration) => continue,
                 },
             };
             let control = self.commands();
@@ -112,7 +114,7 @@ impl<C: LLMClient + 'static> Agent<C> {
                     command = commands.recv() => command,
                 };
                 match command {
-                    Some(UserCommand::Run(prompt)) => {
+                    Some(WorkerCommand::Run(prompt)) => {
                         // A cancelling turn still owns the agent until tools finish.
                         if let Err(error) = control.enqueue(&session, prompt) {
                             control.cancel();
@@ -120,20 +122,18 @@ impl<C: LLMClient + 'static> Agent<C> {
                             break task.await;
                         }
                     }
-                    Some(UserCommand::CancelGeneration) => control.cancel(),
-                    Some(UserCommand::ClearContext) => {
+                    Some(WorkerCommand::CancelGeneration) => control.cancel(),
+                    Some(WorkerCommand::ClearContext) => {
                         control.cancel();
                         post_run_action = PostRunAction::ClearContext;
                         break task.await;
                     }
-                    Some(UserCommand::Shutdown) | None => {
+                    None => {
                         commands.close();
                         control.cancel();
                         post_run_action = PostRunAction::Shutdown;
                         break task.await;
                     }
-                    // Replies are dispatched synchronously by AgentHandle::send.
-                    Some(UserCommand::InterventionResponse { .. }) => continue,
                 }
             };
             drop(active);
@@ -206,6 +206,48 @@ mod tests {
             received.push(event);
         }
         Err("worker closed before Done".into())
+    }
+
+    /// A slow UI receives one preview per run but always receives full answers.
+    #[tokio::test]
+    async fn preview_limit_resets_without_losing_terminal_events() -> TestResult {
+        let script = || {
+            vec![
+                Ok(super::super::test_support::delta(
+                    serde_json::json!({"content":"a"}),
+                    None,
+                )),
+                Ok(super::super::test_support::delta(
+                    serde_json::json!({"content":"b"}),
+                    Some("stop"),
+                )),
+            ]
+        };
+        let model = ScriptedStreamClient::new([script(), script()]);
+        let agent = Agent::builder(model, "test")
+            .execution_policy(crate::ExecutionPolicy {
+                max_preview_events: Some(1),
+                ..Default::default()
+            })
+            .build()?;
+        let (handle, mut events) = agent.spawn()?;
+        for _ in 0..2 {
+            handle.send(UserCommand::Run("go".into()))?;
+            let received = turn(&mut events).await?;
+            let tokens: Vec<_> = received
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::Token(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tokens, ["a"]);
+            assert!(
+                matches!(received.last(), Some(AgentEvent::RunCompleted { answer }) if answer == "ab")
+            );
+        }
+        handle.shutdown().await?;
+        Ok(())
     }
 
     /// An oversized input fails after RunStarted. The writer then reports
@@ -293,6 +335,10 @@ mod tests {
             final_answer_chunks("second answer"),
         ]);
         let agent = Agent::builder(model, "test")
+            .execution_policy(crate::ExecutionPolicy {
+                max_pending_prompts: std::num::NonZeroUsize::new(2),
+                ..Default::default()
+            })
             .hook(PauseReply(gate.clone()))
             .build()?;
         let hints = agent.ctx.pending_hints.clone();
@@ -309,7 +355,18 @@ mod tests {
         for text in ["second", "third"] {
             handle.send(UserCommand::Run(text.into()))?;
         }
+        // The same limit applies before and after mailbox delivery.
+        let full = || {
+            matches!(
+                handle.send(UserCommand::Run("extra".into())),
+                Err(crate::UserCommandError::Hint(
+                    crate::memory::ContextError::PromptQueueFull
+                ))
+            )
+        };
+        assert!(full());
         buffered(&hints, 2).await?;
+        assert!(full());
         gate.notify_one();
         assert!(matches!(
             turn(&mut events).await?.last(),
@@ -382,6 +439,11 @@ mod tests {
                 final_answer_chunks("done"),
             ]);
             let agent = Agent::builder(model, "test")
+                .execution_policy(crate::ExecutionPolicy {
+                    max_pending_prompts: Some(std::num::NonZeroUsize::MIN),
+                    max_preview_events: Some(0),
+                    ..Default::default()
+                })
                 .hook(Approval)
                 .tool(RecordingTool(Default::default()))
                 .build()?;

@@ -169,7 +169,14 @@ impl Memory {
 // ── Context Length ────────────────────────────────────────────────────────────
 
 impl Memory {
+    /// Legacy byte count. Use [Self::text_bytes] for explicit units.
     pub fn total_chars(&self) -> usize {
+        self.text_bytes()
+    }
+
+    /// UTF-8 bytes in content and reasoning, excluding tool arguments,
+    /// metadata and transport framing. This is not a token estimate.
+    pub fn text_bytes(&self) -> usize {
         self.messages
             .iter()
             .map(|m| m.content.len() + m.reasoning_content.as_ref().map_or(0, |r| r.len()))
@@ -229,6 +236,7 @@ mod tests {
         mem.push(user_msg("abc"));
         mem.push(assistant_msg("defg"));
         assert_eq!(mem.total_chars(), 7);
+        assert_eq!(Memory::from(vec![user_msg("字")]).text_bytes(), 3);
     }
 
     #[test]

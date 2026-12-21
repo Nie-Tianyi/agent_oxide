@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Both engine builders and Agent Kit's `BuildConfig` accept `.reasoning_effort(...)`.
+  The prelude now exports `ReasoningEffort`.
+- Both engine builders and Agent Kit accept an `ExecutionPolicy` for reasoning
+  effort, provider deadlines, tool concurrency, pending prompts and previews.
+  Configure children separately with `SubagentTool::with_execution_policy`.
+- `Memory::text_bytes` reports UTF-8 size explicitly. `total_chars` remains
+  available with its original byte-counting behavior.
 - `AgentHandle::shutdown_detailed` shares the original worker error and any
   later cleanup error across handle clones.
 - `SubagentTool::with_child_hooks` creates per-child hooks for approval,
@@ -16,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Agent Kit selects one output format for prompting and parsing. Generic
+  callers of `run_generation` need a `'static` output type for type identity.
+- Complete `BuildConfig` literals need a `policy` field or `..Default::default()`.
+  Exhaustive matches on `ContextError` must handle `PromptQueueFull`.
+- The sandbox enforces `max_steps_per_session` across runs. Each confirmed
+  model response requesting tools consumes one step, including denied batches.
 - `SkillHook::new` restores session skills from saved messages on first use
   and session changes. Use `SkillHook::global` for application-wide selection.
 - Model responses select choice zero. Runs join consecutive length-limited
@@ -26,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Duplicate intervention IDs preserve the original waiting caller.
+- Tool accounting distinguishes an aborted call from a failed execution
+  even when the measured duration is zero.
 - Subagents inherit only complete tool groups within their message limit.
   Detached memory and replay reject invalid tool pairing. Recovery also
   checks message roles, completion reasons and model dispatch order.

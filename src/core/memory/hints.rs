@@ -14,13 +14,25 @@ use std::{collections::VecDeque, sync::Arc};
 #[derive(Clone, Debug, Default)]
 pub struct PendingHints(Arc<std::sync::Mutex<HintQueue>>);
 
+/// Admission follows a prompt through both queues. Dropping or consuming
+/// the prompt releases capacity even if the worker exits unexpectedly.
+#[derive(Debug)]
+pub(in crate::core) struct QueuedPrompt {
+    /// Text awaiting promotion to a user message.
+    pub(in crate::core) text: String,
+    /// Held until the prompt leaves the queue. Unlimited agents skip allocation.
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// Only the engine may bind or switch a queue.
 #[derive(Debug, Default)]
 struct HintQueue {
     /// Destination of the next drain.
     owner: Option<SessionId>,
     /// Ordered plain user text, never unpaired tool results.
-    messages: VecDeque<Message>,
+    messages: VecDeque<QueuedPrompt>,
+    /// Shared with managed submissions before they reach the worker.
+    capacity: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl PendingHints {
@@ -37,17 +49,48 @@ impl PendingHints {
         session: &SessionId,
         text: impl Into<String>,
     ) -> Result<(), super::ContextError> {
+        let prompt = self.reserve(text.into())?;
+        self.enqueue(session, prompt)
+    }
+
+    /// Reserve before accepting input, without ever waiting behind other prompts.
+    pub(in crate::core) fn reserve(
+        &self,
+        text: String,
+    ) -> Result<QueuedPrompt, super::ContextError> {
+        let capacity = self.lock()?.capacity.clone();
+        let permit = capacity
+            .map(|slots| slots.try_acquire_owned())
+            .transpose()
+            .map_err(|_| super::ContextError::PromptQueueFull)?;
+        Ok(QueuedPrompt {
+            text,
+            _permit: permit,
+        })
+    }
+
+    /// Transfer a reserved prompt without a second admission check.
+    pub(in crate::core) fn enqueue(
+        &self,
+        session: &SessionId,
+        prompt: QueuedPrompt,
+    ) -> Result<(), super::ContextError> {
         let mut queue = self.lock()?;
         if queue.owner.as_ref() != Some(session) {
             return Err(super::ContextError::Stale);
         }
-        queue.messages.push_back(Message::new(Role::User, text));
+        queue.messages.push_back(prompt);
         Ok(())
     }
 
     /// Inspect a copy of queued hints without holding a lock.
     pub fn snapshot(&self) -> Result<Vec<Message>, super::ContextError> {
-        Ok(self.lock()?.messages.iter().cloned().collect())
+        Ok(self
+            .lock()?
+            .messages
+            .iter()
+            .map(|prompt| Message::new(Role::User, &prompt.text))
+            .collect())
     }
 
     /// Bind once, or discard hints belonging to the departing context.
@@ -55,6 +98,7 @@ impl PendingHints {
         &self,
         previous: Option<&SessionId>,
         next: SessionId,
+        initial_capacity: Option<std::num::NonZeroUsize>,
         prepare: impl FnOnce() -> Result<(), super::ContextError>,
     ) -> Result<(), super::ContextError> {
         let mut queue = self.lock()?;
@@ -64,6 +108,11 @@ impl PendingHints {
         // Only a successful reservation may change ownership or discard hints.
         // The callback performs a nonblocking claim or a one-time slot binding.
         prepare()?;
+        if previous.is_none() {
+            // The builder has checked Tokio's maximum semaphore size.
+            queue.capacity =
+                initial_capacity.map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.get())));
+        }
         queue.owner = Some(next);
         queue.messages.clear();
         Ok(())
@@ -79,7 +128,7 @@ impl PendingHints {
         if queue.owner.as_ref() != Some(owner) {
             return Err(super::ContextError::Stale);
         }
-        Ok(queue.messages.pop_front().map(|message| message.content))
+        Ok(queue.messages.pop_front().map(|prompt| prompt.text))
     }
 
     /// Take pending input at a safe boundary after all tool results.
@@ -88,6 +137,11 @@ impl PendingHints {
         if queue.owner.as_ref() != Some(owner) {
             return Err(super::ContextError::Stale);
         }
-        Ok(std::mem::take(&mut queue.messages).into())
+        let pending = std::mem::take(&mut queue.messages);
+        drop(queue);
+        Ok(pending
+            .into_iter()
+            .map(|prompt| Message::new(Role::User, prompt.text))
+            .collect())
     }
 }

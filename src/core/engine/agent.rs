@@ -20,7 +20,7 @@ use super::event_sender::EventSender;
 use crate::engine::{AgentBuilder, EngineContext};
 use crate::events::{EventKind, MessageId, RunId, SessionId};
 use crate::memory::SharedMemory;
-use crate::provider::{CompletionRequest, LLMClient, Message, ReasoningEffort, Role};
+use crate::provider::{CompletionRequest, LLMClient, Message, Role};
 pub(in crate::core) use dispatch::valid_recorded_completion;
 use dispatch::{AcceptedCompletion, CompletionAction};
 pub use protocol::{
@@ -135,6 +135,7 @@ impl<C: LLMClient> Agent<C> {
         user_input: &str,
         events: EventSender,
     ) -> Result<String, AgentError> {
+        let events = events.for_run(self.ctx.policy.max_preview_events);
         let run_id = RunId::fresh();
         if let Some(session) = &self.ctx.session
             && let Err(error) = session.enter()
@@ -198,6 +199,11 @@ impl<C: LLMClient> Agent<C> {
     /// Provider model selected for this agent.
     pub fn model(&self) -> &str {
         &self.ctx.model
+    }
+
+    /// Effective execution limits, including builder defaults.
+    pub fn execution_policy(&self) -> crate::ExecutionPolicy {
+        self.ctx.policy
     }
 
     /// Maximum number of model steps in a single run.
@@ -447,13 +453,14 @@ impl<C: LLMClient> Agent<C> {
             }
             self.ctx.manager().drain_pending_hints(run_id).await?;
             let messages = self.prepare_llm_call(run_id, step.get()).await?;
-            let request = CompletionRequest::new(&self.ctx.model, messages)
-                .with_stream(self.ctx.streaming)
-                .with_tools(self.ctx.tools.to_tool_defs())
-                .with_reasoning_effort(ReasoningEffort::Max);
+            let mut request =
+                CompletionRequest::new(&self.ctx.model, messages).with_stream(self.ctx.streaming);
+            request.reasoning_effort = self.ctx.policy.reasoning_effort;
+            if !self.ctx.tools.is_empty() {
+                request = request.with_tools(self.ctx.tools.to_tool_defs());
+            }
             let AcceptedCompletion {
                 message,
-                reason,
                 usage,
                 action,
                 elapsed,
@@ -463,7 +470,14 @@ impl<C: LLMClient> Agent<C> {
             let request_id = self
                 .ctx
                 .manager()
-                .accept_completion(run_id, step.get(), &message, reason, usage, elapsed)
+                .accept_completion(
+                    run_id,
+                    step.get(),
+                    &message,
+                    action.reason(),
+                    usage,
+                    elapsed,
+                )
                 .await?;
             if let Some(answer) = self
                 .handle_completion(

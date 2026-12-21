@@ -9,6 +9,56 @@ use crate::tools::{Progress, ToolRegistry};
 use futures_util::StreamExt;
 use tokio::time::Instant;
 
+/// An approved call either stopped before startup or ran for a measured
+/// duration. Even an immediate error after startup consumes one operation.
+enum ToolAttempt {
+    /// Lookup or scheduling failed before entering the tool.
+    Aborted(String),
+    /// The tool started. Failures retain their duration and any child usage.
+    Ran {
+        /// Observation shared by hooks, the next model request and the UI.
+        result: Result<String, String>,
+        /// Time since entering execute_stream, excluding queueing.
+        elapsed: std::time::Duration,
+        /// Summary attached by a delegating tool, if any.
+        child: Option<crate::events::ChildRun>,
+    },
+}
+
+impl ToolAttempt {
+    /// Classify the hook outcome without inspecting serialized timing metadata.
+    fn outcome(&self) -> ToolOutcome<'_> {
+        match self {
+            Self::Aborted(reason) => ToolOutcome::Aborted(reason),
+            Self::Ran {
+                result: Ok(text), ..
+            } => ToolOutcome::Success(text),
+            Self::Ran {
+                result: Err(error), ..
+            } => ToolOutcome::Failed(error),
+        }
+    }
+
+    /// Project into the existing event schema only at the recording boundary.
+    fn into_record(self) -> (Result<String, String>, ToolExecution) {
+        match self {
+            Self::Aborted(reason) => (Err(reason), unstarted_execution()),
+            Self::Ran {
+                result,
+                elapsed,
+                child,
+            } => (
+                result,
+                ToolExecution {
+                    elapsed: Some(elapsed),
+                    child,
+                    interventions: Vec::new(),
+                },
+            ),
+        }
+    }
+}
+
 /// State of one call from approval through result confirmation.
 enum ToolExecutionState {
     /// No decision has been made yet.
@@ -100,7 +150,7 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
             .iter()
             .map(|call| ToolExecutionSlot {
                 call,
-                context: ToolContext::new(agent.ctx.router.clone(), events.channel().cloned()),
+                context: ToolContext::for_run(agent.ctx.router.clone(), events.clone()),
                 state: ToolExecutionState::Pending,
             })
             .collect();
@@ -251,84 +301,113 @@ impl<'a, C: LLMClient> ToolExecutionBatch<'a, C> {
         let Some(index) = first else { return Ok(()) };
         if second.is_none() {
             let execution_slot = &self.execution_slots[index];
-            let (result, execution) =
+            let attempt =
                 execute_guarded(tools, execution_slot.call, &execution_slot.context).await;
-            let result = self.notify_hooks(index, result, &execution);
-            return self.finish_tool(index, result, execution).await;
+            let filtered = self.notify_hooks(index, attempt);
+            return self.finish_tool(index, filtered).await;
         }
 
         // A cancelled task returns only its task ID. Keep the request position outside it.
         let mut tasks = tokio::task::JoinSet::new();
         let mut positions = std::collections::HashMap::new();
-        for index in self.approved_indices() {
-            let execution_slot = &self.execution_slots[index];
-            let tools = tools.clone();
-            let call = execution_slot.call.clone();
-            let context = execution_slot.context.clone();
-            let task = tasks.spawn(async move { execute_guarded(&tools, &call, &context).await });
-            positions.insert(task.id(), index);
-        }
-
-        // After the first write failure, drain every task and release its hooks,
-        // but never submit another result to a recorder with uncertain state.
+        let limit = self
+            .agent
+            .ctx
+            .policy
+            .max_parallel_tools
+            .map_or(usize::MAX, |n| n.get());
+        let mut cursor = 0;
         let mut saved = Ok(());
-        while let Some(joined) = tasks.join_next_with_id().await {
-            let (task_id, (result, execution)) = match joined {
+        loop {
+            // Spawn only when capacity is free. A semaphore inside a task
+            // would still allocate every task and clone every argument.
+            while tasks.len() < limit
+                && cursor < self.execution_slots.len()
+                && saved.is_ok()
+                && !self.agent.stopping()
+            {
+                let index = cursor;
+                cursor += 1;
+                let slot = &self.execution_slots[index];
+                if !slot.is_approved() {
+                    continue;
+                }
+                let tools = tools.clone();
+                let call = slot.call.clone();
+                let context = slot.context.clone();
+                let task =
+                    tasks.spawn(async move { execute_guarded(&tools, &call, &context).await });
+                positions.insert(task.id(), index);
+            }
+            // Drain everything already dispatched, including after cancellation
+            // or an uncertain write. Never publish after a recorder failure.
+            let Some(joined) = tasks.join_next_with_id().await else {
+                break;
+            };
+            let (task_id, attempt) = match joined {
                 Ok(completed) => completed,
                 Err(error) => (
                     error.id(),
-                    (Err("Tool task cancelled".into()), unstarted_execution()),
+                    ToolAttempt::Aborted("Tool task cancelled".into()),
                 ),
             };
             let index = positions
                 .remove(&task_id)
                 .ok_or_else(|| AgentError::Memory("untracked tool task".into()))?;
-            let result = self.notify_hooks(index, result, &execution);
+            let filtered = self.notify_hooks(index, attempt);
             if saved.is_ok() {
-                saved = self.finish_tool(index, result, execution).await;
+                saved = self.finish_tool(index, filtered).await;
             }
         }
-        saved
+        if let Err(error) = saved {
+            // Earlier slots already received callbacks even when their save
+            // failed. Only the unscheduled suffix still owns reservations.
+            for index in self.approved_indices().filter(|&index| index >= cursor) {
+                self.notify_hooks(
+                    index,
+                    ToolAttempt::Aborted("recorder failed before dispatch".into()),
+                );
+            }
+            return Err(error);
+        }
+        if cursor < self.execution_slots.len() {
+            self.cancel_approved().await?;
+        }
+        Ok(())
     }
 
     /// Filter failures once before notifying hooks. Return the same observation
     /// for persistence, UI delivery and the next model request.
-    fn notify_hooks(
-        &self,
-        index: usize,
-        result: Result<String, String>,
-        execution: &ToolExecution,
-    ) -> Result<String, String> {
+    fn notify_hooks(&self, index: usize, mut attempt: ToolAttempt) -> ToolAttempt {
         let session = self.agent.session_id().as_str();
         let call = self.execution_slots[index].call;
-        let result = result.map_err(|error| {
+        let filter = |error: String| {
             let Some(tool) = self.agent.ctx.tools.get(&call.function.name) else {
                 return error;
             };
             // A broken filter must never expose the original error or its own panic.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tool.filter_error(error)))
                 .unwrap_or_else(|_| "Tool execution failed. Error details withheld.".into())
-        });
-        // Missing tools and cancelled startup jobs never entered execute_stream.
-        // Use the same start marker as the persisted execution and live metrics.
-        let outcome = match &result {
-            Ok(output) => ToolOutcome::Success(output),
-            Err(error) if execution.elapsed.is_some() => ToolOutcome::Failed(error),
-            Err(error) => ToolOutcome::Aborted(error),
         };
+        match &mut attempt {
+            ToolAttempt::Aborted(error)
+            | ToolAttempt::Ran {
+                result: Err(error), ..
+            } => {
+                *error = filter(std::mem::take(error));
+            }
+            ToolAttempt::Ran { result: Ok(_), .. } => {}
+        }
+        let outcome = attempt.outcome();
         for registration in &self.agent.ctx.hooks {
             registration.hook.on_tool_finish(session, call, outcome);
         }
-        result
+        attempt
     }
 
     /// Confirm the result before reporting success or failure to the UI.
-    async fn finish_tool(
-        &mut self,
-        index: usize,
-        result: Result<String, String>,
-        execution: ToolExecution,
-    ) -> Result<(), AgentError> {
+    async fn finish_tool(&mut self, index: usize, attempt: ToolAttempt) -> Result<(), AgentError> {
+        let (result, execution) = attempt.into_record();
         let (status, content) = match &result {
             Ok(output) => (ToolStatus::Succeeded, output),
             Err(error) => (ToolStatus::Failed, error),
@@ -397,90 +476,70 @@ fn unstarted_execution() -> ToolExecution {
     }
 }
 
-/// Drive a single tool's [`ProgressStream`](crate::tools::ProgressStream) to completion, emitting
-/// [`crate::AgentEvent::ToolProgress`] events in real-time.
-///
-/// Called from spawned tasks (parallel path) or inline (fast path).
-async fn execute_one_tool(
-    tools: &ToolRegistry,
-    tc: &ToolCall,
-    context: &ToolContext,
-    execution: &mut ToolExecution,
-    started_at: &mut Option<Instant>,
-) -> Result<String, String> {
-    // Keep synchronous tool startup off Tokio workers. Direct callers using
-    // a standalone executor can still run synchronous tools without Tokio.
-    let tool = tools
-        .get(&tc.function.name)
-        .ok_or_else(|| format!("Tool not found: {}", tc.function.name))?;
-    let started = if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        let tool = tool.clone();
-        let arguments = tc.function.arguments.clone();
-        let context = context.clone();
-        // Return the actual start instant even on panic. A cancelled queue entry
-        // never runs this closure and must leave its reservation refundable.
-        let (start, result) = runtime
-            .spawn_blocking(move || {
-                let start = Instant::now();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tool.execute_stream(&arguments, &context)
-                }));
-                (start, result)
-            })
-            .await
-            .map_err(|_| "Tool startup cancelled".to_owned())?;
-        *started_at = Some(start);
-        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    } else {
-        *started_at = Some(Instant::now());
-        tool.execute_stream(&tc.function.arguments, context)
-    };
-    let mut stream = started.map_err(|err| err.to_string())?;
-    // A sender may outlive the operation. Stop at the first terminal event
-    // and collect child usage on both success and failure before returning.
-    let result = loop {
-        match stream.next().await {
-            Some(Progress::InProgress(msg)) => {
-                context.events.tool_progress(tc, msg);
-            }
-            Some(Progress::Done(output)) => break Ok(output),
-            Some(Progress::Failed(message)) => break Err(message),
-            None => break Err("Tool stream ended without a terminal event".into()),
-        }
-    };
-    execution.child = stream.child_summary();
-    result
-}
-
-/// Keep the original call identity when either a synchronous tool or its stream panics.
+/// Keep startup off Tokio workers. Missing tools and cancelled queue entries
+/// never enter execution, so only those paths can refund reservations.
 async fn execute_guarded(
     tools: &ToolRegistry,
     call: &ToolCall,
     context: &ToolContext,
-) -> (Result<String, String>, ToolExecution) {
+) -> ToolAttempt {
     use futures_util::FutureExt;
-    // Lookup and queueing alone do not establish an execution attempt.
-    let mut started_at = None;
-    let mut execution = unstarted_execution();
-    let result = std::panic::AssertUnwindSafe(execute_one_tool(
-        tools,
-        call,
-        context,
-        &mut execution,
-        &mut started_at,
-    ))
-    .catch_unwind()
-    .await
-    .unwrap_or_else(|payload| {
-        // Preserve diagnostics for model recovery by default. Payloads can
-        // contain secrets. Apply the tool filter before sharing this text.
-        Err(format!(
-            "Tool task panicked: {}",
-            crate::engine::panic_message(&*payload)
-        ))
-    });
-    execution.elapsed = started_at.map(|start| start.elapsed());
-    (result, execution)
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let Some(tool) = tools.get(&call.function.name).cloned() else {
+        return ToolAttempt::Aborted(format!("Tool not found: {}", call.function.name));
+    };
+    let arguments = call.function.arguments.clone();
+    let startup_context = context.clone();
+    let start = move || {
+        let entered = Instant::now();
+        let stream = catch_unwind(AssertUnwindSafe(|| {
+            tool.execute_stream(&arguments, &startup_context)
+        }));
+        (entered, stream)
+    };
+    let (entered, startup) = match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => match runtime.spawn_blocking(start).await {
+            Ok(attempt) => attempt,
+            Err(_) => return ToolAttempt::Aborted("Tool startup cancelled".into()),
+        },
+        // Standalone executors can drive synchronous tools directly.
+        Err(_) => start(),
+    };
+
+    // Both startup and polling panics are charged. The caller applies the
+    // tool's error filter before exposing any diagnostic to the model.
+    let mut child = None;
+    let drive = async {
+        let mut stream = startup
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            .map_err(|err| err.to_string())?;
+        // Stop at the first terminal event even if a sender outlives the tool.
+        let result = loop {
+            match stream.next().await {
+                Some(Progress::InProgress(msg)) => context.events.tool_progress(call, msg),
+                Some(Progress::Done(output)) => break Ok(output),
+                Some(Progress::Failed(message)) => break Err(message),
+                None => break Err("Tool stream ended without a terminal event".into()),
+            }
+        };
+        child = stream.child_summary();
+        result
+    };
+    let result = AssertUnwindSafe(drive)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| {
+            Err(format!(
+                "Tool task panicked: {}",
+                crate::engine::panic_message(&*payload)
+            ))
+        });
+    ToolAttempt::Ran {
+        result,
+        elapsed: entered.elapsed(),
+        child,
+    }
 }
 
 #[cfg(test)]
@@ -866,6 +925,138 @@ mod tests {
         Ok(())
     }
 
+    /// Give four calls two slots. Hold both slots until cancellation to prove
+    /// that queued calls cannot enter the tool or consume execution metrics.
+    #[tokio::test]
+    async fn cancellation_drains_running_tools_and_aborts_the_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        /// Each invocation remains active until the controller joins the barrier.
+        struct GatedTool {
+            /// Count actual dispatches, including any unexpected oversubscription.
+            starts: Arc<AtomicUsize>,
+            /// Wait for the controller to observe both started tools.
+            entered: Arc<Barrier>,
+            /// Release both tools only after cancellation.
+            release: Arc<Barrier>,
+        }
+
+        impl crate::Tool for GatedTool {
+            fn name(&self) -> &str {
+                "gated"
+            }
+            fn description(&self) -> &str {
+                "Wait for the test controller"
+            }
+            fn parameter_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+            fn execute_stream(
+                &self,
+                _: &str,
+                _: &ToolContext,
+            ) -> Result<crate::ProgressStream, ToolError> {
+                if self.starts.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    return Err(ToolError::Execution("extra tool dispatched".into()));
+                }
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Ok(crate::ProgressStream::new(Box::pin(
+                    futures_util::stream::once(async move {
+                        entered.wait().await;
+                        release.wait().await;
+                        Progress::Done("finished".into())
+                    }),
+                )))
+            }
+        }
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(3));
+        let release = Arc::new(Barrier::new(3));
+        let mut batch = plain_response("");
+        batch.choices[0].finish_reason = Some(FinishReason::ToolCalls);
+        batch.choices[0].message.tool_calls = Some(
+            (0..4)
+                .map(|index| ToolCall {
+                    index,
+                    id: index.to_string(),
+                    kind: ToolCallKind::Function,
+                    function: ToolCallFunction {
+                        name: "gated".into(),
+                        arguments: "{}".into(),
+                    },
+                })
+                .collect(),
+        );
+        let client = ScriptedClient {
+            responses: Mutex::new(VecDeque::from([batch])),
+        };
+        let metrics = Arc::new(crate::observability::RunMetrics::new());
+        let agent = Agent::builder(client, "test")
+            .streaming(false)
+            .metrics(metrics.clone())
+            .execution_policy(crate::ExecutionPolicy {
+                max_parallel_tools: std::num::NonZeroUsize::new(2),
+                ..Default::default()
+            })
+            .tool(GatedTool {
+                starts: starts.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            })
+            .build()?;
+        let control = agent.commands();
+        let (result, cancelled) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(agent.run("go"), async {
+                entered.wait().await;
+                let cancelled = control.send(crate::UserCommand::CancelGeneration);
+                release.wait().await;
+                cancelled
+            })
+        })
+        .await?;
+        cancelled?;
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(metrics.snapshot().tool_calls, 2);
+        let memory = agent.memory().read()?;
+        crate::memory::validate_pairs(memory.messages())?;
+        let observations: Vec<_> = memory
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            observations,
+            [
+                "finished",
+                "finished",
+                "Cancelled before dispatch",
+                "Cancelled before dispatch"
+            ]
+        );
+        Ok(())
+    }
+
+    /// A zero duration is a valid started attempt, distinct from never running.
+    #[test]
+    fn zero_duration_failure_is_charged_and_aborted_attempt_is_not() {
+        let ran = ToolAttempt::Ran {
+            result: Err("failed".into()),
+            elapsed: Duration::ZERO,
+            child: None,
+        };
+        assert!(matches!(ran.outcome(), ToolOutcome::Failed("failed")));
+        assert_eq!(ran.into_record().1.elapsed, Some(Duration::ZERO));
+        let skipped = ToolAttempt::Aborted("skipped".into());
+        assert!(matches!(skipped.outcome(), ToolOutcome::Aborted("skipped")));
+        assert_eq!(skipped.into_record().1.elapsed, None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn parallel_results_follow_completion_but_memory_keeps_request_order() {
         use crate::tools::{ProgressStream, Tool};
@@ -1014,6 +1205,10 @@ mod tests {
             .metrics(metrics.clone())
             .streaming(false)
             .session(session)
+            .execution_policy(crate::ExecutionPolicy {
+                max_parallel_tools: std::num::NonZeroUsize::new(2),
+                ..Default::default()
+            })
             .hook(Reject)
             .tool(Batch(Default::default()))
             .build()

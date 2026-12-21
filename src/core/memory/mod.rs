@@ -9,6 +9,7 @@ mod manager;
 mod patch;
 mod shared;
 pub use hints::PendingHints;
+pub(in crate::core) use hints::QueuedPrompt;
 pub use manager::MemoryEditor;
 pub(in crate::core) use manager::MemoryManager;
 pub(crate) use patch::validate_pairs;

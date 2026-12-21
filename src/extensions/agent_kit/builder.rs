@@ -23,6 +23,8 @@ pub struct BuildConfig {
     pub max_retries: usize,
     /// Enable SSE streaming (default true).
     pub streaming: bool,
+    /// Provider deadlines and resource bounds shared by all runs.
+    pub policy: crate::engine::ExecutionPolicy,
     /// Shared memory override — auto-created (with the system prompt
     /// seeded) when `None`.
     pub memory: Option<SharedMemory>,
@@ -42,6 +44,7 @@ impl std::fmt::Debug for BuildConfig {
             .field("max_steps", &self.max_steps)
             .field("max_retries", &self.max_retries)
             .field("streaming", &self.streaming)
+            .field("policy", &self.policy)
             .field("session", &self.session.is_some())
             .field("metrics", &self.metrics.is_some())
             .field("memory", &self.memory.is_some())
@@ -57,6 +60,7 @@ impl Default for BuildConfig {
             max_steps: crate::engine::DEFAULT_MAX_STEPS,
             max_retries: crate::engine::DEFAULT_MAX_RETRIES,
             streaming: crate::engine::DEFAULT_STREAMING,
+            policy: Default::default(),
             memory: None,
             session: None,
             metrics: None,
@@ -85,6 +89,20 @@ impl BuildConfig {
 
     pub fn streaming(mut self, on: bool) -> Self {
         self.streaming = on;
+        self
+    }
+
+    /// Set the main model's reasoning effort, or pass `None` for the provider
+    /// default. Other limits stay intact. A later `execution_policy` replaces
+    /// the whole policy, including this setting.
+    pub fn reasoning_effort(mut self, effort: impl Into<Option<crate::ReasoningEffort>>) -> Self {
+        self.policy.reasoning_effort = effort.into();
+        self
+    }
+
+    /// Replace all model parameters and resource limits. Validation runs at build time.
+    pub fn execution_policy(mut self, policy: crate::engine::ExecutionPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -188,7 +206,8 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
             .registrations(self.config.extra_hooks)
             .max_steps(self.config.max_steps)
             .max_retries(self.config.max_retries)
-            .streaming(self.config.streaming);
+            .streaming(self.config.streaming)
+            .execution_policy(self.config.policy);
         if let Some(metrics) = self.config.metrics {
             builder = builder.metrics(metrics);
         }

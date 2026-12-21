@@ -259,8 +259,8 @@ pub struct AllowedCommandsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct QuotaConfig {
-    /// Maximum tool-calling steps per session (already enforced by the
-    /// engine, mirrored here for completeness).
+    /// Maximum confirmed model responses requesting tools per session.
+    /// A shared ResourceTracker retains this count across runs in memory.
     pub max_steps_per_session: usize,
     /// Maximum number of shell commands running concurrently.
     pub max_concurrent_shells: usize,

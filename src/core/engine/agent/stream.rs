@@ -9,7 +9,9 @@ use crate::provider::{
 };
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
 use std::time::Duration;
+#[cfg(test)]
 use tokio::sync::mpsc;
 
 impl<C: LLMClient> Agent<C> {
@@ -21,35 +23,28 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// A provider may send usage in a separate chunk after the finish reason.
     /// Drain to EOF before validating the response.  Each read has its own
-    /// 120-second timeout, including the wait for trailing usage.
+    /// configurable idle timeout, including the wait for trailing usage.
     pub(super) async fn stream_completion(
         &self,
         request: CompletionRequest,
         events: &EventSender,
         report: &mut AttemptFailure,
     ) -> Result<(Message, FinishReason), AgentError> {
-        let mut stream = self.ctx.llm.stream(request).await?;
+        let mut stream = self
+            .ctx
+            .policy
+            .request(self.ctx.llm.stream(request))
+            .await?;
         report.stage = FailureStage::Stream;
-        // ── Per-chunk timeout — prevents hanging forever on a stalled
-        //    SSE connection.  120s is long enough for the provider to
-        //    generate a very large token, but short enough that the user
-        //    isn't waiting indefinitely.
-        const STREAM_CHUNK_TIMEOUT_SECS: u64 = 120;
-
-        // ── Inner loop: drain the SSE stream chunk by chunk ──
+        let idle_limit = self.ctx.policy.stream_idle_timeout;
         let mut completion = CompletionStreamAccumulator::new();
         loop {
-            let chunk_result = match tokio::time::timeout(
-                Duration::from_secs(STREAM_CHUNK_TIMEOUT_SECS),
-                stream.next(),
-            )
-            .await
-            {
+            let chunk_result = match tokio::time::timeout(idle_limit, stream.next()).await {
                 Ok(Some(result)) => result,
                 Ok(None) => break, // validate completion after draining usage
                 Err(_elapsed) => {
                     tracing::error!(
-                        timeout_secs = STREAM_CHUNK_TIMEOUT_SECS,
+                        ?idle_limit,
                         "SSE stream timed out — no chunk received from provider",
                     );
                     return Err(AgentError::StreamTimeout);
@@ -57,8 +52,8 @@ impl<C: LLMClient> Agent<C> {
             };
             let chunk = chunk_result?;
             completion.ingest(&chunk)?;
-            if let Some(tx) = events.channel() {
-                emit_chunk_events(tx, &chunk, &mut completion);
+            if events.channel().is_some() {
+                emit_chunk_events(events, &chunk, &mut completion);
             }
             report.usage = completion.usage.clone();
             report.reason = completion.finish_reason.clone();
@@ -286,16 +281,16 @@ impl CompletionStreamAccumulator {
 /// Announce only accepted choice-zero deltas and newly identified tools.
 /// UI disconnection does not interrupt the model request.
 fn emit_chunk_events(
-    tx: &mpsc::UnboundedSender<AgentEvent>,
+    events: &EventSender,
     chunk: &StreamChunk,
     completion: &mut CompletionStreamAccumulator,
 ) {
     for choice in chunk.choices.iter().filter(|choice| choice.index == 0) {
         if let Some(ref c) = choice.delta.content {
-            let _ = tx.send(AgentEvent::Token(c.clone()));
+            events.preview(|| AgentEvent::Token(c.clone()));
         }
         if let Some(ref r) = choice.delta.reasoning_content {
-            let _ = tx.send(AgentEvent::ReasoningToken(r.clone()));
+            events.preview(|| AgentEvent::ReasoningToken(r.clone()));
         }
     }
 
@@ -303,7 +298,7 @@ fn emit_chunk_events(
     // This gives the TUI immediate feedback — the tool name appears
     // with a spinner while arguments are still streaming in.
     for (id, name) in completion.take_announcements() {
-        let _ = tx.send(AgentEvent::ToolCallStart { id, name });
+        events.send(|| AgentEvent::ToolCallStart { id, name });
     }
 }
 
@@ -429,7 +424,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stalled_stream_can_time_out_or_be_cancelled_without_committing_an_answer() {
+    async fn stalled_stream_can_time_out_or_be_cancelled_without_committing_an_answer()
+    -> Result<(), Box<dyn std::error::Error>> {
         struct Stalled(Arc<tokio::sync::Notify>);
         impl LLMClient for Stalled {
             async fn generate(
@@ -450,16 +446,28 @@ mod tests {
             }
         }
         let entered = Arc::new(tokio::sync::Notify::new());
-        let agent = Agent::builder(Stalled(entered.clone()), "m")
-            .build()
-            .unwrap();
+        let agent = Agent::builder(Stalled(entered.clone()), "m").build()?;
         let start = tokio::time::Instant::now();
         assert!(matches!(
             agent.run("hi").await,
             Err(AgentError::StreamTimeout)
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(120));
-        assert_eq!(agent.memory().read().unwrap().len(), 1);
+        assert_eq!(agent.memory().read()?.len(), 1);
+
+        // A custom idle limit starts only after opening the stream.
+        let custom = Agent::builder(Stalled(entered.clone()), "m")
+            .execution_policy(crate::ExecutionPolicy {
+                stream_idle_timeout: Duration::from_secs(4),
+                ..Default::default()
+            })
+            .build()?;
+        let custom_start = tokio::time::Instant::now();
+        assert!(matches!(
+            custom.run("idle").await,
+            Err(AgentError::StreamTimeout)
+        ));
+        assert_eq!(custom_start.elapsed(), Duration::from_secs(4));
 
         // A command interrupts a stalled provider without a separately wired watch.
         // The next invocation should reach the provider and time out normally.
@@ -478,14 +486,13 @@ mod tests {
         use crate::persistence::{Session, load_trajectory};
         let entered = Arc::new(tokio::sync::Notify::new());
         let store = Arc::new(crate::in_ram::InRAMStore::new());
-        let session = Session::create(store.clone()).await.unwrap();
+        let session = Session::create(store.clone()).await?;
         let id = session.id();
         let (stop, signal) = tokio::sync::watch::channel(false);
         let agent = Agent::new(
             EngineContext::from_session(Stalled(entered.clone()), session, Default::default(), "m")
                 .cancellation(signal)
-                .build()
-                .unwrap(),
+                .build()?,
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (result, ()) = tokio::join!(agent.run_with_events("cancel", tx), async {
@@ -493,7 +500,7 @@ mod tests {
             stop.send(true).unwrap();
         });
         assert!(matches!(result, Err(AgentError::Cancelled)));
-        agent.close().await.unwrap();
+        agent.close().await?;
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
@@ -506,7 +513,7 @@ mod tests {
                 .count(),
             1
         );
-        let history = load_trajectory(store.as_ref(), id).await.unwrap();
+        let history = load_trajectory(store.as_ref(), id).await?;
         assert!(history.unfinished_runs().is_empty());
         assert_eq!(
             history
@@ -515,5 +522,6 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
     }
 }

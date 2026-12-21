@@ -77,11 +77,22 @@ impl From<super::AgentError> for WorkerFailure {
     }
 }
 
+/// Only ordered operations enter the mailbox. Approvals route directly,
+/// and shutdown closes the sender regardless of prompt capacity.
+pub(super) enum WorkerCommand {
+    /// Carry the original admission permit through to the hint queue.
+    Run(crate::memory::QueuedPrompt),
+    /// Stop the current run, if any.
+    CancelGeneration,
+    /// Drain the current run and clear the session before the next input.
+    ClearContext,
+}
+
 /// Mailbox and shared completion receipt for all external handle clones.
 #[derive(Clone)]
 pub(super) struct AgentWorkerHandle {
     /// Take the only sender on shutdown so every clone rejects later submissions.
-    pub(super) input: Arc<Mutex<Option<mpsc::UnboundedSender<UserCommand>>>>,
+    pub(super) input: Arc<Mutex<Option<mpsc::UnboundedSender<WorkerCommand>>>>,
     /// Published after the writer has closed, including shutdown failures.
     pub(super) finished: watch::Receiver<Option<Result<(), Arc<WorkerFailure>>>>,
 }
@@ -140,13 +151,23 @@ impl AgentHandle {
                 .as_ref()
                 .filter(|tx| !tx.is_closed())
                 .ok_or(UserCommandError::Closed)?;
-            if matches!(command, UserCommand::Shutdown) {
-                input.take();
-                return Ok(());
-            }
-            if !matches!(command, UserCommand::InterventionResponse { .. }) {
-                return sender.send(command).map_err(|_| UserCommandError::Closed);
-            }
+            let queued = match command {
+                UserCommand::Run(text) => WorkerCommand::Run(self.hints.reserve(text)?),
+                UserCommand::ClearContext => WorkerCommand::ClearContext,
+                UserCommand::CancelGeneration => WorkerCommand::CancelGeneration,
+                UserCommand::Shutdown => {
+                    input.take();
+                    return Ok(());
+                }
+                UserCommand::InterventionResponse {
+                    request_id,
+                    response,
+                } => {
+                    drop(input);
+                    return self.reply(request_id, response);
+                }
+            };
+            return sender.send(queued).map_err(|_| UserCommandError::Closed);
         }
         match command {
             UserCommand::ClearContext | UserCommand::Shutdown => {
@@ -167,14 +188,23 @@ impl AgentHandle {
                 request_id,
                 response,
             } => {
-                if !matches!(*self.run_state.borrow(), AgentRunState::Running(_)) {
-                    return Err(UserCommandError::Inactive);
-                }
-                // Release the state guard before a potentially blocking send.
-                if !self.router.route(&request_id, response) {
-                    return Err(UserCommandError::InterventionUnavailable(request_id));
-                }
+                return self.reply(request_id, response);
             }
+        }
+        Ok(())
+    }
+
+    /// Route a reply without consuming prompt capacity or holding the inbox lock.
+    fn reply(
+        &self,
+        request_id: String,
+        response: InterventionResponse,
+    ) -> Result<(), UserCommandError> {
+        if !matches!(*self.run_state.borrow(), AgentRunState::Running(_)) {
+            return Err(UserCommandError::Inactive);
+        }
+        if !self.router.route(&request_id, response) {
+            return Err(UserCommandError::InterventionUnavailable(request_id));
         }
         Ok(())
     }
@@ -214,8 +244,12 @@ impl AgentHandle {
     }
 
     /// Queue accepted text during a managed turn, including its cancellation drain.
-    pub(super) fn enqueue(&self, session: &SessionId, text: String) -> Result<(), ContextError> {
-        self.hints.push(session, text)
+    pub(super) fn enqueue(
+        &self,
+        session: &SessionId,
+        prompt: crate::memory::QueuedPrompt,
+    ) -> Result<(), ContextError> {
+        self.hints.enqueue(session, prompt)
     }
 
     /// Stop the current invocation once, releasing any pending approvals.

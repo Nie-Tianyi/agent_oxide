@@ -157,6 +157,18 @@ impl SandboxHook {
 
 #[crate::async_trait]
 impl AgentHook for SandboxHook {
+    /// Count the batch before any individual approval. Plain replies and
+    /// provider retries do not consume the sandbox's session step quota.
+    fn on_llm_end(&self, session_id: &str, response: &crate::Message) {
+        if response
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            self.resource_tracker.begin_tool_step(session_id);
+        }
+    }
+
     /// Hold a local guard during the approval prompt. Any early return refunds
     /// it without holding either accounting lock while waiting for the user.
     async fn before_tool_call(
@@ -439,6 +451,43 @@ mod tests {
     }
 
     // ── Slot lifecycle pairing ─────────────────────────────────────
+
+    /// Multiple calls share one step. Session handoff retains the old
+    /// budget until the application explicitly retires the tracker entry.
+    #[tokio::test]
+    async fn tool_steps_count_batches_and_isolate_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut config = SandboxConfig::default();
+        config.quotas.max_steps_per_session = 1;
+        let tracker = Arc::new(ResourceTracker::new(&config));
+        let hook = SandboxHook::new(
+            ShellFilter::from_config(&config),
+            tracker.clone(),
+            Arc::new(AuditLogger::new(&config, tmp.path())),
+        );
+        let calls = [read_call("first"), read_call("second")];
+        let batch = crate::Message::assistant_with_tools("", calls.to_vec());
+        let context = ToolContext::default();
+        hook.on_llm_end("a", &crate::Message::new(crate::Role::Assistant, "done"));
+        for session in ["a", "b"] {
+            hook.on_llm_end(session, &batch);
+            for call in &calls {
+                hook.before_tool_call(session, call, &context).await?;
+                hook.on_tool_finish(session, call, ToolOutcome::Success("done"));
+            }
+        }
+        hook.on_llm_end("a", &batch);
+        assert!(
+            matches!(hook.before_tool_call("a", &calls[0], &context).await,
+            Err(AgentError::ToolRejected { reason, .. }) if reason.contains("tool-calling steps"))
+        );
+        tracker.finish_session("a");
+        hook.on_llm_end("a", &batch);
+        hook.before_tool_call("a", &calls[0], &context).await?;
+        hook.on_tool_finish("a", &calls[0], ToolOutcome::Success("done"));
+        Ok(())
+    }
 
     /// Limit concurrent shells to one so a leaked slot blocks the next command.
     /// The operation budget can be smaller than a single model response.

@@ -49,6 +49,8 @@ pub struct EngineContext<C: LLMClient> {
     pub max_retries: usize,
     /// Whether to use SSE streaming.
     pub streaming: bool,
+    /// Provider deadlines and resource bounds shared by all runs.
+    pub(super) policy: crate::engine::ExecutionPolicy,
     /// Queue for user hints injected during active runs.
     /// Drained at the start of each ReAct loop iteration.
     pub(crate) pending_hints: PendingHints,
@@ -148,6 +150,8 @@ pub struct EngineContextBuilder<C: LLMClient> {
     max_retries: usize,
     /// Whether model responses are streamed.
     streaming: bool,
+    /// Limits checked before claiming the context.
+    policy: super::ExecutionPolicy,
     /// Queue for input received during a run.
     pending_hints: PendingHints,
     /// Optional application-owned stop signal.
@@ -169,6 +173,7 @@ impl<C: LLMClient> EngineContextBuilder<C> {
             max_steps: super::DEFAULT_MAX_STEPS,
             max_retries: super::DEFAULT_MAX_RETRIES,
             streaming: super::DEFAULT_STREAMING,
+            policy: Default::default(),
             pending_hints: PendingHints::default(),
             cancellation: None,
         }
@@ -229,6 +234,20 @@ impl<C: LLMClient> EngineContextBuilder<C> {
         self
     }
 
+    /// Set the main model's reasoning effort, or pass `None` for the provider
+    /// default. Other limits stay intact. A later `execution_policy` replaces
+    /// the whole policy, including this setting.
+    pub fn reasoning_effort(mut self, effort: impl Into<Option<crate::ReasoningEffort>>) -> Self {
+        self.policy.reasoning_effort = effort.into();
+        self
+    }
+
+    /// Replace all model parameters and resource limits. Validation runs at build time.
+    pub fn execution_policy(mut self, policy: crate::engine::ExecutionPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// Provide a shared pending-hints queue for user messages injected
     /// during active agent runs (default: empty queue).
     ///
@@ -269,6 +288,7 @@ impl<C: LLMClient> EngineContextBuilder<C> {
     /// # Errors
     /// Reject multiple recorders, poisoned memory and unpaired tool messages.
     pub fn build(mut self) -> Result<EngineContext<C>, AgentError> {
+        self.policy.validate()?;
         // A session already owns a recorder. Validate before attaching its memory.
         let recorders = self.delivery.recorders.len() + usize::from(self.session.is_some());
         if recorders > 1 {
@@ -292,12 +312,17 @@ impl<C: LLMClient> EngineContextBuilder<C> {
 
         // Sessions reserve their view at creation. Claim detached memory only
         // once the remaining configuration has passed validation.
-        self.pending_hints.bind(None, session_id.clone(), || {
-            if self.session.is_none() {
-                memory.claim()?;
-            }
-            Ok(())
-        })?;
+        self.pending_hints.bind(
+            None,
+            session_id.clone(),
+            self.policy.max_pending_prompts,
+            || {
+                if self.session.is_none() {
+                    memory.claim()?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(EngineContext {
             session_id,
             memory,
@@ -311,6 +336,7 @@ impl<C: LLMClient> EngineContextBuilder<C> {
             max_steps: self.max_steps,
             max_retries: self.max_retries,
             streaming: self.streaming,
+            policy: self.policy,
             pending_hints: self.pending_hints,
             cancellation: self.cancellation,
         })

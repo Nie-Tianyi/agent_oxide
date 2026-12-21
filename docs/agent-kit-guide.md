@@ -82,6 +82,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 2. Reference
 
+Generation preserves raw text for `String` and its aliases. If the model
+returns `"hello"`, the quotes remain in the result. A transparent newtype
+around `String` requests JSON and decodes that same response to `hello`.
+The prompt, retries and parser use the same output type. Generic callers
+of `run_generation` must use a `'static` result type.
+
 ### 2.1 `#[derive(Agent)]` — defining an agent
 
 Applied to a struct, it generates:
@@ -289,6 +295,10 @@ creating the session. Call `engine_agent.close().await?` before reopening it.
 ```rust
 // Style 1: chained builder.
 let config = agent_oxide::agent_kit::BuildConfig::default()
+    .execution_policy(agent_oxide::ExecutionPolicy {
+        max_parallel_tools: std::num::NonZeroUsize::new(4),
+        ..Default::default()
+    })
     .max_steps(50)
     .max_retries(3)
     .hook(SandboxHook::new(...))          // uses the main client

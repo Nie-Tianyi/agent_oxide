@@ -57,9 +57,14 @@ impl ToolContext {
         router: Arc<ResponseRouter>,
         events: Option<mpsc::UnboundedSender<AgentEvent>>,
     ) -> Self {
+        Self::for_run(router, EventSender::new(events))
+    }
+
+    /// Share preview limits across calls while keeping separate intervention logs.
+    pub(super) fn for_run(router: Arc<ResponseRouter>, events: EventSender) -> Self {
         Self {
             router,
-            events: EventSender::new(events),
+            events,
             interventions: Arc::default(),
         }
     }

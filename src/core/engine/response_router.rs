@@ -24,11 +24,8 @@ impl ResponseRouter {
         }
     }
 
-    /// Register a fresh request. Return false if cancellation or lock poisoning
-    /// prevents registration. Dropping the sender disconnects its receiver.
-    ///
-    /// # Panics
-    /// Panics on reuse of a pending request ID.
+    /// Reserve an unused ID. On conflict keep the original waiter and
+    /// return false, as for cancellation or a poisoned router.
     pub fn register(&self, request_id: String, tx: oneshot::Sender<InterventionResponse>) -> bool {
         let Ok(mut senders) = self.senders.lock() else {
             tracing::error!("response router lock poisoned");
@@ -37,8 +34,10 @@ impl ResponseRouter {
         if self.suspended.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let previous = senders.insert(request_id, tx);
-        assert!(previous.is_none(), "duplicate request_id in ResponseRouter");
+        let std::collections::hash_map::Entry::Vacant(slot) = senders.entry(request_id) else {
+            return false;
+        };
+        slot.insert(tx);
         true
     }
 
@@ -208,15 +207,23 @@ mod tests {
         assert!(!delivered);
     }
 
+    /// A caller reusing a pending ID must not disconnect unrelated requests.
     #[test]
-    #[should_panic(expected = "duplicate request_id")]
-    fn test_duplicate_register_panics() {
+    fn duplicate_registration_preserves_the_first_waiter_and_router() {
         let router = ResponseRouter::new();
-        let (tx1, _rx1) = oneshot::channel();
-        let (tx2, _rx2) = oneshot::channel();
-
-        router.register("dup".into(), tx1);
-        router.register("dup".into(), tx2); // panics
+        let (first, mut original) = oneshot::channel();
+        let (duplicate, mut rejected) = oneshot::channel();
+        assert!(router.register("dup".into(), first));
+        assert!(!router.register("dup".into(), duplicate));
+        assert!(matches!(
+            rejected.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(router.route("dup", make_response(Some(1))));
+        assert!(matches!(original.try_recv(), Ok(reply) if reply.chosen == Some(1)));
+        let (other, _receiver) = oneshot::channel();
+        assert!(router.register("other".into(), other));
+        assert!(router.route("other", make_response(None)));
     }
 
     #[test]

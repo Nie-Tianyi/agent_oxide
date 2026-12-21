@@ -44,6 +44,8 @@ pub struct SubagentTool<C: LLMClient + Clone + 'static> {
     config: SubagentConfig,
     subagent_tools: Arc<ToolRegistry>,
     parent_memory: SharedMemory,
+    /// Limits apply independently to each child invocation.
+    policy: crate::ExecutionPolicy,
     /// Construct fresh policy hooks for each independent child invocation.
     child_hooks: Arc<dyn Fn() -> Vec<Box<dyn crate::AgentHook>> + Send + Sync>,
     /// Tool name — the definition name the parent LLM calls.
@@ -116,9 +118,16 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
             subagent_tools,
             parent_memory,
             child_hooks: Arc::new(Vec::new),
+            policy: Default::default(),
             tool_name,
             tool_description,
         }
+    }
+
+    /// Set independent child limits. Invalid limits fail child assembly before dispatch.
+    pub fn with_execution_policy(mut self, policy: crate::ExecutionPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Install a factory for child approval, quota and audit hooks. Parent
@@ -176,6 +185,7 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
         let run = SubagentRun {
             child_metrics: child_metrics.clone(),
             hooks: (self.child_hooks)(),
+            policy: self.policy,
             description: args.description,
             prompt: args.prompt,
             progress_tx,
@@ -201,6 +211,8 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
 
 /// Inputs and per-run state for one invocation of a subagent.
 struct SubagentRun {
+    /// Limits used to build this isolated child.
+    policy: crate::ExecutionPolicy,
     /// Per-invocation policy hooks registered before the first request.
     hooks: Vec<Box<dyn crate::AgentHook>>,
     /// Isolated counters remain readable after cancellation.
@@ -223,6 +235,7 @@ async fn run_subagent<C: LLMClient + 'static>(
     run: SubagentRun,
 ) {
     let SubagentRun {
+        policy,
         child_metrics,
         hooks,
         description,
@@ -239,6 +252,7 @@ async fn run_subagent<C: LLMClient + 'static>(
     let ctx = EngineContext::builder(llm, memory, subagent_tools, &config.model)
         .response_router(router.clone())
         .hooks(hooks)
+        .execution_policy(policy)
         .max_steps(config.max_steps)
         .max_retries(config.max_retries)
         .streaming(config.streaming)
@@ -754,6 +768,13 @@ mod tests {
                 request: CompletionRequest,
             ) -> Result<BoxStream<'static, Result<StreamChunk, ProviderError>>, ProviderError>
             {
+                // Child policy must not leak into the parent's next step.
+                let expected = if request.model == "parent" {
+                    crate::ReasoningEffort::Max
+                } else {
+                    crate::ReasoningEffort::Low
+                };
+                assert_eq!(request.reasoning_effort, Some(expected));
                 let (delta, reason) = if request.model == "parent" && request.messages.len() == 1 {
                     (
                         json!({"tool_calls":[{"index":0,"id":"parent-call","type":"function","function":{"name":"research","arguments":json!({"description":"task","prompt":"private input"}).to_string()}}]}),
@@ -783,7 +804,11 @@ mod tests {
             &ToolRegistry::new(),
             session.shared_memory(),
             "child",
-        );
+        )
+        .with_execution_policy(crate::ExecutionPolicy {
+            reasoning_effort: Some(crate::ReasoningEffort::Low),
+            ..Default::default()
+        });
         let metrics = Arc::new(RunMetrics::new());
         let agent = Agent::builder(Delegation, "parent")
             .session(session)
@@ -837,9 +862,10 @@ mod tests {
             }
             async fn stream(
                 &self,
-                _: CompletionRequest,
+                request: CompletionRequest,
             ) -> Result<BoxStream<'static, Result<StreamChunk, ProviderError>>, ProviderError>
             {
+                assert_eq!(request.reasoning_effort, None);
                 let n = self.1.fetch_add(1, Ordering::Relaxed);
                 if n == 0 {
                     return Err(ProviderError::http_message("retry"));
@@ -884,6 +910,10 @@ mod tests {
             let run = SubagentRun {
                 child_metrics: child.clone(),
                 hooks: Vec::new(),
+                policy: crate::ExecutionPolicy {
+                    reasoning_effort: None,
+                    ..Default::default()
+                },
                 description: case.into(),
                 prompt: "go".into(),
                 progress_tx,

@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 pub struct ResourceTracker {
     /// The same lock protects admission and all counters, including across hooks.
     sessions: Mutex<HashMap<String, SessionStats>>,
+    /// Limit on model responses requesting tools, across runs.
+    max_steps_per_session: usize,
     /// Maximum completed plus pending operations per session.
     max_total_operations: usize,
     /// Maximum outstanding shell approvals per session.
@@ -20,6 +22,8 @@ pub struct ResourceTracker {
 /// Reservations count towards the total immediately and are refundable until committed.
 #[derive(Default)]
 struct SessionStats {
+    /// Count whole confirmed tool batches, independent of their call count.
+    tool_steps: usize,
     /// Successes and failures from this session's current and previous runs.
     completed: usize,
     /// Shell reservations also occupy concurrent execution slots.
@@ -51,9 +55,21 @@ impl ResourceTracker {
     pub fn new(config: &SandboxConfig) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            max_steps_per_session: config.quotas.max_steps_per_session,
             max_total_operations: config.quotas.max_total_operations,
             max_concurrent_shells: config.quotas.max_concurrent_shells,
         }
+    }
+
+    /// Count a confirmed tool-calling response once before its approvals.
+    /// Rejections still consumed the model step. No tool slot is reserved here.
+    pub(super) fn begin_tool_step(&self, session_id: &str) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stats = sessions.entry(session_id.to_owned()).or_default();
+        stats.tool_steps = stats.tool_steps.saturating_add(1);
     }
 
     /// Reserve one operation and, for shell calls, one concurrent shell slot.
@@ -70,6 +86,12 @@ impl ResourceTracker {
             .unwrap_or_else(|error| error.into_inner());
         let stats = sessions.entry(session_id.to_owned()).or_default();
 
+        if self.max_steps_per_session == 0 || stats.tool_steps > self.max_steps_per_session {
+            return Err(format!(
+                "session quota exceeded: {} tool-calling steps",
+                self.max_steps_per_session
+            ));
+        }
         // All approvals in a batch can arrive before the first completion.
         let used = stats
             .completed

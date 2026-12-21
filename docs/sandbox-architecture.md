@@ -28,6 +28,13 @@ Code: [`src/extensions/sandbox/sandbox_hook.rs`](../src/extensions/sandbox/sandb
 
 ### Session quotas
 
+`SandboxHook::on_llm_end` counts each confirmed response requesting one or
+more tools as one step. Ordinary replies cost no steps. After the first
+`max_steps_per_session` batches (default 50), the hook denies every further
+tool call in that session before reserving an operation. Zero blocks the
+first batch. Denying a call never refunds the model step. Direct calls to
+`ResourceTracker::check` alone cannot identify model batch boundaries.
+
 Every approval reserves one operation under the tracker's lock. Shell calls
 also reserve a concurrent shell slot in the same check. The lock is released
 before a user prompt. Both completed and pending calls count against

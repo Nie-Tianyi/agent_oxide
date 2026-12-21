@@ -45,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let agent = Agent::builder(client, "deepseek-chat")
         .system_prompt("You are a helpful assistant.")
+        .reasoning_effort(ReasoningEffort::Low)
         .build()?;
 
     let answer = agent.run("What is 2+2?").await?;
@@ -52,6 +53,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Execution limits
+
+Both builders and Agent Kit's `BuildConfig` accept `.reasoning_effort(ReasoningEffort::Low)`
+or `.reasoning_effort(None)` for the provider default. If you also set a full
+execution policy, call `.reasoning_effort(...)` last to override just that field.
+
+Pass the same policy to `Agent::builder`, `EngineContext::builder` or Agent Kit's
+`BuildConfig` with `.execution_policy(policy)`. Apply it separately to child
+agents with `SubagentTool::with_execution_policy`.
+
+```rust
+use agent_oxide::ExecutionPolicy;
+use std::{num::NonZeroUsize, time::Duration};
+
+let policy = ExecutionPolicy {
+    request_timeout: Some(Duration::from_secs(30)),
+    model_step_timeout: Some(Duration::from_secs(90)),
+    max_parallel_tools: NonZeroUsize::new(4),
+    max_pending_prompts: NonZeroUsize::new(16),
+    max_preview_events: Some(1_000),
+    ..Default::default()
+};
+```
+
+Defaults select maximum reasoning effort and a 120-second stream idle timeout.
+Set `reasoning_effort` to `None` to use the provider's choice. Other limits are
+opt-in. The request timer covers one reply or stream opening. The model step
+timer covers retries, backoff and streaming. Durable writes finish even if the
+deadline passes. Hooks and tools have no execution deadline under this policy.
+
+Tool slots refill as calls finish. Cancellation drains started calls and skips
+queued calls. Pending prompts keep their slot when transferred to the hint
+queue. A full queue returns `UserCommandError::Hint(ContextError::PromptQueueFull)`
+immediately. Cancellation and approval responses remain available.
+
+The preview budget counts token, reasoning and tool progress events per run.
+Zero suppresses previews. Keep draining the unbounded event channel for
+approvals, lifecycle events and final results. The budget does not bound bytes.
 
 ## NOOA — NVIDIA OO Agents style (Agent Kit)
 

@@ -35,6 +35,7 @@ mod event_sender;
 mod hooks;
 pub mod intervention;
 mod panic;
+mod policy;
 mod response_router;
 
 pub(in crate::core) use agent::valid_recorded_completion;
@@ -47,6 +48,7 @@ pub use commands::{AgentHandle, UserCommand, UserCommandError, UserCommandSender
 pub use context::{EngineContext, EngineContextBuilder};
 pub use hooks::{AgentHook, HookContext, HookRegistration};
 pub use panic::panic_message;
+pub use policy::ExecutionPolicy;
 pub use response_router::{ResponseRouter, next_request_id};
 
 pub(crate) const DEFAULT_MAX_STEPS: usize = 50;

@@ -22,6 +22,17 @@ pub(super) enum CompletionAction {
     ContinueGeneration,
 }
 
+impl CompletionAction {
+    /// Derive the sole valid recorded reason for this transition.
+    pub(super) fn reason(&self) -> FinishReason {
+        match self {
+            Self::FinalAnswer => FinishReason::Stop,
+            Self::ContinueGeneration => FinishReason::Length,
+            Self::ExecuteTools => FinishReason::ToolCalls,
+        }
+    }
+}
+
 /// Check a durable assistant body against the same rules used before dispatch.
 pub(in crate::core) fn valid_recorded_completion(reason: &FinishReason, message: &Message) -> bool {
     message.role == Role::Assistant
@@ -78,8 +89,6 @@ fn resolve_completion(
 pub(super) struct AcceptedCompletion {
     /// Provider body.
     pub(super) message: Message,
-    /// Actual terminal reason.
-    pub(super) reason: FinishReason,
     /// Provider-reported consumption.
     pub(super) usage: Option<Usage>,
     /// Validated loop transition.
@@ -98,12 +107,19 @@ impl<C: LLMClient> Agent<C> {
         request: CompletionRequest,
         events: &EventSender,
     ) -> Result<AcceptedCompletion, AgentError> {
+        let step_started = Instant::now();
+        let step_limit = self.ctx.policy.model_step_timeout;
         let mut attempt = NonZeroUsize::MIN;
         let mut delay = Duration::from_millis(500);
         let mut pending = Some(request);
         loop {
             if self.stopping() {
                 return Err(AgentError::Cancelled);
+            }
+            if let Some(limit) = step_limit
+                && step_started.elapsed() >= limit
+            {
+                return Err(ProviderError::StepTimeout(limit).into());
             }
             // Retain a copy only while a retry remains possible.
             let request = if attempt.get() <= self.ctx.max_retries {
@@ -156,18 +172,31 @@ impl<C: LLMClient> Agent<C> {
                         self.generate_completion(request, &mut report).await
                     }
                 };
+                // Confirmation is indivisible. Check remaining wall time again
+                // afterwards so an expired request never starts provider I/O.
+                let bounded = async {
+                    let Some(limit) = step_limit else {
+                        return generation.await;
+                    };
+                    let remaining = limit.saturating_sub(step_started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(ProviderError::StepTimeout(limit).into());
+                    }
+                    tokio::time::timeout(remaining, generation)
+                        .await
+                        .map_err(|_| ProviderError::StepTimeout(limit))?
+                };
                 tokio::select! {
                     biased;
-                    result = generation => result,
+                    result = bounded => result,
                     () = self.cancelled() => Err(AgentError::Cancelled),
                 }
             };
             report.elapsed = started.elapsed();
             let validated = response.and_then(|(message, reason)| {
-                let action = resolve_completion(reason.clone(), &message)?;
+                let action = resolve_completion(reason, &message)?;
                 Ok(AcceptedCompletion {
                     message,
-                    reason,
                     usage: report.usage.take(),
                     action,
                     elapsed: report.elapsed,
@@ -213,9 +242,13 @@ impl<C: LLMClient> Agent<C> {
             if !retry {
                 return Err(error);
             }
+            // Backoff consumes the same step budget as provider I/O.
+            let wait = step_limit.map_or(delay, |limit| {
+                delay.min(limit.saturating_sub(step_started.elapsed()))
+            });
             tokio::select! {
                 () = self.cancelled() => return Err(AgentError::Cancelled),
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep(wait) => {}
             }
             delay = delay.saturating_mul(2);
             attempt = attempt.saturating_add(1);
@@ -228,7 +261,11 @@ impl<C: LLMClient> Agent<C> {
         request: CompletionRequest,
         report: &mut AttemptFailure,
     ) -> Result<(Message, FinishReason), AgentError> {
-        let response = self.ctx.llm.generate(request).await?;
+        let response = self
+            .ctx
+            .policy
+            .request(self.ctx.llm.generate(request))
+            .await?;
         report.stage = FailureStage::Validation;
         report.usage = response.usage;
         let choice = response
@@ -258,7 +295,10 @@ fn is_retryable(err: &ProviderError) -> bool {
     match err {
         ProviderError::Http(_) => true,
         ProviderError::Api { status, .. } => status >= &500u16,
-        ProviderError::Parse(_) => false,
+        ProviderError::Parse(_)
+        | ProviderError::RequestTimeout(_)
+        | ProviderError::StepTimeout(_)
+        | ProviderError::InvalidLimit(_) => false,
         ProviderError::ClientUnavailable
         | ProviderError::StreamingNotSupported
         | ProviderError::InsufficientSystemResource => false,
@@ -281,6 +321,126 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
+
+    /// Validate the transmitted policy before stalling provider startup.
+    struct NeverOpens;
+
+    impl LLMClient for NeverOpens {
+        async fn generate(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            assert_eq!(request.reasoning_effort, None);
+            assert!(request.tools.is_none());
+            std::future::pending().await
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<
+            futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+            ProviderError,
+        > {
+            assert_eq!(request.reasoning_effort, None);
+            assert!(request.tools.is_none());
+            std::future::pending().await
+        }
+    }
+
+    /// A request timeout must cover both opening a stream and a plain response.
+    #[tokio::test(start_paused = true)]
+    async fn request_deadline_applies_before_any_response() -> Result<(), AgentError> {
+        let timeout = Duration::from_secs(3);
+        let policy = crate::ExecutionPolicy {
+            request_timeout: Some(timeout),
+            ..Default::default()
+        };
+        for streaming in [true, false] {
+            let agent = Agent::builder(NeverOpens, "test")
+                .streaming(streaming)
+                .execution_policy(policy)
+                .reasoning_effort(None)
+                .build()?;
+            let started = Instant::now();
+            assert!(matches!(agent.run("hi").await,
+                Err(AgentError::Provider(ProviderError::RequestTimeout(limit))) if limit == timeout));
+            assert_eq!(started.elapsed(), timeout);
+            assert_eq!(agent.memory().read()?.len(), 1);
+        }
+        Ok(())
+    }
+
+    /// The provider fails immediately. Backoff cannot exceed the step deadline
+    /// or dispatch a second attempt even with remaining retries.
+    #[tokio::test(start_paused = true)]
+    async fn model_step_deadline_includes_retry_backoff() -> Result<(), AgentError> {
+        let client = ScriptedStreamClient::new([vec![Err(ProviderError::http_message("offline"))]]);
+        let timeout = Duration::from_millis(100);
+        let agent = Agent::builder(client, "test")
+            .streaming(false)
+            .execution_policy(crate::ExecutionPolicy {
+                model_step_timeout: Some(timeout),
+                ..Default::default()
+            })
+            .build()?;
+        let started = Instant::now();
+        assert!(matches!(agent.run("hi").await,
+            Err(AgentError::Provider(ProviderError::StepTimeout(limit))) if limit == timeout));
+        assert_eq!(started.elapsed(), timeout);
+        Ok(())
+    }
+
+    /// All construction paths must forward the same explicit settings.
+    #[test]
+    fn execution_policy_matches_across_builders() -> Result<(), AgentError> {
+        let policy = crate::ExecutionPolicy {
+            max_parallel_tools: Some(NonZeroUsize::MIN),
+            ..Default::default()
+        };
+        let simple = Agent::builder(NeverOpens, "test")
+            .execution_policy(policy)
+            .reasoning_effort(crate::ReasoningEffort::Low)
+            .build()?;
+        let advanced = Agent::new(
+            EngineContext::builder(NeverOpens, Default::default(), Default::default(), "test")
+                .execution_policy(policy)
+                .reasoning_effort(crate::ReasoningEffort::Low)
+                .build()?,
+        );
+        let assembled = crate::AgentAssembler::new(NeverOpens, "test")
+            .config(
+                crate::BuildConfig::default()
+                    .execution_policy(policy)
+                    .reasoning_effort(crate::ReasoningEffort::Low),
+            )
+            .build()?;
+        let expected = crate::ExecutionPolicy {
+            reasoning_effort: Some(crate::ReasoningEffort::Low),
+            ..policy
+        };
+        for agent in [simple, advanced, assembled] {
+            assert_eq!(agent.execution_policy(), expected);
+        }
+        // Replacing the complete policy also restores its reasoning setting.
+        let replaced = Agent::builder(NeverOpens, "test")
+            .reasoning_effort(None)
+            .execution_policy(policy)
+            .build()?;
+        assert_eq!(replaced.execution_policy(), policy);
+        assert!(matches!(
+            Agent::builder(NeverOpens, "test")
+                .execution_policy(crate::ExecutionPolicy {
+                    stream_idle_timeout: Duration::ZERO,
+                    ..policy
+                })
+                .build(),
+            Err(AgentError::Provider(ProviderError::InvalidLimit(
+                "stream_idle_timeout"
+            )))
+        ));
+        Ok(())
+    }
 
     /// Reordered alternatives must never leak into previews, history or answers.
     #[tokio::test]

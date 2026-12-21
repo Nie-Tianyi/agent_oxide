@@ -23,7 +23,12 @@ pub enum ProviderError {
     Http(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// API returned a non-2xx status.
     #[error("provider API error (status {status}): {body}")]
-    Api { status: u16, body: String },
+    Api {
+        /// HTTP status code.
+        status: u16,
+        /// Response body that may contain sensitive data.
+        body: String,
+    },
     /// Failed to parse the response.
     #[error("provider parse error: {0}")]
     Parse(String),

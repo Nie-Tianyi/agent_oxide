@@ -100,12 +100,18 @@ impl<C: LLMClient> EngineContext<C> {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let ctx = EngineContext::builder(client, memory, registry, "deepseek-v4")
-    ///     .hook(my_hook)
+    /// ```no_run
+    /// # use agent_oxide::prelude::*;
+    /// # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+    /// use agent_oxide::EngineContext;
+    /// let memory = SharedMemory::default();
+    /// let registry = std::sync::Arc::new(ToolRegistry::new());
+    /// let context = EngineContext::builder(client, memory, registry, "deepseek-chat")
     ///     .max_steps(100)
     ///     .build()?;
-    /// let agent = Agent::new(ctx);
+    /// let agent = Agent::new(context);
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn builder(
         llm: C,

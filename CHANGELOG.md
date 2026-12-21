@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows the watchdog gives `taskkill` time to locate descendants before
+  falling back to the shell handle. A stalled output pipe now preserves the
+  captured prefix and marks the observation as truncated.
 - Duplicate intervention IDs preserve the original waiting caller.
 - Tool accounting distinguishes an aborted call from a failed execution
   even when the measured duration is zero.
@@ -273,7 +276,7 @@ for saved session compatibility, hook signatures and tool outcomes.
 ## [0.9.0] - 2026-12-15
 
 This is the first crates.io release after 0.7.0. See the
-[0.7 to 0.9 migration guide](docs/migration-guide-0.7.0-to-0.9.0.md)
+[0.7 to 0.9 migration guide](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/migration-guide-0.7.0-to-0.9.0.md)
 for hook signatures, provider requirements and event handling.
 
 ### Breaking changes
@@ -437,7 +440,7 @@ for hook signatures, provider requirements and event handling.
   failure instead of panicking.
 
 Breaking changes above are documented with before/after code in
-[docs/migration-guide-0.5.1-to-0.6.0.md](docs/migration-guide-0.5.1-to-0.6.0.md)
+[docs/migration-guide-0.5.1-to-0.6.0.md](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/migration-guide-0.5.1-to-0.6.0.md)
 — keep that guide in sync with this section.
 
 ### Added

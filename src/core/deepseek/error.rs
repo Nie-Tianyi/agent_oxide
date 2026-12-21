@@ -15,7 +15,12 @@ pub enum DeepSeekError {
     Http(#[from] reqwest::Error),
     /// API returned a non-2xx status.
     #[error("API error ({status}): {body}")]
-    Api { status: u16, body: String },
+    Api {
+        /// HTTP status code.
+        status: u16,
+        /// Response body that may contain sensitive data.
+        body: String,
+    },
     /// Failed to parse the response (the message may embed a snippet of
     /// the offending data).
     #[error("parse error: {0}")]

@@ -79,7 +79,7 @@ LLM generations, typed returns = structured output — down to the core
   Reuse the receiver across runs and await `handle.shutdown()` on exit.
   Direct callers can still use `run` and `run_with_events`.
   `CallOrigin::Llm` and `CallOrigin::User` distinguish tool call sources.
-- **`ResponseRouter`**: maps `request_id` → `SyncSender<InterventionResponse>`
+- **`ResponseRouter`**: maps `request_id` → `tokio::sync::oneshot::Sender<InterventionResponse>`
   so multiple hooks/components can each request user intervention; the
   consuming app routes responses back through the router.
 - **Two builders**: `Agent::builder(client, model)` (simple) vs
@@ -136,7 +136,7 @@ LLM generations, typed returns = structured output — down to the core
 - Releases: bump `version` in `[workspace.package]` + move CHANGELOG entries,
   commit, then `git tag vX.Y.Z && git push origin vX.Y.Z` — CI publishes the
   macros crate first, then the umbrella crate, then creates a GitHub Release.
-- Docs live in [docs/](docs/) — the senior guide covers internals, the
+- Docs live in [docs/](docs/) — the [contributor walkthrough](docs/core-architecture.zh-CN.md) covers internals, the
   agent-kit/nooa guides cover macro ergonomics, sandbox-architecture.md
   covers the full security chain. README.md holds the canonical architecture
   writeup; update it alongside structural changes.

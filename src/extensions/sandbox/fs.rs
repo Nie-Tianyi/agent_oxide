@@ -89,6 +89,7 @@ impl WorkspaceFs {
         })
     }
 
+    /// Borrow the root used to resolve workspace-relative paths.
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
@@ -731,23 +732,35 @@ impl WorkspaceFs {
 // ── Supporting types ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
+/// One entry in a directory listing.
 pub struct DirEntry {
+    /// Entry name without its parent path.
     pub name: String,
+    /// Kind reported by the listing.
     pub entry_type: EntryType,
+    /// Metadata length in bytes. Directory lengths do not sum child sizes.
     pub size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Kind of a listed workspace entry.
 pub enum EntryType {
+    /// Regular file.
     File,
+    /// Directory whose children require a separate listing.
     Dir,
+    /// Symbolic link.
     Symlink,
 }
 
 #[derive(Debug, Clone)]
+/// One line matching the search expression.
 pub struct GrepMatch {
+    /// Glob result path, possibly absolute for an additional read-only root.
     pub file_path: String,
+    /// One-based line number in the file.
     pub line_number: usize,
+    /// Whole matching line without its line terminator.
     pub line_content: String,
 }
 
@@ -862,31 +875,49 @@ fn normalize_partial(path: &Path) -> Result<PathBuf, FsError> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FsError {
+    /// Path resolved outside the roots allowed for this operation.
     WorkspaceEscape(String),
+    /// The input or proposed output exceeds its byte limit.
     FileTooLarge {
+        /// Path checked before completing the operation.
         path: String,
+        /// Observed or proposed length in bytes.
         size: u64,
+        /// Maximum permitted length in bytes.
         max: u64,
     },
+    /// Content failed the text-file check.
     BinaryContentDetected(String),
+    /// A hidden path was denied by policy.
     HiddenFileBlocked(String),
+    /// The file extension was denied by policy.
     ExtensionBlocked(String),
+    /// No entry was found at the requested path.
     NotFound(String),
+    /// The operation requires a file.
     NotAFile(String),
+    /// The operation requires a directory.
     NotADirectory(String),
     /// `edit_content` found zero matches for `old_content` (file changed
     /// since the caller's last read, or the needle is stale).
     NoMatch {
+        /// File left unchanged after a missing match.
         path: String,
+        /// Search text supplied by the caller. May contain sensitive content.
         needle: String,
     },
     /// `edit_content` found multiple matches for `old_content`.
     AmbiguousMatch {
+        /// File left unchanged after multiple matches.
         path: String,
+        /// Number of matches found.
         count: usize,
     },
+    /// Underlying filesystem error. Check the target before retrying writes.
     Io(std::io::Error),
+    /// Invalid glob pattern supplied to the search.
     GlobPatternError(String),
+    /// Invalid regular expression supplied to the search.
     RegexError(String),
 }
 

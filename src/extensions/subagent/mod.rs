@@ -12,30 +12,36 @@
 //!
 //! # Quick start
 //!
-//! ```ignore
+//! ```no_run
+//! # use agent_oxide::prelude::*;
+//! # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
 //! use agent_oxide::subagent::{SubagentRegistry, register_subagents};
-//!
-//! let registry = SubagentRegistry::discover(&[PathBuf::from("./agents")]);
-//! let builder = register_subagents(
-//!     Agent::builder(client.clone(), model),
-//!     client,
-//!     &registry,
-//!     &parent_registry,  // parent tools WITHOUT any subagent tools — recursion guard
-//!     parent_memory,
-//!     model,             // fallback model for defs that don't set one
-//! );
-//! let agent = builder.build()?;
+//! let model = "deepseek-chat";
+//! let memory = SharedMemory::default();
+//! let registry = SubagentRegistry::discover(&["./agents".into()]);
+//! let parent_tools = ToolRegistry::new();
+//! let agent = register_subagents(
+//!     Agent::builder(client.clone(), model).memory(memory.clone()),
+//!     client, &registry, &parent_tools, memory, model,
+//! ).build()?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! A single definition can also be wired directly:
 //!
-//! ```ignore
-//! use agent_oxide::subagent::{SubagentTool, SubagentDef};
-//!
-//! let tool = SubagentTool::new(client, def, &parent_registry, parent_memory, model);
+//! ```no_run
+//! # use agent_oxide::prelude::*;
+//! # async fn demo(client: DeepSeekClient, definition: agent_oxide::subagent::SubagentDef) -> Result<(), Box<dyn std::error::Error>> {
+//! use agent_oxide::subagent::SubagentTool;
+//! let tool = SubagentTool::new(
+//!     client, definition, &ToolRegistry::new(), SharedMemory::default(), "deepseek-chat",
+//! );
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! See `docs/subagent-migration-guide.md` for the definition format.
+//! See [`SubagentDef`] for the fields read from each definition.
 
 mod config;
 mod def;

@@ -77,16 +77,19 @@ impl BuildConfig {
         self
     }
 
+    /// Limit model steps per run, including tool turns.
     pub fn max_steps(mut self, n: usize) -> Self {
         self.max_steps = n;
         self
     }
 
+    /// Limit additional attempts after a retryable model request failure.
     pub fn max_retries(mut self, n: usize) -> Self {
         self.max_retries = n;
         self
     }
 
+    /// Choose streaming or a single response for each model request.
     pub fn streaming(mut self, on: bool) -> Self {
         self.streaming = on;
         self
@@ -106,6 +109,7 @@ impl BuildConfig {
         self
     }
 
+    /// Use existing memory. Combining this with a session fails at build time.
     pub fn memory(mut self, memory: SharedMemory) -> Self {
         self.memory = Some(memory);
         self
@@ -118,6 +122,7 @@ impl BuildConfig {
         self
     }
 
+    /// Append a lifecycle hook in notification order.
     pub fn hook(mut self, hook: impl AgentHook + 'static) -> Self {
         self.extra_hooks.push(HookRegistration::new(hook));
         self
@@ -140,12 +145,16 @@ impl BuildConfig {
 /// `into_agent_with`, exposed for hand-written agents that don't use
 /// the macro.
 ///
-/// ```ignore
-/// let agent = AgentAssembler::new(client, "deepseek-v4-pro")
+/// ```no_run
+/// # use agent_oxide::prelude::*;
+/// # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+/// use agent_oxide::{AgentAssembler, BuildConfig};
+/// let agent = AgentAssembler::new(client, "deepseek-chat")
 ///     .system_prompt("You are a helpful assistant.")
-///     .tools(|reg| { reg.register(Arc::new(MyTool)); })
 ///     .config(BuildConfig::default().max_steps(100))
 ///     .build()?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct AgentAssembler<C: LLMClient> {
     client: C,
@@ -156,6 +165,7 @@ pub struct AgentAssembler<C: LLMClient> {
 }
 
 impl<C: LLMClient + 'static> AgentAssembler<C> {
+    /// Begin with a provider, model, empty tool registry and default settings.
     pub fn new(client: C, model: impl Into<String>) -> Self {
         Self {
             client,
@@ -166,6 +176,7 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
         }
     }
 
+    /// Replace the initial prompt used when creating fresh memory.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
         self
@@ -177,11 +188,13 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
         self
     }
 
+    /// Replace the complete build configuration, including hooks.
     pub fn config(mut self, config: BuildConfig) -> Self {
         self.config = config;
         self
     }
 
+    /// Assemble the agent or return the configuration or session ownership error.
     pub fn build(self) -> Result<Agent<C>, AgentError> {
         let context = if let Some(session) = self.config.session {
             if self.config.memory.is_some() {

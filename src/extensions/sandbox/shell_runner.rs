@@ -92,6 +92,7 @@ pub struct ShellRunner {
 }
 
 impl ShellRunner {
+    /// Bind a working directory and process limits. No process starts until `run`.
     pub fn new(workspace_root: PathBuf, config: ShellConfig) -> Self {
         Self {
             workspace_root,
@@ -253,94 +254,78 @@ impl ShellRunner {
 
 /// Concurrent, budget-bounded stdout/stderr capture.
 ///
-/// Two detached reader threads drain the pipes into channel messages
-/// while a shared [`AtomicUsize`] enforces a single output budget across
-/// both streams.  Crossing the budget sets `truncated` and stops the
-/// reader — the runner reacts by killing the process tree.
+/// Each reader publishes bytes before its next blocking read. A descendant
+/// can keep a pipe open after shell exit, so EOF cannot gate access to output.
 struct ProcessOutputCapture {
-    rx: std::sync::mpsc::Receiver<(bool, Vec<u8>)>,
+    /// Disconnects when both readers drop their sender.
+    finished: std::sync::mpsc::Receiver<()>,
+    /// Captured standard output, locked only while appending or taking bytes.
+    stdout: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Captured diagnostics, independent of the stdout lock.
+    stderr: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Shared overflow flag observed by the process supervisor.
     truncated: Arc<AtomicBool>,
 }
 
 impl ProcessOutputCapture {
-    /// Share the validated raw byte allowance, including slack, across both pipes.
+    /// Share a single byte budget. Reader lifetimes signal completion even
+    /// when a pipe is absent or a reader exits early.
     fn start(child: &mut Child, capture_bytes: usize) -> Self {
         let remaining = Arc::new(AtomicUsize::new(capture_bytes));
         let truncated = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
-
-        // (is_stderr, pipe) — `take()` leaves None behind on failure.
-        // The pipes are boxed so `ChildStdout`/`ChildStderr` unify.
-        fn boxed(read: impl std::io::Read + Send + 'static) -> Box<dyn std::io::Read + Send> {
-            Box::new(read)
-        }
-        for (is_stderr, pipe) in [
-            (false, child.stdout.take().map(boxed)),
-            (true, child.stderr.take().map(boxed)),
-        ] {
-            let tx = tx.clone();
-            let remaining = Arc::clone(&remaining);
-            let truncated = Arc::clone(&truncated);
-            match pipe {
-                Some(mut pipe) => {
-                    std::thread::spawn(move || {
-                        let bytes = read_bounded(&mut pipe, &remaining, &truncated);
-                        let _ = tx.send((is_stderr, bytes));
+        let (running, finished) = std::sync::mpsc::channel();
+        let capture = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+            if let Some(mut pipe) = pipe {
+                let output = buffer.clone();
+                let remaining = remaining.clone();
+                let truncated = truncated.clone();
+                let running = running.clone();
+                std::thread::spawn(move || {
+                    read_bounded(&mut pipe, &remaining, &truncated, |chunk| {
+                        // A poisoned buffer still contains a valid byte prefix.
+                        output
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .extend_from_slice(chunk);
                     });
-                }
-                None => {
-                    std::thread::spawn(move || {
-                        let _ = tx.send((is_stderr, Vec::new()));
-                    });
-                }
+                    drop(running);
+                });
             }
+            buffer
+        };
+        let stdout = capture(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+        let stderr = capture(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+        Self {
+            finished,
+            stdout,
+            stderr,
+            truncated,
         }
-        drop(tx); // rx disconnects once both readers exit
-
-        Self { rx, truncated }
     }
 
+    /// Signal the supervisor as soon as either reader exceeds the shared cap.
     fn truncated(&self) -> bool {
         self.truncated.load(Ordering::Relaxed)
     }
 
-    /// Collect both readers' bytes.  If a reader stalls (a grandchild
-    /// still holds the pipe write end after the child exited), kill the
-    /// process tree to force EOF.  Bounded by [`REAP_TIMEOUT`].
+    /// Wait for both readers under one deadline, then take any available
+    /// prefix even if a descendant still holds an inherited pipe.
     fn finish(self, pid: u32) -> (Vec<u8>, Vec<u8>) {
-        let deadline = std::time::Instant::now() + REAP_TIMEOUT;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut got = [false; 2];
-
-        while !(got[0] && got[1]) {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                tracing::warn!(
-                    pid,
-                    "Timed out waiting for shell output readers — dropping remaining output"
-                );
-                break;
-            }
-            match self.rx.recv_timeout(deadline - now) {
-                Ok((is_stderr, bytes)) => {
-                    if is_stderr {
-                        stderr = bytes;
-                        got[1] = true;
-                    } else {
-                        stdout = bytes;
-                        got[0] = true;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // Reader stalled — kill the tree so the write ends
-                    // close and the reader hits EOF.  Idempotent.
-                    watchdog::kill_tree(pid);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            self.finished.recv_timeout(REAP_TIMEOUT)
+        {
+            tracing::warn!(pid, "Shell output incomplete at reader deadline");
+            self.truncated.store(true, Ordering::Relaxed);
+            // Unix process groups can survive the original leader. On Windows
+            // the shell PID is already retired and may have been reassigned.
+            #[cfg(unix)]
+            watchdog::kill_tree(pid);
         }
-        (stdout, stderr)
+        let take = |buffer: Arc<std::sync::Mutex<Vec<u8>>>| {
+            std::mem::take(&mut *buffer.lock().unwrap_or_else(|error| error.into_inner()))
+        };
+        (take(self.stdout), take(self.stderr))
     }
 }
 
@@ -369,15 +354,15 @@ fn read_bounded(
     pipe: &mut impl std::io::Read,
     remaining: &Arc<AtomicUsize>,
     truncated: &Arc<AtomicBool>,
-) -> Vec<u8> {
-    let mut buf = Vec::new();
+    mut append: impl FnMut(&[u8]),
+) {
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 let accepted = reserve_capture_bytes(remaining, n);
-                buf.extend_from_slice(&chunk[..accepted]);
+                append(&chunk[..accepted]);
                 if accepted < n {
                     truncated.store(true, Ordering::Relaxed);
                     break;
@@ -386,17 +371,22 @@ fn read_bounded(
             Err(_) => break,
         }
     }
-    buf
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
+/// Run a single test in a separate process without depending on shell utilities.
+/// Copying the test binary gives the shell a fixed path even under a checkout
+/// with spaces. Each caller owns an isolated temporary working directory.
 #[cfg(test)]
-pub(super) const SLOW_COMMAND: &str = if cfg!(windows) {
-    "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 5"
-} else {
-    "sleep 5"
-};
+pub(super) fn slow_command(root: &std::path::Path) -> std::io::Result<&'static str> {
+    std::fs::copy(std::env::current_exe()?, root.join("fixture.exe"))?;
+    Ok(if cfg!(windows) {
+        r".\fixture.exe --ignored --nocapture watchdog_child_waits_for_kill"
+    } else {
+        "./fixture.exe --ignored --nocapture watchdog_child_waits_for_kill"
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -410,8 +400,14 @@ mod tests {
                 let remaining = Arc::new(AtomicUsize::new(limit));
                 let truncated = Arc::new(AtomicBool::new(false));
                 let data = [0; 7];
-                let first = read_bounded(&mut &data[..first_len], &remaining, &truncated);
-                let second = read_bounded(&mut &data[..], &remaining, &truncated);
+                let mut first = Vec::new();
+                let mut second = Vec::new();
+                read_bounded(&mut &data[..first_len], &remaining, &truncated, |chunk| {
+                    first.extend_from_slice(chunk)
+                });
+                read_bounded(&mut &data[..], &remaining, &truncated, |chunk| {
+                    second.extend_from_slice(chunk)
+                });
                 assert_eq!(first.len(), first_len.min(limit));
                 assert_eq!(first.len() + second.len(), limit);
                 assert_eq!(remaining.load(Ordering::Relaxed), 0);
@@ -545,12 +541,40 @@ mod tests {
         assert!(out.stderr.contains("err"), "stderr: {:?}", out.stderr);
     }
 
+    /// Signal readiness before blocking. The fallback exit bounds the lifetime
+    /// of an orphan if the parent fails to terminate the process tree.
     #[test]
-    fn timeout_kills_process() {
-        let tmp = tempfile::tempdir().unwrap();
-        let command = SLOW_COMMAND;
-        let out = make_runner(&tmp).run(command, Some(1)).unwrap();
-        assert!(out.timed_out, "process must have been killed by watchdog");
+    #[ignore = "child process launched by both watchdog integration tests"]
+    fn watchdog_child_waits_for_kill() -> std::io::Result<()> {
+        // A manual run of ignored tests must never write into the checkout.
+        if std::env::current_exe()?.file_name() != Some(std::ffi::OsStr::new("fixture.exe")) {
+            return Ok(());
+        }
+        std::fs::File::create_new("child.ready")?;
+        println!("watchdog ready");
+        std::thread::sleep(Duration::from_secs(12));
+        Ok(())
+    }
+
+    /// Distinguish a failed launch, a premature exit and a stalled runner.
+    #[test]
+    fn timeout_kills_process() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let command = slow_command(tmp.path())?;
+        let mut runner = make_runner(&tmp);
+        // The Rust test harness also prints its own test name.
+        runner.config.max_output_bytes = 4096;
+        let (finished, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // A disconnected receiver means the outer deadline already expired.
+            let _ = finished.send(runner.run(command, Some(2)));
+        });
+        let out = result.recv_timeout(Duration::from_secs(11))??;
+        assert!(
+            tmp.path().join("child.ready").is_file(),
+            "child failed to start: {out:?}"
+        );
+        assert!(out.timed_out, "child exited before watchdog: {out:?}");
         #[cfg(not(target_os = "windows"))]
         assert!(
             out.exit_code.is_none(),
@@ -559,6 +583,7 @@ mod tests {
         );
         #[cfg(target_os = "windows")]
         assert_ne!(out.exit_code, Some(0));
+        Ok(())
     }
 
     #[test]

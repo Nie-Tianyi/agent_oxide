@@ -328,7 +328,7 @@ async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> R
         // Five initial events precede the intents, results and final group marker.
         let last_intent = 5 + call_count;
         let marker = last_intent + call_count + 1;
-        for fail_at in 6..=marker {
+        for fail_at in 1..=marker {
             let log = Log::default();
             let executed = Arc::new(AtomicBool::new(false));
             let terminals = Arc::new(AtomicUsize::new(0));
@@ -344,10 +344,14 @@ async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> R
                     fail_at,
                 }))
                 .build()?;
-            assert!(matches!(
-                agent.run("input").await,
-                Err(AgentError::Record(_))
-            ));
+            let Err(AgentError::Record(error)) = agent.run("input").await else {
+                panic!("expected recorder failure at write {fail_at}");
+            };
+            assert_eq!(error.source.to_string(), "injected failure");
+            assert_eq!(
+                error.last_confirmed,
+                NonZeroU64::new((fail_at - 1) as u64).map(SequenceNumber)
+            );
             // Drain outstanding tasks without submitting any later results.
             assert_eq!(
                 log.lock()
@@ -355,12 +359,25 @@ async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> R
                     .len(),
                 fail_at
             );
-            assert_eq!(terminals.load(Ordering::SeqCst), call_count);
-            assert_eq!(executed.load(Ordering::SeqCst), fail_at > last_intent);
+            // Only approved calls hold reservations. The fifth write confirms
+            // the model response before any tool enters approval.
+            let approved = if fail_at <= 5 { 0 } else { call_count };
             assert_eq!(
-                agent.memory().read()?.messages(),
-                [Message::new(Role::User, "input")]
+                terminals.load(Ordering::SeqCst),
+                approved,
+                "write {fail_at}"
             );
+            assert_eq!(executed.load(Ordering::SeqCst), fail_at > last_intent);
+            let memory = agent.memory().read()?;
+            if fail_at <= 2 {
+                assert!(memory.is_empty(), "write {fail_at}");
+            } else {
+                assert_eq!(
+                    memory.messages(),
+                    [Message::new(Role::User, "input")],
+                    "write {fail_at}"
+                );
+            }
         }
     }
     Ok(())

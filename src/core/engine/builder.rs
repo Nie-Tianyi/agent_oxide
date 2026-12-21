@@ -2,35 +2,34 @@
 //!
 //! [`AgentBuilder`] provides a fluent API for assembling an [`Agent`] with
 //! its LLM client, model, tools, memory, and hooks.  Compaction and other
-//! policy concerns are handled by hooks (see the `hooks` crate).
+//! policy concerns are handled by [`AgentHook`] implementations.
 //!
 //! # Quick start
 //!
-//! ```ignore
-//! use agent_oxide::engine::Agent;
-//!
-//! let agent = Agent::builder(client, "deepseek-v4")
+//! ```no_run
+//! # use agent_oxide::prelude::*;
+//! # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+//! let agent = Agent::builder(client, "deepseek-chat")
 //!     .system_prompt("You are a helpful assistant.")
-//!     .tool(calculator_tool)
 //!     .build()?;
-//!
 //! let answer = agent.run("What is 2+2?").await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Advanced usage (with compaction hooks)
 //!
-//! ```ignore
-//! // Compaction is provided by hooks from the `hooks` crate:
-//! let agent = Agent::builder(client, "deepseek-v4")
-//!     .memory(my_shared_memory)
-//!     .tool(read_tool)
-//!     .tool(shell_tool)
-//!     .hook(sandbox_hook)
-//!     .hook(micro_compact_hook)
-//!     .hook(macro_compact_hook)
-//!     .system_prompt("You are a coding assistant.")
+//! ```no_run
+//! # use agent_oxide::prelude::*;
+//! # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+//! use agent_oxide::compact::MicroCompactHook;
+//! let compact = MicroCompactHook::new(3, ["read".to_owned()].into());
+//! let agent = Agent::builder(client, "deepseek-chat")
+//!     .hook(compact)
 //!     .max_steps(100)
 //!     .build()?;
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::events::{EventObserver, EventRecorder};
@@ -87,14 +86,18 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Provide a shared-memory instance.
     ///
     /// If not called, a fresh [`crate::Memory`] is created internally in
-    /// [`build`](Self::build).  Use this when you need to share memory
-    /// across multiple agents or pre-seed conversation history.
+    /// [`build`](Self::build). Use this to seed history or retain a read
+    /// handle. Only one live agent may claim the memory for writing.
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let mem: SharedMemory = SharedMemory::default();
-    /// let agent = Agent::builder(client, "m").memory(mem.clone()).build()?;
+    /// ```no_run
+    /// # use agent_oxide::prelude::*;
+    /// # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+    /// let memory = SharedMemory::default();
+    /// let agent = Agent::builder(client, "m").memory(memory.clone()).build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn memory(mut self, memory: SharedMemory) -> Self {
         self.inner.memory = Some(memory);
@@ -109,11 +112,12 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let agent = Agent::builder(client, "m")
-    ///     .tool(CalculatorTool)
-    ///     .tool(ReadTool::new(workspace))
-    ///     .build()?;
+    /// ```no_run
+    /// # use agent_oxide::prelude::*;
+    /// # async fn demo(client: DeepSeekClient, calculator: impl Tool + 'static) -> Result<(), Box<dyn std::error::Error>> {
+    /// let agent = Agent::builder(client, "m").tool(calculator).build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
         self.tools.push(Arc::new(tool));
@@ -124,12 +128,14 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let tools: Vec<Arc<dyn Tool>> = vec![
-    ///     Arc::new(CalculatorTool),
-    ///     Arc::new(ReadTool::new(ws)),
-    /// ];
+    /// ```no_run
+    /// # use agent_oxide::prelude::*;
+    /// # async fn demo(client: DeepSeekClient, calculator: impl Tool + 'static) -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::sync::Arc;
+    /// let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(calculator)];
     /// let agent = Agent::builder(client, "m").tools(tools).build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
         self.tools.extend(tools);
@@ -163,11 +169,15 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use agent_oxide::prelude::*;
+    /// # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
     /// let agent = Agent::builder(client, "m")
-    ///     .system_prompt("You are a helpful coding assistant.")
-    ///     .system_prompt("Keep your answers concise.")
+    ///     .system_prompt("Review the code.")
+    ///     .system_prompt("Keep answers concise.")
     ///     .build()?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompts.push(Message::new(Role::System, prompt));

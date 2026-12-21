@@ -662,6 +662,155 @@ mod tests {
         }
     }
 
+    /// Fragment boundaries may affect previews but cannot alter calls, final
+    /// context or token accounting, even when usage arrives after the stop.
+    #[tokio::test]
+    async fn fragmented_tool_arguments_match_plain_responses_and_usage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut baseline = None;
+        for streaming in [false, true] {
+            let mut call = tool_chunk(Some("tool_calls"));
+            let mut reply = delta(serde_json::json!({"content":"done"}), Some("stop"));
+            let script = if streaming {
+                let first = delta(
+                    serde_json::json!({"tool_calls":[{
+                        "index":0, "id":"call_1", "type":"function",
+                        "function":{"name":"echo", "arguments":"{"}
+                    }]}),
+                    None,
+                );
+                let last = delta(
+                    serde_json::json!({"tool_calls":[{
+                        "index":0, "function":{"arguments":"}"}
+                    }]}),
+                    Some("tool_calls"),
+                );
+                [
+                    vec![Ok(first), Ok(last), Ok(usage_only())],
+                    vec![Ok(reply), Ok(usage_only())],
+                ]
+            } else {
+                call.usage = usage_only().usage;
+                reply.usage = usage_only().usage;
+                [vec![Ok(call)], vec![Ok(reply)]]
+            };
+            let executed = Arc::new(AtomicBool::new(false));
+            let agent = Agent::builder(ScriptedStreamClient::new(script), "test")
+                .streaming(streaming)
+                .tool(RecordingTool(executed.clone()))
+                .build()?;
+            assert_eq!(agent.run("go").await?, "done");
+            assert!(executed.load(Ordering::SeqCst));
+            let memory = agent.memory().read()?;
+            assert_eq!(memory.usage_totals.total, 6);
+            let observed = (memory.to_context_vec(), memory.usage_totals);
+            if let Some(expected) = &baseline {
+                assert_eq!(&observed, expected);
+            } else {
+                baseline = Some(observed);
+            }
+        }
+        Ok(())
+    }
+
+    /// A retry reuses the approved context and tool catalog. Only a new step
+    /// may run the editing hook again.
+    #[tokio::test(start_paused = true)]
+    async fn retry_reuses_the_edited_request_and_advances_only_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::persistence::{Session, load_trajectory};
+        use std::sync::atomic::AtomicUsize;
+
+        /// Count hook invocations even if the patch would be idempotent.
+        struct Seed(Arc<AtomicUsize>);
+        #[crate::async_trait]
+        impl AgentHook for Seed {
+            async fn before_llm_call(
+                &self,
+                _: &str,
+                snapshot: &crate::Memory,
+                _: &mut crate::HookContext<'_>,
+            ) -> Result<Option<crate::memory::ContextPatch>, AgentError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(snapshot.system_patch("test", "[test]", vec!["[test] seed".into()])?)
+            }
+        }
+        /// Preserve both requests independently of the engine's event log.
+        struct FailOnce(Arc<Mutex<Vec<CompletionRequest>>>);
+        impl LLMClient for FailOnce {
+            async fn generate(
+                &self,
+                request: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                let mut log = self
+                    .0
+                    .lock()
+                    .map_err(|_| ProviderError::Parse("fixture lock poisoned".into()))?;
+                log.push(request);
+                if log.len() == 1 {
+                    Err(ProviderError::http_message("temporary outage"))
+                } else {
+                    Ok(plain_response("done"))
+                }
+            }
+            async fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<
+                futures_util::stream::BoxStream<'static, Result<StreamChunk, ProviderError>>,
+                ProviderError,
+            > {
+                unreachable!("non-streaming fixture")
+            }
+        }
+        let store = Arc::new(crate::in_ram::InRAMStore::new());
+        let session = Session::create(store.clone()).await?;
+        let id = session.id();
+        let inputs = Arc::default();
+        let edits = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::builder(FailOnce(Arc::clone(&inputs)), "test")
+            .session(session)
+            .streaming(false)
+            .max_retries(1)
+            .reasoning_effort(crate::ReasoningEffort::Low)
+            .hook(Seed(edits.clone()))
+            .tool(RecordingTool(Default::default()))
+            .build()?;
+        assert_eq!(agent.run("go").await?, "done");
+        agent.close().await?;
+        assert_eq!(edits.load(Ordering::Relaxed), 1);
+        let history = load_trajectory(store.as_ref(), id).await?;
+        let attempts: Vec<_> = history
+            .events()
+            .filter_map(|(_, event)| match &event.kind {
+                EventKind::LlmRequested { step, attempt, .. } => Some((*step, attempt.get())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts, [(1, 1), (1, 2)]);
+        let log = inputs.lock().map_err(|_| "request log poisoned")?;
+        let [first, retry] = log.as_slice() else {
+            return Err("expected two attempts".into());
+        };
+        assert!(
+            first
+                .messages
+                .iter()
+                .any(|message| message.content == "[test] seed")
+        );
+        assert_eq!(first.messages, retry.messages);
+        assert_eq!(first.model, retry.model);
+        assert_eq!(first.stream, retry.stream);
+        assert_eq!(first.reasoning_effort, Some(crate::ReasoningEffort::Low));
+        assert_eq!(first.reasoning_effort, retry.reasoning_effort);
+        assert!(first.tools.is_some());
+        assert_eq!(
+            serde_json::to_value(&first.tools)?,
+            serde_json::to_value(&retry.tools)?
+        );
+        Ok(())
+    }
+
     /// First open fails. The next stream returns Length and a delayed usage
     /// chunk. Subsequent Stop responses deliberately omit usage.
     struct RetryingStream(std::sync::atomic::AtomicUsize);

@@ -3,10 +3,19 @@
 //! In the NVIDIA OO Agents paradigm, a method whose body is `...` (or empty)
 //! is **implemented by the LLM at runtime**. The Rust equivalent:
 //!
-//! ```rust,ignore
+//! ```no_run
+//! use agent_oxide::{Agent, DeepSeekClient, agent_impl};
+//!
+//! /// Summarize customer feedback.
+//! #[derive(Clone, Agent)]
+//! struct FeedbackAgent {
+//!     #[agent(client)]
+//!     client: DeepSeekClient,
+//! }
+//!
 //! #[agent_impl]
 //! impl FeedbackAgent {
-//!     /// Analyze customer feedback for sentiment and key topics in one sentence.
+//!     /// Identify the sentiment and main topic in one sentence.
 //!     async fn analyze_feedback(&self, text: String) -> String {}
 //! }
 //! ```

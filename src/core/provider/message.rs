@@ -24,6 +24,7 @@ pub struct Message {
 }
 
 impl Message {
+    /// Create a text message without tool calls, tool identity or reasoning.
     pub fn new(role: Role, content: impl Into<String>) -> Self {
         Self {
             role,
@@ -35,6 +36,7 @@ impl Message {
         }
     }
 
+    /// Construct an assistant turn requesting tools in the supplied order.
     pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role: Role::Assistant,
@@ -46,6 +48,7 @@ impl Message {
         }
     }
 
+    /// Associate a tool observation with the original call ID.
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: Role::Tool,
@@ -61,6 +64,7 @@ impl Message {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
+/// Author of a message in the model conversation.
 pub enum Role {
     /// System prompt / instructions.
     System,
@@ -111,10 +115,13 @@ pub enum ToolCallKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Function identity and serialized input supplied by the model.
 pub struct ToolCallFunction {
     #[serde(default)]
+    /// Registered tool name.
     pub name: String,
     #[serde(default)]
+    /// JSON argument text. Validate it before executing the tool.
     pub arguments: String,
 }
 

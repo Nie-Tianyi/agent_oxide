@@ -13,16 +13,13 @@ walk-through that builds the code step by step.
 
 ```toml
 [dependencies]
-agent_oxide = "0.5"
-agent-oxide-macros = "0.5"
+agent_oxide = "0.10.0"
+# agent_oxide re-exports the procedural macros.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-- `agent-oxide-macros` — the three proc macros: `#[derive(Agent)]` +
-  `#[agent_impl]` + `#[tool]`.
-- `agent_oxide` — everything else: the runtime
-  (`agent_oxide::agent_kit::{AgentBlueprint, GenerationStrategy, BuildConfig}`) and the
-  reference `DeepSeekClient`.
+Import `Agent`, `agent_impl`, `tool` and `DeepSeekClient` from `agent_oxide`.
+The runtime types live in `agent_oxide::agent_kit`.
 
 All macro-generated code resolves its paths through `agent_oxide::...`, so
 you do **not** need direct dependencies on serde, schemars, or any framework

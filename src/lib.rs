@@ -4,14 +4,13 @@
 //! abstraction, tool system, lifecycle events, persistence and observability.
 //! Extensions include sandbox, skills, compaction and subagents.
 //!
-//! Everything lives in one crate; the `proc_macro` companion
-//! `agent-oxide-macros` supplies `#[derive(Agent)]`, `#[agent_impl]`, and
-//! `#[tool]`:
+//! The main crate re-exports `#[derive(Agent)]`, `#[agent_impl]` and `#[tool]`.
+//! Add these dependencies and set `DEEPSEEK_API` before running the example.
 //!
 //! ```toml
 //! [dependencies]
-//! agent_oxide = "0.6"
-//! agent-oxide-macros = "0.6"
+//! agent_oxide = "0.10.0"
+//! tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 //! ```
 //!
 //! # Quick start
@@ -19,17 +18,18 @@
 //! ```no_run
 //! use agent_oxide::prelude::*;
 //!
-//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let client = DeepSeekClient::new(std::env::var("DEEPSEEK_API")?);
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let client = DeepSeekClient::new(std::env::var("DEEPSEEK_API")?);
 //!
-//! let agent = Agent::builder(client, "deepseek-chat")
-//!     .system_prompt("You are a helpful assistant.")
-//!     .build()?;
+//!     let agent = Agent::builder(client, "deepseek-chat")
+//!         .system_prompt("You are a helpful assistant.")
+//!         .build()?;
 //!
-//! let answer = agent.run("What is 2+2?").await?;
-//! println!("{answer}");
-//! # Ok(())
-//! # }
+//!     let answer = agent.run("What is 2+2?").await?;
+//!     println!("{answer}");
+//!     Ok(())
+//! }
 //! ```
 //!
 //! # Module layout

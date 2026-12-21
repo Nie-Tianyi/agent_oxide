@@ -208,6 +208,59 @@ mod tests {
         Err("worker closed before Done".into())
     }
 
+    /// Drive the identical response through all public run entry points.
+    /// Closing the managed worker lets us check for events after Done.
+    #[tokio::test]
+    async fn run_entry_points_agree_on_answers_errors_and_terminal_order() -> TestResult {
+        for succeeds in [true, false] {
+            let build = || {
+                let script = if succeeds {
+                    final_answer_chunks("complete")
+                } else {
+                    vec![Err(crate::ProviderError::Parse("bad frame".into()))]
+                };
+                Agent::builder(ScriptedStreamClient::new([script]), "test").build()
+            };
+            let direct = build()?
+                .run("question")
+                .await
+                .map_err(|error| error.to_string());
+            assert_eq!(direct.is_ok(), succeeds);
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let observed = build()?
+                .run_with_events("question", sender)
+                .await
+                .map_err(|error| error.to_string());
+            assert_eq!(observed, direct);
+
+            let (worker, mut managed) = build()?.spawn()?;
+            worker.send(UserCommand::Run("question".into()))?;
+            // turn consumes exactly one Done. Anything left after shutdown,
+            // including another Done, indicates a duplicate delivery.
+            let managed_events = turn(&mut managed).await?;
+            worker.shutdown().await?;
+            let observed_events = turn(&mut events).await?;
+            assert!(managed.try_recv().is_err() && events.try_recv().is_err());
+            for delivered in [managed_events, observed_events] {
+                let (terminal, previews) = delivered.split_last().ok_or("missing outcome")?;
+                assert!(!previews.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::RunCompleted { .. }
+                        | AgentEvent::RunFailed { .. }
+                        | AgentEvent::Cancelled
+                )));
+                match (terminal, &direct) {
+                    (AgentEvent::RunCompleted { answer }, Ok(expected)) => {
+                        assert_eq!(answer, expected)
+                    }
+                    (AgentEvent::RunFailed { error }, Err(expected)) => assert_eq!(error, expected),
+                    _ => return Err("entry points disagree on the terminal outcome".into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A slow UI receives one preview per run but always receives full answers.
     #[tokio::test]
     async fn preview_limit_resets_without_losing_terminal_events() -> TestResult {

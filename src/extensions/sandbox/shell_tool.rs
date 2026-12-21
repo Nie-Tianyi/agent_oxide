@@ -6,11 +6,24 @@
 //! decoding/truncation) are now both shipped and wired here.  Downstream
 //! crates register this tool instead of hand-wiring layers 4–5:
 //!
-//! ```ignore
-//! let agent = Agent::builder(client, model)
-//!     .tool(ShellTool::from_config(workspace_root, &sandbox_config))
-//!     .hook(SandboxHook::new(...))
+//! ```no_run
+//! # use agent_oxide::prelude::*;
+//! # async fn demo(client: DeepSeekClient, root: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+//! use agent_oxide::sandbox::{SandboxConfig, SandboxHook, ShellFilter, ShellTool,
+//!     audit_logger::AuditLogger, resource_tracker::ResourceTracker};
+//! use std::sync::Arc;
+//! let config = SandboxConfig::default();
+//! let hook = SandboxHook::new(
+//!     ShellFilter::from_config(&config),
+//!     Arc::new(ResourceTracker::new(&config)),
+//!     Arc::new(AuditLogger::new(&config, &root)),
+//! );
+//! let agent = Agent::builder(client, "deepseek-chat")
+//!     .tool(ShellTool::from_config(root, &config))
+//!     .hook(hook)
 //!     .build()?;
+//! # Ok(())
+//! # }
 //! ```
 
 use std::path::PathBuf;
@@ -66,6 +79,7 @@ impl ShellTool {
         }
     }
 
+    /// Combine command classification, approval mode and the runner used after admission.
     pub fn new(runner: ShellRunner, filter: ShellFilter, mode: ToolApprovalMode) -> Self {
         Self {
             runner,
@@ -345,22 +359,30 @@ mod tests {
     }
 
     /// The slow fixture must reach the watchdog and fail the tool call.
-    #[test]
-    fn timeout_fails_with_partial_observation() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn timeout_fails_with_partial_observation() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
-        let command = serde_json::json!({"command": crate::sandbox::shell_runner::SLOW_COMMAND, "timeout_secs": 1});
+        let child = crate::sandbox::shell_runner::slow_command(tmp.path())?;
+        let command = serde_json::json!({"command": child, "timeout_secs": 2});
         let stream = tool.execute_stream(&command.to_string(), &crate::ToolContext::default())?;
         // Ignore live updates and verify the watchdog verdict in the terminal event.
-        let terminal = futures_executor::block_on(
+        let terminal = tokio::time::timeout(
+            std::time::Duration::from_secs(11),
             stream
                 .filter(|event| {
                     futures_util::future::ready(!matches!(event, Progress::InProgress(_)))
                 })
                 .next(),
+        )
+        .await?;
+        assert!(
+            tmp.path().join("child.ready").is_file(),
+            "child failed to start: {terminal:?}"
         );
         assert!(
-            matches!(terminal, Some(Progress::Failed(message)) if message.contains("timed out"))
+            matches!(&terminal, Some(Progress::Failed(message)) if message.contains("timed out") && message.contains("watchdog ready")),
+            "expected a timeout with partial stdout, got {terminal:?}"
         );
         Ok(())
     }

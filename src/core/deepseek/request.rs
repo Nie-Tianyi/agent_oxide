@@ -11,37 +11,53 @@ use crate::provider::{CompletionRequest, Message, ReasoningEffort, ToolChoice, T
 /// (`thinking`, `reasoning_effort`, `response_format`, etc.).
 #[derive(Clone, Debug, Serialize)]
 pub struct DeepSeekRequest {
+    /// Ordered conversation including paired tool calls and results.
     pub messages: Vec<Message>,
+    /// Provider model identifier.
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional switch for explicit thinking mode.
     pub thinking: Option<Thinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Requested reasoning effort. None lets the provider choose.
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional upper bound on generated tokens.
     pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Requested response encoding.
     pub response_format: Option<ResponseFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Sequences that end generation.
     pub stop: Option<Vec<String>>,
     #[serde(default)]
+    /// Request incremental frames. Defaults to false for standalone requests.
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Provider stream options such as usage reporting.
     pub stream_options: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Sampling temperature. None uses the provider default.
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional cumulative probability threshold for nucleus sampling.
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Available function schemas. None omits the tool catalog.
     pub tools: Option<Vec<ToolDef>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional constraint on whether or which tool to call.
     pub tool_choice: Option<ToolChoice>,
     #[serde(default)]
+    /// Request token log probabilities. Disabled by default.
     pub logprobs: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Alternative tokens per position when log probabilities are enabled.
     pub top_logprobs: Option<u32>,
 }
 
 impl DeepSeekRequest {
+    /// Create a non-streaming request with all optional fields unset.
     pub fn new(model: impl Into<String>, messages: Vec<Message>) -> Self {
         Self {
             messages,
@@ -86,30 +102,40 @@ impl From<CompletionRequest> for DeepSeekRequest {
 }
 
 #[derive(Clone, Debug, Serialize)]
+/// Thinking control serialized as a typed object.
 pub struct Thinking {
     #[serde(rename = "type")]
+    /// Mode sent under the wire key `type`.
     pub kind: ThinkingMode,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
+/// Reasoning modes supported by DeepSeek.
 pub enum ThinkingMode {
+    /// Request thinking before the final response.
     Enabled,
+    /// Request a direct response.
     Disabled,
 }
 
 #[derive(Clone, Debug, Serialize)]
+/// Requested shape of the assistant response.
 pub struct ResponseFormat {
     #[serde(rename = "type")]
+    /// Format sent under the wire key `type`.
     pub kind: ResponseFormatType,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
+/// Wire formats available for the assistant body.
 pub enum ResponseFormatType {
+    /// Ordinary assistant text.
     Text,
+    /// A JSON object whose fields still require validation.
     JsonObject,
 }
 

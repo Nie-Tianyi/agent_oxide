@@ -71,12 +71,15 @@ impl MemoryBuilder {
 // ── Construction ──────────────────────────────────────────────────────────────
 
 impl Memory {
+    /// Create an empty detached conversation.
     pub fn new() -> Self {
         Self::default()
     }
+    /// Reserve space for `cap` messages, subject to the allocation limits of `Vec`.
     pub fn with_capacity(cap: usize) -> Self {
         Vec::with_capacity(cap).into()
     }
+    /// Start assembling a detached conversation.
     pub fn builder() -> MemoryBuilder {
         MemoryBuilder::new()
     }
@@ -98,6 +101,7 @@ impl From<Vec<Message>> for Memory {
 // ── Core Methods ──────────────────────────────────────────────────────────────
 
 impl Memory {
+    /// Append one message locally. Use an agent patch to edit a live session.
     pub fn push(&mut self, message: Message) {
         tracing::trace!(
             role = ?message.role,
@@ -144,6 +148,7 @@ impl Memory {
         }
     }
 
+    /// Borrow the messages in conversation order.
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -153,14 +158,17 @@ impl Memory {
         self.messages
     }
 
+    /// Clone the ordered messages for an owned provider request.
     pub fn to_context_vec(&self) -> Vec<Message> {
         self.messages.clone()
     }
 
+    /// Number of messages, including system and tool messages.
     pub fn len(&self) -> usize {
         self.messages.len()
     }
 
+    /// Whether the conversation contains no messages.
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }

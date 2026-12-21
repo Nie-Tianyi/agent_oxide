@@ -1058,7 +1058,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn parallel_results_follow_completion_but_memory_keeps_request_order() {
+    async fn parallel_results_follow_completion_but_memory_keeps_request_order()
+    -> Result<(), Box<dyn std::error::Error>> {
         use crate::tools::{ProgressStream, Tool};
         use crate::{
             in_ram::InRAMStore,
@@ -1327,6 +1328,25 @@ mod tests {
                 .count(),
             5
         );
+        // Verify the next provider input after reopening, including failed
+        // calls. A duplicated result would shift the final user message.
+        let reopened = Session::open(store.clone(), id.clone()).await?;
+        let provider = super::super::test_support::client();
+        let requests = provider.requests.clone();
+        let resumed = Agent::builder(provider, "model")
+            .session(reopened)
+            .build()?;
+        resumed.run("continue").await?;
+        resumed.close().await?;
+        {
+            let requests = requests.lock().map_err(|_| "request log poisoned")?;
+            let [input] = requests.as_slice() else {
+                return Err("expected one request".into());
+            };
+            let (last, previous) = input.split_last().ok_or("missing user message")?;
+            assert_eq!(previous, memory.messages());
+            assert_eq!(last, &Message::new(Role::User, "continue"));
+        }
         // Rebuild the exact log prefixes immediately before the last result
         // and immediately before the marker. Recovery may only repair the latter.
         let marker=history.batches.iter().position(|batch|matches!(&batch.records()[0],
@@ -1359,5 +1379,6 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 }

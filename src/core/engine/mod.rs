@@ -4,15 +4,16 @@
 //!
 //! # Quick start
 //!
-//! ```ignore
-//! use agent_oxide::engine::Agent;
-//!
-//! let agent = Agent::builder(client, "deepseek-v4")
-//!     .system_prompt("You are a helpful assistant.")
-//!     .tool(calculator_tool)
-//!     .build()?;
-//!
-//! let answer = agent.run("What is 2+2?").await?;
+//! ```no_run
+//! # use agent_oxide::prelude::*;
+//! # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+//! let agent = Agent::builder(client, "deepseek-chat").build()?;
+//! match agent.run("Hello").await {
+//!     Ok(answer) => println!("{answer}"),
+//!     Err(error) => return Err(error.into()),
+//! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Key types

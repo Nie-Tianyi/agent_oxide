@@ -69,7 +69,9 @@ impl Serialize for ToolChoice {
 }
 
 #[derive(Clone, Debug, Serialize)]
+/// Function selected by a named tool choice.
 pub struct ToolChoiceFunction {
+    /// Registered tool name.
     pub name: String,
 }
 

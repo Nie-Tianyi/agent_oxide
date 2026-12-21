@@ -63,8 +63,8 @@ everything in one place — `agent_oxide` plus its proc-macro companion:
 
 ```toml
 [dependencies]
-agent_oxide = "0.5"
-agent-oxide-macros = "0.5"
+agent_oxide = "0.10.0"
+# agent_oxide re-exports the procedural macros.
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -849,11 +849,11 @@ implementation.
 
 ### Read the Senior Developer Guide
 
-The [Senior Developer Guide](senior-developer-guide.md) covers everything
+The [archived Senior Developer Guide](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/senior-developer-guide.md) covers everything
 in depth:
 - Implementing your own LLM provider (e.g., Anthropic, OpenAI)
 - Manual `Tool` trait implementations for complex tools
-- The full `AgentHook` lifecycle (11 callbacks)
+- Lifecycle hooks in that version
 - `EngineContext` advanced wiring
 - Two-tier conversation compaction (Micro + Macro)
 - WorkspaceFs sandbox internals
@@ -890,5 +890,5 @@ in depth:
 
 ---
 
-**Happy building!**  If you have questions, check the [Senior Developer Guide](senior-developer-guide.md)
+**Happy building!**  If you have questions, check the [archived Senior Developer Guide](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/senior-developer-guide.md)
 or explore the source code in `src/`.

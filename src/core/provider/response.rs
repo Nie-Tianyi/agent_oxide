@@ -5,11 +5,17 @@ use super::message::{Role, ToolCall};
 /// Provider-agnostic completion response.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompletionResponse {
+    /// Provider identifier for this response.
     pub id: String,
+    /// Provider object kind, usually `chat.completion`.
     pub object: String,
+    /// Creation time in Unix seconds.
     pub created: u64,
+    /// Model reported by the provider.
     pub model: String,
+    /// Candidate replies. The engine selects index zero regardless of list order.
     pub choices: Vec<Choice>,
+    /// Reported token counts. Missing usage is distinct from zero cost.
     pub usage: Option<Usage>,
 }
 

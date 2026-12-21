@@ -37,8 +37,10 @@ pub enum AgentError {
     /// A tool returned an error.
     #[error("tool '{name}' error: {error}")]
     Tool {
+        /// Registered tool name.
         name: String,
         #[source]
+        /// Original error returned by the tool.
         error: ToolError,
     },
     /// The ReAct loop hit the configured step cap.
@@ -61,7 +63,12 @@ pub enum AgentError {
     ContentFiltered,
     /// A tool call was incomplete or malformed.
     #[error("invalid tool call at index {index}: {reason}")]
-    InvalidToolCall { index: usize, reason: &'static str },
+    InvalidToolCall {
+        /// Position of the invalid call in the response.
+        index: usize,
+        /// Protocol constraint the call violated.
+        reason: &'static str,
+    },
     /// The reason is unsupported or inconsistent with the accumulated calls.
     #[error("invalid finish reason: {0:?}")]
     InvalidFinishReason(FinishReason),
@@ -70,7 +77,12 @@ pub enum AgentError {
     Memory(String),
     /// A hook rejected a tool call before execution.
     #[error("tool '{name}' rejected: {reason}")]
-    ToolRejected { name: String, reason: String },
+    ToolRejected {
+        /// Registered tool name.
+        name: String,
+        /// Explanation supplied by the rejecting hook.
+        reason: String,
+    },
     /// The SSE stream produced no chunk within the timeout window.
     #[error("stream timed out — no data received from provider")]
     StreamTimeout,
@@ -219,39 +231,59 @@ pub enum AgentEvent {
     /// is known from the SSE stream, before arguments are fully accumulated.
     /// This gives the UI immediate feedback rather than waiting for the full
     /// streaming response to finish.
-    ToolCallStart { id: String, name: String },
+    ToolCallStart {
+        /// Identifier shared by progress and terminal events.
+        id: String,
+        /// Registered tool name.
+        name: String,
+    },
     /// A tool or user-command invocation, emitted before execution begins.
     /// Use [`origin`](CallOrigin) to distinguish LLM tool calls from
     /// user-initiated commands (e.g. `!git status`).
     ToolCall {
+        /// Identifier shared by progress and terminal events.
         id: String,
+        /// Registered tool name.
         name: String,
+        /// Complete serialized argument text before execution.
         arguments: String,
         /// Who initiated this call — the LLM or the user.
         origin: CallOrigin,
     },
     /// Tool execution completed successfully.
     ToolSuccessful {
+        /// Identifier shared by progress and terminal events.
         id: String,
+        /// Registered tool name.
         name: String,
+        /// Final observation delivered to the conversation.
         output: String,
     },
     /// A hook rejected the tool before it could execute (e.g. sandbox policy).
     ToolRejected {
+        /// Identifier shared by progress and terminal events.
         id: String,
+        /// Registered tool name.
         name: String,
+        /// Policy explanation for skipping execution.
         reason: String,
     },
     /// Tool execution failed — the tool returned an error or was not found.
     ToolFailure {
+        /// Identifier shared by progress and terminal events.
         id: String,
+        /// Registered tool name.
         name: String,
+        /// Failure description for the caller.
         error: String,
     },
     /// Real-time progress update from a running tool.
     ToolProgress {
+        /// Identifier shared by progress and terminal events.
         id: String,
+        /// Registered tool name.
         name: String,
+        /// Transient update that does not complete the call.
         message: String,
     },
     /// A hook is requesting user intervention before proceeding.

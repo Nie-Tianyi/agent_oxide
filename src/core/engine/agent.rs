@@ -70,13 +70,15 @@ impl<C: LLMClient> Agent<C> {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let agent = Agent::builder(client, "deepseek-v4")
+    /// ```no_run
+    /// # use agent_oxide::prelude::*;
+    /// # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
+    /// let agent = Agent::builder(client, "deepseek-chat")
     ///     .system_prompt("You are a helpful assistant.")
-    ///     .tool(calculator_tool)
     ///     .build()?;
-    ///
-    /// let answer = agent.run("2+2=?").await?;
+    /// let answer = agent.run("What is 2+2?").await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn builder(llm: C, model: impl Into<String>) -> AgentBuilder<C> {
         AgentBuilder::new(llm, model.into())

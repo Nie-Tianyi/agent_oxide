@@ -25,7 +25,10 @@ pub enum CommandVerdict {
     /// Needs user Y/n confirmation before execution.
     RequiresApproval,
     /// Dangerous — rejected outright, no user prompt.
-    Blocked { reason: String },
+    Blocked {
+        /// Policy explanation for blocking the command.
+        reason: String,
+    },
 }
 
 /// Compiled shell-command policy from [`SandboxConfig`].

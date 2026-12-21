@@ -27,9 +27,17 @@ cargo test --all               # run all tests
 cargo test -p agent_oxide <name>  # filter tests by name
 cargo clippy --all --all-targets   # lint everything (CI runs this with -D warnings)
 cargo fmt --all --check        # formatting check (CI runs this)
+pwsh -File .github/check-links.ps1  # local Markdown links and images
 cargo bench --no-run           # verify benches compile
 cargo deny check               # license/advisory policy (requires cargo-deny)
 ```
+
+CI runs the default and full feature sets on Linux and the full suite on
+Windows. The main crate's examples compile with `cargo test --workspace --doc`.
+Use `no_run` for network examples so a missing import still breaks the build.
+To reproduce the documentation check, set `RUSTDOCFLAGS` to
+`-D warnings -D missing-docs` and run
+`cargo doc --workspace --all-features --locked --no-deps --document-private-items`.
 
 CI runs `fmt`, `clippy`, `test`, an MSRV build, `cargo audit`, `cargo deny`,
 and coverage on every push/PR — make sure these pass locally first.

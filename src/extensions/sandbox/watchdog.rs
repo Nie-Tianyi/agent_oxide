@@ -24,8 +24,8 @@ enum KillScope {
 ///
 /// The watchdog checks a shared [`AtomicBool`] every 100ms. When the process
 /// finishes normally, the owner calls [`disarm()`](Watchdog::disarm) which
-/// sets the flag and joins the thread. This guarantees `disarm()` returns
-/// within 100ms regardless of the timeout duration.
+/// sets the flag and joins the thread. If termination has started, the
+/// join also waits for the bounded Windows process-tree cleanup attempt.
 ///
 /// # Platform behaviour
 ///
@@ -36,11 +36,18 @@ enum KillScope {
 ///
 /// # Example
 ///
-/// ```ignore
-/// let child = Command::new("long-running-process").spawn()?;
+/// ```no_run
+/// use agent_oxide::sandbox::Watchdog;
+/// use std::{process::Command, time::Duration};
+/// # fn run(mut command: Command) -> std::io::Result<()> {
+/// let mut child = command.spawn()?;
 /// let watchdog = Watchdog::spawn(child.id(), Duration::from_secs(30));
-/// let output = child.wait_with_output()?;
-/// watchdog.disarm(); // returns within 100ms
+/// let status = child.wait()?;
+/// let timed_out = watchdog.fired();
+/// watchdog.disarm();
+/// println!("status {status}, watchdog fired {timed_out}");
+/// # Ok(())
+/// # }
 /// ```
 pub struct Watchdog {
     /// Shared flag — set to `true` by `disarm()` to signal the watchdog
@@ -120,6 +127,7 @@ impl Watchdog {
         self.fired.load(Ordering::Relaxed)
     }
 
+    /// Permit the shell fallback only once tree cleanup has finished.
     #[cfg(windows)]
     pub(super) fn kill_finished(&self) -> bool {
         self.fired()
@@ -132,18 +140,12 @@ impl Watchdog {
     /// Signal that the process finished normally and wait for the watchdog
     /// thread to exit.
     ///
-    /// Sets the shared flag and joins the watchdog thread. Because the
-    /// watchdog polls every 100ms, this method returns within 100ms
-    /// regardless of the original timeout duration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the watchdog thread panicked (unexpected — the thread
-    /// body never unwraps or panics).
+    /// The sleeping worker polls every 100 ms. A worker already terminating
+    /// the tree finishes its cleanup attempt before returning.
     pub fn disarm(mut self) {
         // Signal the watchdog to exit.
         self.done.store(true, Ordering::Relaxed);
-        // Join the thread — returns within 100ms.
+        // Join even when the deadline raced with normal exit.
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -178,13 +180,40 @@ fn kill_by_scope(pid: u32, scope: KillScope) {
     #[cfg(target_os = "windows")]
     {
         // /T = tree kill (child processes too) — covers both scopes.
-        if let Err(e) = Command::new("taskkill")
+        let mut cleanup = match Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            tracing::error!(pid, scope = ?scope, error = %e, "Failed to spawn taskkill for watchdog kill");
+            Ok(child) => child,
+            Err(error) => {
+                tracing::error!(pid, ?scope, %error, "Failed to launch taskkill");
+                return;
+            }
+        };
+        // taskkill needs the parent PID to discover descendants. Killing the
+        // shell immediately after spawn can strand a child holding both pipes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match cleanup.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        tracing::warn!(pid, %status, "Tree termination failed");
+                    }
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Ok(None) => tracing::warn!(pid, "Tree termination timed out"),
+                Err(error) => tracing::warn!(pid, %error, "Cannot check taskkill status"),
+            }
+            if let Err(error) = cleanup.kill() {
+                tracing::warn!(pid, %error, "Cannot stop taskkill");
+            }
+            break;
         }
     }
     #[cfg(not(target_os = "windows"))]

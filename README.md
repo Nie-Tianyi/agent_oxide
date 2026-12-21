@@ -13,8 +13,8 @@ Extensions include sandbox, skills, compaction and subagents.
 > project — top to bottom: **(UI)** TUI / GUI / CLI / WebUI; **(Harness)**
 > multi-agent orchestration, skills, plugins; **(Agent core)** memory &
 > memory management, the `Tool` trait, the agent loop, hooks; **(LLM client)**
-> provider traits — `LLMClient`, `Embedding`, and future `VLM` /
-> image-generation traits. This library implements the **bottom two layers**
+> the `LLMClient` trait and shared request and response types.
+> This library implements the **bottom two layers**
 > (Agent core and LLM client); you provide the **top two** — your own UI
 > layer, and the Harness layer (multi-agent orchestration, skills, plugins)
 > built on top of the core APIs. A DeepSeek reference client ships with the
@@ -25,11 +25,12 @@ Extensions include sandbox, skills, compaction and subagents.
 | 1 — UI | TUI / GUI / CLI / WebUI | **You** |
 | 2 — Harness | Multi-agent orchestration, SKILLs, plugins | **You** |
 | 3 — Agent core | Memory & memory management, `Tool` trait, agent loop, hooks | **Agent Oxide** |
-| 4 — LLM client | `LLMClient` trait, `Embedding` trait; future: `VLM`, image generation | **Agent Oxide** |
+| 4 — LLM client | `LLMClient` trait and DeepSeek client | **Agent Oxide** |
 
 ```toml
 [dependencies]
 agent_oxide = "0.10.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## Quick start
@@ -102,10 +103,8 @@ approvals, lifecycle events and final results. The budget does not bound bytes.
 > `engine::Agent`) with zero changes to the core engine, and coexists freely
 > with the imperative `Agent::builder(...)` API above.
 
-Provided by two crates — `agent-oxide-macros` (`#[derive(Agent)]` +
-`#[agent_impl]` + `#[tool]`, compile time) and `agent_oxide` itself (runtime:
-`agent_oxide::agent_kit::{AgentBlueprint, GenerationStrategy, BuildConfig}`). Add both
-to your dependencies and write:
+The dependencies from Quick start also work for Agent Kit. Import the
+derive macro and method attribute directly from `agent_oxide`.
 
 ```rust
 use agent_oxide::schemars::JsonSchema;
@@ -172,8 +171,7 @@ Everything ships in **two crates**: `agent_oxide` (all framework code) and
 ```toml
 [dependencies]
 agent_oxide = "0.10.0"
-# Optional. The main crate re-exports the macros.
-agent-oxide-macros = "0.10.0"
+# The main crate re-exports all three macros.
 ```
 
 Every feature is a module of `agent_oxide`:
@@ -220,7 +218,7 @@ reusing the context.
 
 Observers can now access original messages and tool results. Avoid logging
 bodies or tool arguments. Streaming previews stay on the UI channel.
-See the [baseline report](docs/core-events-baseline.md) for measurements.
+See the [baseline report](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/core-events-baseline.md) for measurements.
 
 ### In-memory sessions
 
@@ -482,12 +480,12 @@ agent_oxide/
 ├── examples/               # NOOA examples (feedback / inventory / note-taking) + full_stack_agent (core API)
 └── docs/
     ├── beginner-developer-guide.md
-    ├── senior-developer-guide.md
+    ├── core-architecture.zh-CN.md
     ├── sandbox-architecture.md
     ├── agent-kit-guide.md
     ├── nooa-agent-guide.md
     ├── harness-ui-guide.md
-    └── migration-guide-0.5.1-to-0.6.0.md
+    └── migration-guide-0.9.0-to-0.10.0.md
 ```
 
 > The public API is flat: every module in `src/core/` and `src/extensions/`
@@ -886,14 +884,14 @@ Tests are **inline** (`#[cfg(test)] mod tests { ... }`) co-located with source
 | --- | --- |
 | [贡献者架构导读（中文）](docs/core-architecture.zh-CN.md) | Follow one offline test through the ReAct loop, parallel tools, event delivery and session recovery |
 | [beginner-developer-guide.md](docs/beginner-developer-guide.md) | Build your first AI agent in 10 minutes — no prior agent experience needed |
-| [senior-developer-guide.md](docs/senior-developer-guide.md) | In-depth reference for experienced Rust developers — internals, trait implementations, advanced patterns, design decisions |
+| [Archived senior developer guide](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/senior-developer-guide.md) | In-depth reference for experienced Rust developers — internals, trait implementations, advanced patterns, design decisions |
 | [sandbox-architecture.md](docs/sandbox-architecture.md) | Sandbox architecture — the full security check chain of an LLM tool call |
 | [agent-kit-guide.md](docs/agent-kit-guide.md) | NOOA full reference — macros, strategies, structured output, `into_agent` |
 | [nooa-agent-guide.md](docs/nooa-agent-guide.md) | Step-by-step tutorial — define your first NOOA agent, one concept at a time |
 | [harness-ui-guide.md](docs/harness-ui-guide.md) | Build your own Harness (orchestration, SKILLs, plugins) and UI layers with the core APIs |
 | [0.9 to 0.10 migration](docs/migration-guide-0.9.0-to-0.10.0.md) | Sessions, hook changes, tool failures and async approvals |
-| [0.7 to 0.9 migration](docs/migration-guide-0.7.0-to-0.9.0.md) | Async hooks, response validation, retries and cancellation |
-| [migration-guide-0.5.1-to-0.6.0.md](docs/migration-guide-0.5.1-to-0.6.0.md) | Upgrade downstream crates from 0.5.1 to 0.6.0 — every breaking change with before/after code |
+| [0.7 to 0.9 migration](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/migration-guide-0.7.0-to-0.9.0.md) | Async hooks, response validation, retries and cancellation |
+| [migration-guide-0.5.1-to-0.6.0.md](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/migration-guide-0.5.1-to-0.6.0.md) | Upgrade downstream crates from 0.5.1 to 0.6.0 — every breaking change with before/after code |
 
 ## License
 

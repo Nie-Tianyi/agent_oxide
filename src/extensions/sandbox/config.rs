@@ -60,9 +60,13 @@ impl Default for FilesystemConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SandboxConfig {
+    /// Workspace access rules and byte limits.
     pub filesystem: FilesystemConfig,
+    /// Shell process limits and command classification rules.
     pub shell: ShellConfig,
+    /// Session consumption and concurrency limits.
     pub quotas: QuotaConfig,
+    /// Audit destination and enablement.
     pub audit: AuditConfig,
 }
 
@@ -152,6 +156,7 @@ impl SandboxConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+/// Shell defaults include a 30-second timeout and a 120-second ceiling.
 pub struct ShellConfig {
     /// Default timeout in seconds when the model omits `timeout_secs`.
     pub default_timeout_secs: u64,
@@ -162,8 +167,11 @@ pub struct ShellConfig {
     /// When true, clear all environment variables and only pass a safe
     /// allowlist before spawning child processes.
     pub sanitize_environment: bool,
+    /// Commands eligible for automatic approval.
     pub auto_approve: AutoApproveConfig,
+    /// Patterns that block commands before approval.
     pub deny_patterns: DenyPatternsConfig,
+    /// Optional restriction on executable names.
     pub allowed_commands: AllowedCommandsConfig,
 }
 
@@ -189,6 +197,7 @@ impl Default for ShellConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AutoApproveConfig {
+    /// Command prefixes eligible for automatic approval.
     pub prefixes: Vec<String>,
 }
 
@@ -225,6 +234,7 @@ impl Default for AutoApproveConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DenyPatternsConfig {
+    /// Patterns checked against the proposed command.
     pub patterns: Vec<String>,
 }
 
@@ -251,6 +261,7 @@ impl Default for DenyPatternsConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AllowedCommandsConfig {
+    /// Exact executable names. Empty disables this additional restriction.
     pub binaries: Vec<String>,
 }
 
@@ -258,6 +269,7 @@ pub struct AllowedCommandsConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+/// In-memory session budgets. Defaults allow 50 tool steps, 2 concurrent shells and 10,000 operations.
 pub struct QuotaConfig {
     /// Maximum confirmed model responses requesting tools per session.
     /// A shared ResourceTracker retains this count across runs in memory.
@@ -282,6 +294,7 @@ impl Default for QuotaConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+/// Audit log settings, enabled by default under `.agent/audit.jsonl`.
 pub struct AuditConfig {
     /// Master switch for audit logging.
     pub enabled: bool,
@@ -301,8 +314,11 @@ impl Default for AuditConfig {
 // ── Config Error ────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
+/// Failure to read or decode sandbox configuration.
 pub enum ConfigError {
+    /// The configuration file could not be read.
     Io(std::io::Error),
+    /// TOML syntax or a field type was invalid.
     Parse(toml::de::Error),
 }
 

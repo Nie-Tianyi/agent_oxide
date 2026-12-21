@@ -140,8 +140,9 @@ let agent = register_subagents(
 
 A single definition can be wired directly via `SubagentTool::new(client,
 def, &parent_registry, parent_memory, model)` — e.g. `registry.by_name("x")`.
-See `docs/subagent-migration-guide.md` for the definition format, the
-recursion safety contract, and the 0.6.2 → 0.7.0 migration steps.
+See the [definition fields](../src/extensions/subagent/def.rs) for the current
+format and the [archived subagent migration guide](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/subagent-migration-guide.md)
+for the 0.6.2 → 0.7.0 migration steps.
 
 **Collaboration** uses a single writer per session. To hand a conversation
 to another agent, close the owner, reopen by UUID, and pass the restored
@@ -180,7 +181,7 @@ that call again. A missing group marker can be repaired when all results exist.
 Full sessions persist sensitive data. For metrics-only collection select
 `BodyPolicy::Mask` at creation. It covers stored message bodies, tool arguments
 and titles. Protect routing metadata, UI previews, observers, logs and audit
-files separately. See the [acceptance report](pr6-acceptance.md).
+files separately. See the [acceptance report](https://github.com/Nie-Tianyi/agent_oxide/blob/cf49f0c7122f8c75d98cdf0836d114d49c5e450f/docs/pr6-acceptance.md).
 
 ## Part II — The UI layer
 

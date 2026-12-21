@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
+See the [0.9 to 0.10 migration guide](docs/migration-guide-0.9.0-to-0.10.0.md)
+for saved session compatibility, hook signatures and tool outcomes.
+
 ### Breaking changes
 
 - Replace `after_tool_call`, `on_tool_failed` and `on_tool_rejected` with
@@ -27,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ProgressStream::failed(message)` for a single failure. The engine stops
   at the first terminal event and treats premature closure as a tool failure.
   Shell interruptions and runner errors, plus subagent errors and timeouts,
-  now trigger failure hooks and count as tool errors.
+  now report `ToolOutcome::Failed` and count as tool errors.
 
 - Replace `agent_kit::Strategy` with `agent_kit::GenerationStrategy`.
   Update the macros crate alongside the framework. The `#[strategy(...)]`
@@ -173,7 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when retiring a drained session from a shared tracker.
 
 - **Breaking** Migrate `AgentHook::on_llm_start` and `context_patch` into
-  `before_llm_call(session_id, memory)`. Return `Ok(None)` for observation.
+  `before_llm_call(session_id, memory, ctx)`. Return `Ok(None)` for observation.
   Stale proposals now fail the run. Use `after_llm_call` for committed text
   replies. Tool requests skip this callback.
 - Use `agent.memory_mut().apply_patch(patch)` or `agent.memory_mut().clear()`
@@ -511,7 +516,8 @@ Breaking changes above are documented with before/after code in
   (`collapsible_if`); no behavioral change.
 
 
-[Unreleased]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.7.0...v0.9.0
 [0.6.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.5.0...v0.6.0
 [0.5.1]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.5.0...v0.5.1

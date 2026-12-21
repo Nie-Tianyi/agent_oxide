@@ -16,7 +16,7 @@ persistence-sqlite = ["dep:sqlite-driver"]
 sqlite-driver = { package = "sqlite", version = "0.37.4", features = ["bundled"], optional = true }
 async-trait = "0.1"
 # Proc macros — #[derive(Agent)], #[agent_impl], #[tool].
-agent-oxide-macros = { version = "0.9.0", path = "agent_oxide-macros" }
+agent-oxide-macros = { version = "0.10.0", path = "agent_oxide-macros" }
 futures-core = { workspace = true }
 futures-executor = { workspace = true }
 futures-util = { workspace = true }
@@ -57,7 +57,7 @@ members = ["agent_oxide-macros"]
 resolver = "2"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Nie-Tianyi/agent_oxide"

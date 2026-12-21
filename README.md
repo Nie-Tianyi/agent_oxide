@@ -29,13 +29,12 @@ Extensions include sandbox, skills, compaction and subagents.
 
 ```toml
 [dependencies]
-agent_oxide = "0.9.0"
+agent_oxide = "0.10.0"
 ```
 
 ## Quick start
 
-This example uses the development branch. With the published 0.9.0 release,
-use `.build()` without the question mark.
+Upgrading from 0.9? Read the [migration guide](docs/migration-guide-0.9.0-to-0.10.0.md) before reopening saved sessions.
 
 ```rust,no_run
 use agent_oxide::prelude::*;
@@ -132,9 +131,9 @@ Everything ships in **two crates**: `agent_oxide` (all framework code) and
 
 ```toml
 [dependencies]
-agent_oxide = "0.9.0"
+agent_oxide = "0.10.0"
 # Optional. The main crate re-exports the macros.
-agent-oxide-macros = "0.9.0"
+agent-oxide-macros = "0.10.0"
 ```
 
 Every feature is a module of `agent_oxide`:
@@ -164,7 +163,7 @@ dispatch, stream assembly, tool execution and session management.
 The [event and error types](src/core/engine/agent/protocol.rs) remain
 available through `agent_oxide::engine`.
 
-## Lifecycle events on the development branch
+## Lifecycle events
 
 Both builders return `Result`. Use `.build()?` to propagate configuration
 errors. Register observers with `.observer(Arc::new(observer))` and at most
@@ -842,6 +841,7 @@ Tests are **inline** (`#[cfg(test)] mod tests { ... }`) co-located with source
 | [agent-kit-guide.md](docs/agent-kit-guide.md) | NOOA full reference — macros, strategies, structured output, `into_agent` |
 | [nooa-agent-guide.md](docs/nooa-agent-guide.md) | Step-by-step tutorial — define your first NOOA agent, one concept at a time |
 | [harness-ui-guide.md](docs/harness-ui-guide.md) | Build your own Harness (orchestration, SKILLs, plugins) and UI layers with the core APIs |
+| [0.9 to 0.10 migration](docs/migration-guide-0.9.0-to-0.10.0.md) | Sessions, hook changes, tool failures and async approvals |
 | [0.7 to 0.9 migration](docs/migration-guide-0.7.0-to-0.9.0.md) | Async hooks, response validation, retries and cancellation |
 | [migration-guide-0.5.1-to-0.6.0.md](docs/migration-guide-0.5.1-to-0.6.0.md) | Upgrade downstream crates from 0.5.1 to 0.6.0 — every breaking change with before/after code |
 

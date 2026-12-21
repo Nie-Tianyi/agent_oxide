@@ -16,25 +16,29 @@ pub const MAX_OUTPUT_BYTES: usize = 100_000;
 
 // ── Decode stdout ────────────────────────────────────────────────────────────
 
-/// Decodes child-process stdout/stderr bytes to a Rust string.
+/// Decode a child process's stdout or stderr, preserving valid UTF-8.
 ///
-/// On Windows, many CLI tools (especially cmd built-ins like `dir`, `echo`,
-/// and older programs) output in the system ANSI code page (e.g. GBK/CP936 for
-/// Chinese-locale machines). Modern tools (git, cargo, rustc, python 3.7+)
-/// typically output UTF-8 when stdout is not a TTY.
-///
-/// Strategy: try UTF-8 first — if every byte is valid UTF-8, use it directly.
-/// Otherwise fall back to the Windows `GetACP` code page via
-/// `MultiByteToWideChar`. On Unix this is just [`String::from_utf8_lossy`].
-#[cfg(target_os = "windows")]
+/// Windows tries the system ANSI code page for invalid UTF-8. If conversion
+/// fails, or on other platforms, [`String::from_utf8_lossy`] replaces invalid
+/// sequences with the Unicode replacement character.
 pub fn decode_stdout(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
+    #[cfg(target_os = "windows")]
+    {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(_) => decode_windows_ansi(bytes),
+        }
     }
-    // Try UTF-8 first — modern tools output valid UTF-8.
-    if let Ok(utf8) = std::str::from_utf8(bytes) {
-        return utf8.to_string();
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
     }
+}
+
+/// Decode nonempty output that failed UTF-8 validation. Fall back to lossy
+/// UTF-8 if the input exceeds Win32 limits or conversion fails.
+#[cfg(target_os = "windows")]
+fn decode_windows_ansi(bytes: &[u8]) -> String {
     // A wrapped negative length can tell Win32 to scan for a NUL beyond the slice.
     let Ok(byte_count) = i32::try_from(bytes.len()) else {
         return String::from_utf8_lossy(bytes).into_owned();
@@ -102,11 +106,6 @@ unsafe extern "system" {
         lpWideCharStr: *mut u16,
         cchWideChar: i32,
     ) -> i32;
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn decode_stdout(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 // ── Truncate output ──────────────────────────────────────────────────────────

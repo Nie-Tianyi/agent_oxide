@@ -22,9 +22,6 @@ jobs:
       - name: Check local Markdown links
         shell: pwsh
         run: ./.github/check-links.ps1
-      - run: cargo doc --workspace --all-features --locked --no-deps --document-private-items
-        env:
-          RUSTDOCFLAGS: "-D warnings -D missing-docs"
 
   clippy:
     name: clippy
@@ -57,6 +54,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all --locked ${{ matrix.features }}
+
+      - name: Check platform-specific API documentation
+        if: matrix.features == '--all-features'
+        env:
+          RUSTDOCFLAGS: "-D warnings -D missing-docs"
+        run: cargo doc --workspace --all-features --locked --no-deps --document-private-items
 
       - name: Keep database drivers out of default builds
         if: matrix.features == ''

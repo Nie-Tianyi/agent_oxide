@@ -33,12 +33,61 @@ fn io_error<'a>(
     }
 }
 
-/// Report contention without blocking a runtime thread or waiting indefinitely.
-fn acquire(file: &File, path: &Path, id: &SessionId, exclusive: bool) -> Result<(), StoreError> {
+/// Own a shared or exclusive lock until the operation using it finishes.
+/// A fork can leave another descriptor referring to the same Linux flock,
+/// so closing our descriptor alone need not release the lock immediately.
+struct LockedFile {
+    /// Taken at release so delayed blocking tasks cannot use an unlocked file.
+    file: Option<File>,
+}
+
+impl LockedFile {
+    /// Reject work that was queued before close but started after it.
+    fn active(&mut self) -> Result<&mut File, StoreError> {
+        self.file.as_mut().ok_or(StoreError::Closed)
+    }
+
+    /// Explicitly unlock once, then close our descriptor even if unlocking fails.
+    fn release(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            FileExt::unlock(&file)?;
+        }
+        Ok(())
+    }
+
+    /// Preserve the primary failure, especially an unconfirmed append, if
+    /// releasing the lock also fails. Otherwise surface the unlock error.
+    fn finish<T>(&mut self, path: &Path, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if let Err(error) = self.release() {
+            if result.is_ok() {
+                return Err(io_error("unlock", path)(error));
+            }
+            tracing::warn!(?path, %error, "failed to unlock after JSONL operation failed");
+        }
+        result
+    }
+}
+
+impl Drop for LockedFile {
+    /// Cover abandoned writers, cancelled operations and early scan failures.
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            tracing::warn!(%error, "failed to unlock dropped JSONL file");
+        }
+    }
+}
+
+/// Claim the descriptor without waiting. Contention leaves the owner untouched.
+fn acquire(
+    file: File,
+    path: &Path,
+    id: &SessionId,
+    exclusive: bool,
+) -> Result<LockedFile, StoreError> {
     let result = if exclusive {
-        FileExt::try_lock_exclusive(file)
+        FileExt::try_lock_exclusive(&file)
     } else {
-        FileExt::try_lock_shared(file)
+        FileExt::try_lock_shared(&file)
     };
     result.map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock
@@ -48,7 +97,8 @@ fn acquire(file: &File, path: &Path, id: &SessionId, exclusive: bool) -> Result<
         } else {
             io_error("lock", path)(error)
         }
-    })
+    })?;
+    Ok(LockedFile { file: Some(file) })
 }
 
 /// Create private data files with no overwrite window.
@@ -102,7 +152,7 @@ fn ensure_directory(directory: &Path) -> Result<(), StoreError> {
 }
 
 /// Open an existing regular session file without creating any paths.
-fn existing(path: &Path, id: &SessionId, writer: bool) -> Result<File, StoreError> {
+fn existing(path: &Path, id: &SessionId, writer: bool) -> Result<LockedFile, StoreError> {
     let map = |error: io::Error| {
         if error.kind() == io::ErrorKind::NotFound {
             StoreError::Missing(id.clone())
@@ -119,13 +169,12 @@ fn existing(path: &Path, id: &SessionId, writer: bool) -> Result<File, StoreErro
         .write(writer || cfg!(windows))
         .open(path)
         .map_err(map)?;
-    acquire(&file, path, id, writer)?;
-    Ok(file)
+    acquire(file, path, id, writer)
 }
 
 /// Publish a fully synchronized creation frame without replacing another creator.
 /// The temporary name is ignored by discovery, even after a process crash.
-fn create(path: &Path, first: &RecordBatch, limit: usize) -> Result<File, StoreError> {
+fn create(path: &Path, first: &RecordBatch, limit: usize) -> Result<LockedFile, StoreError> {
     if first.expected_last_sequence() != 0 {
         return Err(StoreError::Invalid("missing JSONL creation record"));
     }
@@ -135,9 +184,10 @@ fn create(path: &Path, first: &RecordBatch, limit: usize) -> Result<File, StoreE
         .ok_or(StoreError::Invalid("missing session root"))?;
     ensure_directory(parent)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = open_new(&temporary)?;
+    let file = open_new(&temporary)?;
     let result = (|| {
-        acquire(&file, &temporary, first.session_id(), true)?;
+        let mut lease = acquire(file, &temporary, first.session_id(), true)?;
+        let file = lease.active()?;
         file.write_all(&line)
             .and_then(|()| file.flush())
             .and_then(|()| file.sync_all())
@@ -148,14 +198,15 @@ fn create(path: &Path, first: &RecordBatch, limit: usize) -> Result<File, StoreE
             } else {
                 io_error("publish session", path)(error)
             }
-        })
+        })?;
+        Ok::<_, StoreError>(lease)
     })();
     if let Err(error) = fs::remove_file(&temporary) {
         tracing::warn!(?temporary,%error,"could not release staging name");
     }
-    result?;
+    let lease = result?;
     sync_parent(path).map_err(|error| StoreError::Uncertain(Box::new(error)))?;
-    Ok(file)
+    Ok(lease)
 }
 
 /// Keep synchronous guards and file operations entirely inside a blocking task.
@@ -176,7 +227,7 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
 #[derive(Default)]
 struct JsonlSessionState {
     /// Weak access allows readers to borrow the writer's locked file.
-    writer: Weak<Mutex<File>>,
+    writer: Weak<Mutex<LockedFile>>,
     /// Offsets up to the last confirmed frame.
     index: FrameIndex,
     /// Idle readers reuse offsets for an unchanged file across pages.
@@ -245,20 +296,22 @@ impl JsonlStore {
         let session_state = self.session_state(id)?;
         let mut state = lock(&session_state)?;
         if let Some(writer) = state.writer.upgrade() {
-            let mut file = lock(&writer)?;
-            return inspect(&state.index, &mut file, &path);
+            // A live reader borrows the writer's lock and must leave it held.
+            return inspect(&state.index, lock(&writer)?.active()?, &path);
         }
-        let mut file = existing(&path, id, false)?;
+        let mut lease = existing(&path, id, false)?;
+        let file = lease.active()?;
         let metadata = file.metadata().map_err(io_error("stat", &path))?;
         let stamp = metadata
             .modified()
             .ok()
             .map(|modified| (metadata.len(), modified));
         if stamp.is_none() || state.stamp != stamp {
-            state.index = FrameIndex::scan(&mut file, &path, id, false)?;
+            state.index = FrameIndex::scan(file, &path, id, false)?;
             state.stamp = stamp;
         }
-        inspect(&state.index, &mut file, &path)
+        let result = inspect(&state.index, file, &path);
+        lease.finish(&path, result)
     }
     /// Snapshot metadata at the same confirmation boundary as page reads.
     fn info(&self, id: &SessionId) -> Result<SessionMetadata, StoreError> {
@@ -294,7 +347,7 @@ impl SessionStore for JsonlStore {
                 OpenWriterRequest::Resume(_) => existing(&path, &id, true)?,
             };
             state.stamp = None;
-            state.index = FrameIndex::scan(&mut file, &path, &id, true)?;
+            state.index = FrameIndex::scan(file.active()?, &path, &id, true)?;
             state.pending = None;
             let file = Arc::new(Mutex::new(file));
             state.writer = Arc::downgrade(&file);
@@ -379,7 +432,8 @@ impl SessionStore for JsonlStore {
     }
 }
 
-/// Exclusive append handle. The last file handle releases the OS lock on drop.
+/// Exclusive append handle. Closing synchronizes the file and releases its
+/// lock. Dropping without close releases it after the last in-flight operation.
 pub struct JsonlWriter {
     /// Bound session.
     id: SessionId,
@@ -388,7 +442,7 @@ pub struct JsonlWriter {
     /// Shared confirmed prefix.
     session_state: Arc<Mutex<JsonlSessionState>>,
     /// Locked file reused for every operation.
-    file: Arc<Mutex<File>>,
+    file: Arc<Mutex<LockedFile>>,
     /// Maximum encoded bytes.
     limit: usize,
 }
@@ -413,8 +467,9 @@ impl SessionWriter for JsonlWriter {
         );
         blocking(move || {
             let mut state = lock(&session_state)?;
-            let mut file = lock(&file)?;
-            if let Some(receipt) = state.index.duplicate(&mut file, &path, &batch)? {
+            let mut lease = lock(&file)?;
+            let file = lease.active()?;
+            if let Some(receipt) = state.index.duplicate(file, &path, &batch)? {
                 return Ok(receipt);
             }
             let actual = state.index.tail();
@@ -434,7 +489,7 @@ impl SessionWriter for JsonlWriter {
                 }
                 // The original write may already be complete. Never append another copy.
                 let mut stored = Vec::new();
-                Read::by_ref(&mut *file)
+                Read::by_ref(file)
                     .take(line.len() as u64 + 1)
                     .read_to_end(&mut stored)
                     .map_err(io_error("verify pending frame", &path))?;
@@ -480,14 +535,22 @@ impl SessionWriter for JsonlWriter {
     }
     async fn close(self) -> Result<(), StoreError> {
         blocking(move || {
-            let state = lock(&self.session_state)?;
-            let file = lock(&self.file)?;
-            file.sync_all()
-                .map_err(io_error("close sync", &self.path))?;
-            if state.pending.is_some() {
-                return Err(StoreError::Uncertain("unresolved JSONL batch".into()));
-            }
-            Ok(())
+            let mut state = lock(&self.session_state)?;
+            let mut lease = lock(&self.file)?;
+            let synced = lease
+                .active()?
+                .sync_all()
+                .map_err(io_error("close sync", &self.path));
+            let result = match synced {
+                Ok(()) if state.pending.is_some() => {
+                    Err(StoreError::Uncertain("unresolved JSONL batch".into()))
+                }
+                outcome => outcome,
+            };
+            // Retire the writer and unlock under the same state guard. Readers
+            // must never borrow a descriptor after another store can acquire it.
+            state.writer = Weak::new();
+            lease.finish(&self.path, result)
         })
         .await
     }

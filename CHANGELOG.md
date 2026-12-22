@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- JSONL writers and independent readers explicitly release their file locks.
+  On Linux, a child process holding a duplicate descriptor no longer causes a
+  spurious `Busy` when reopening a session immediately after close.
 - On Windows the watchdog gives `taskkill` time to locate descendants before
   falling back to the shell handle. A stalled output pipe now preserves the
   captured prefix and marks the observation as truncated.

@@ -52,44 +52,95 @@ async fn empty(store: &JsonlStore) -> SessionId {
     id
 }
 
+/// Duplicate the actual descriptor under its lock. This shares the Linux flock
+/// just like a child between fork and exec, without relying on process timing.
+#[cfg(target_os = "linux")]
+fn duplicate_session_file(store: &JsonlStore, id: &SessionId) -> Result<File, StoreError> {
+    store.read(id, |_, file, path| {
+        file.try_clone()
+            .map_err(io_error("duplicate session file", path))
+    })
+}
+
+/// A read through the live writer must leave its exclusive lock held until close.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn close_releases_exclusive_lock_while_a_duplicate_is_open()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(JsonlStore::new(root.path()));
+    let session = Session::create(store.clone()).await?;
+    let id = session.id();
+    let inherited = duplicate_session_file(&store, &id)?;
+
+    // An independent store must contend on the OS lock, bypassing the shared map.
+    let independent = Arc::new(JsonlStore::new(root.path()));
+    assert!(matches!(
+        Session::open(independent.clone(), id.clone()).await,
+        Err(StoreError::Busy(busy)) if busy == id
+    ));
+    session.close().await?;
+    let reopened = Session::open(independent, id).await?;
+    drop(inherited);
+    reopened.close().await?;
+    Ok(())
+}
+
+/// A cold read must release its shared lock even if another descriptor survives it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn completed_read_allows_a_writer_while_a_duplicate_is_open()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let store = JsonlStore::new(root.path());
+    let id = empty(&store).await;
+    let inherited = duplicate_session_file(&store, &id)?;
+    let writer = store.open_writer(OpenWriterRequest::Resume(id)).await?;
+    drop(inherited);
+    writer.close().await?;
+    Ok(())
+}
+
 /// Exercise the OS write error path with a read-only descriptor.
 #[tokio::test]
-async fn failed_write_never_advances_the_confirmed_prefix() {
-    let root = tempfile::tempdir().unwrap();
+async fn failed_write_never_advances_the_confirmed_prefix() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
     let store = JsonlStore::new(root.path());
     let id = empty(&store).await;
     let mut writer = store
         .open_writer(OpenWriterRequest::Resume(id.clone()))
-        .await
-        .unwrap();
+        .await?;
     let rename = RecordBatch::new(
         id.clone(),
         BatchId::fresh(),
         1,
         vec![SessionRecord::Renamed("never published".into())],
-    )
-    .unwrap();
-    let read_only = File::open(&writer.path).unwrap();
-    let lease = std::mem::replace(&mut *lock(&writer.file).unwrap(), read_only);
+    )?;
+    // Keep the real descriptor locked while the write uses a read-only file.
+    let read_only = File::open(&writer.path)?;
+    let lease = std::mem::replace(lock(&writer.file)?.active()?, read_only);
     assert!(matches!(
         writer.append_batch(&rename).await,
         Err(StoreError::Uncertain(_))
     ));
-    *lock(&writer.file).unwrap() = lease;
-    assert_eq!(store.metadata(id.clone()).await.unwrap().title, None);
+    *lock(&writer.file)?.active()? = lease;
+    assert_eq!(store.metadata(id.clone()).await?.title, None);
+    // A cancelled append may still have a queued blocking task. Its reference
+    // must neither prolong the lock nor permit writes after an uncertain close.
+    let queued_file = writer.file.clone();
     assert!(matches!(
         writer.close().await,
         Err(StoreError::Uncertain(_))
     ));
-    let mut writer = store
-        .open_writer(OpenWriterRequest::Resume(id))
-        .await
-        .unwrap();
-    assert_eq!(
-        writer.append_batch(&rename).await.unwrap(),
-        rename.receipt()
-    );
-    writer.close().await.unwrap();
+    let mut writer = store.open_writer(OpenWriterRequest::Resume(id)).await?;
+    assert!(matches!(
+        lock(&queued_file)?.active(),
+        Err(StoreError::Closed)
+    ));
+    assert_eq!(writer.append_batch(&rename).await?, rename.receipt());
+    writer.close().await?;
+    Ok(())
 }
 
 /// The file must be append-only on retries. Never expose a frame before sync.

@@ -574,7 +574,7 @@ async fn stale_reply_edit_fails_run_without_losing_confirmed_answer()
             .read()?
             .messages()
             .last()
-            .map(|m| m.content.as_str()),
+            .and_then(|m| m.content.as_text()),
         Some("saved")
     );
     let mut failed = false;

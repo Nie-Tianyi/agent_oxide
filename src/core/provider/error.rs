@@ -9,6 +9,9 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProviderError {
+    /// Locally rejected input. Retrying the same request cannot succeed.
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
     /// A configured limit cannot be represented or is zero.
     #[error("invalid execution limit: {0}")]
     InvalidLimit(&'static str),

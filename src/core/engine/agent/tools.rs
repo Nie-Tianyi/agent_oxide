@@ -644,7 +644,7 @@ mod tests {
                 .iter()
                 .find(|message| message.role == Role::Tool);
             assert_eq!(
-                observation.map(|message| message.content.as_str()),
+                observation.and_then(|message| message.content.as_text()),
                 Some(expected.unwrap_or_else(|error| error))
             );
         }
@@ -1028,7 +1028,7 @@ mod tests {
             .messages()
             .iter()
             .filter(|m| m.role == Role::Tool)
-            .map(|m| m.content.as_str())
+            .filter_map(|m| m.content.as_text())
             .collect();
         assert_eq!(
             observations,

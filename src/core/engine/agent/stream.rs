@@ -262,7 +262,7 @@ impl CompletionStreamAccumulator {
 
         let msg = Message {
             role: Role::Assistant,
-            content: self.content,
+            content: self.content.into(),
             reasoning_content: if self.reasoning.is_empty() {
                 None
             } else {

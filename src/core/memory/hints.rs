@@ -1,7 +1,7 @@
 //! Buffer user hints until the next step can safely accept them.
 use crate::{
     events::SessionId,
-    provider::{Message, Role},
+    provider::{Message, MessageContent},
 };
 use std::{collections::VecDeque, sync::Arc};
 /// Queue for user hints injected during an active agent run.
@@ -18,8 +18,8 @@ pub struct PendingHints(Arc<std::sync::Mutex<HintQueue>>);
 /// the prompt releases capacity even if the worker exits unexpectedly.
 #[derive(Debug)]
 pub(in crate::core) struct QueuedPrompt {
-    /// Text awaiting promotion to a user message.
-    pub(in crate::core) text: String,
+    /// Content awaiting promotion to a user message.
+    pub(in crate::core) content: MessageContent,
     /// Held until the prompt leaves the queue. Unlimited agents skip allocation.
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -29,7 +29,7 @@ pub(in crate::core) struct QueuedPrompt {
 struct HintQueue {
     /// Destination of the next drain.
     owner: Option<SessionId>,
-    /// Ordered plain user text, never unpaired tool results.
+    /// Ordered user content, never unpaired tool results.
     messages: VecDeque<QueuedPrompt>,
     /// Shared with managed submissions before they reach the worker.
     capacity: Option<Arc<tokio::sync::Semaphore>>,
@@ -49,14 +49,14 @@ impl PendingHints {
         session: &SessionId,
         text: impl Into<String>,
     ) -> Result<(), super::ContextError> {
-        let prompt = self.reserve(text.into())?;
+        let prompt = self.reserve(MessageContent::Text(text.into()))?;
         self.enqueue(session, prompt)
     }
 
     /// Reserve before accepting input, without ever waiting behind other prompts.
     pub(in crate::core) fn reserve(
         &self,
-        text: String,
+        content: MessageContent,
     ) -> Result<QueuedPrompt, super::ContextError> {
         let capacity = self.lock()?.capacity.clone();
         let permit = capacity
@@ -64,7 +64,7 @@ impl PendingHints {
             .transpose()
             .map_err(|_| super::ContextError::PromptQueueFull)?;
         Ok(QueuedPrompt {
-            text,
+            content,
             _permit: permit,
         })
     }
@@ -89,7 +89,7 @@ impl PendingHints {
             .lock()?
             .messages
             .iter()
-            .map(|prompt| Message::new(Role::User, &prompt.text))
+            .map(|prompt| Message::user(prompt.content.clone()))
             .collect())
     }
 
@@ -123,12 +123,12 @@ impl PendingHints {
     pub(in crate::core) fn next_prompt(
         &self,
         owner: &SessionId,
-    ) -> Result<Option<String>, super::ContextError> {
+    ) -> Result<Option<MessageContent>, super::ContextError> {
         let mut queue = self.lock()?;
         if queue.owner.as_ref() != Some(owner) {
             return Err(super::ContextError::Stale);
         }
-        Ok(queue.messages.pop_front().map(|prompt| prompt.text))
+        Ok(queue.messages.pop_front().map(|prompt| prompt.content))
     }
 
     /// Take pending input at a safe boundary after all tool results.
@@ -141,7 +141,7 @@ impl PendingHints {
         drop(queue);
         Ok(pending
             .into_iter()
-            .map(|prompt| Message::new(Role::User, prompt.text))
+            .map(|prompt| Message::user(prompt.content))
             .collect())
     }
 }

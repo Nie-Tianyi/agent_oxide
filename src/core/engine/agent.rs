@@ -17,10 +17,12 @@ mod replay_tests;
 mod test_support;
 
 use super::event_sender::EventSender;
+#[cfg(test)]
+use crate::Role;
 use crate::engine::{AgentBuilder, EngineContext};
 use crate::events::{EventKind, MessageId, RunId, SessionId};
 use crate::memory::SharedMemory;
-use crate::provider::{CompletionRequest, LLMClient, Message, Role};
+use crate::provider::{CompletionRequest, LLMClient, Message};
 pub(in crate::core) use dispatch::valid_recorded_completion;
 use dispatch::{AcceptedCompletion, CompletionAction};
 pub use protocol::{
@@ -84,7 +86,7 @@ impl<C: LLMClient> Agent<C> {
         AgentBuilder::new(llm, model.into())
     }
 
-    /// Run the agent with the given user input.
+    /// Run the agent with plain text or ordered [`crate::MessageContent`] blocks.
     ///
     /// Executes the ReAct loop: sends the input to the LLM, collects any
     /// tool calls, executes them, and repeats until the model produces a
@@ -96,8 +98,12 @@ impl<C: LLMClient> Agent<C> {
     /// Returns the complete final text from choice zero. Consecutive
     /// length-limited segments are joined until a tool call starts a new
     /// answer. Each provider response remains a separate memory entry.
-    pub async fn run(&self, user_input: &str) -> Result<String, AgentError> {
-        self.run_inner(user_input, EventSender::default()).await
+    pub async fn run(
+        &self,
+        user_input: impl Into<crate::MessageContent>,
+    ) -> Result<String, AgentError> {
+        self.run_inner(user_input.into(), EventSender::default())
+            .await
     }
 
     /// Run the same ReAct loop as [`run`](Self::run), forwarding events to `tx`.
@@ -113,14 +119,19 @@ impl<C: LLMClient> Agent<C> {
     /// engine cannot finish its hooks or send the remaining terminal events.
     pub async fn run_with_events(
         &self,
-        user_input: &str,
+        user_input: impl Into<crate::MessageContent>,
         tx: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<String, AgentError> {
-        self.run_inner(user_input, EventSender::new(Some(tx))).await
+        self.run_inner(user_input.into(), EventSender::new(Some(tx)))
+            .await
     }
 
     /// Finalize only after the loop has returned and dropped all lock guards.
-    async fn run_inner(&self, user_input: &str, events: EventSender) -> Result<String, AgentError> {
+    async fn run_inner(
+        &self,
+        user_input: crate::MessageContent,
+        events: EventSender,
+    ) -> Result<String, AgentError> {
         let Some(_active) = self.commands.begin(self.session_id()) else {
             let error = AgentError::Session(crate::persistence::StoreError::Busy(
                 self.session_id().clone(),
@@ -134,7 +145,7 @@ impl<C: LLMClient> Agent<C> {
     /// Execute one turn while the direct caller or managed driver holds the run guard.
     async fn run_reserved(
         &self,
-        user_input: &str,
+        user_input: crate::MessageContent,
         events: EventSender,
     ) -> Result<String, AgentError> {
         let events = events.for_run(self.ctx.policy.max_preview_events);
@@ -239,9 +250,10 @@ impl<C: LLMClient> Agent<C> {
     async fn begin_run(
         &self,
         run_id: RunId,
-        user_input: &str,
+        user_input: crate::MessageContent,
         events: &EventSender,
     ) -> Result<(), AgentError> {
+        let preview = user_input.text_preview();
         // Buffer start-hook measurements until RunStarted has been confirmed.
         let mut initial_calls = Vec::new();
         for registration in &self.ctx.hooks {
@@ -250,7 +262,7 @@ impl<C: LLMClient> Agent<C> {
                 .hook
                 .on_run_start(
                     self.session_id().as_str(),
-                    user_input,
+                    &preview,
                     &self.ctx.memory,
                     &mut context,
                 )
@@ -268,11 +280,11 @@ impl<C: LLMClient> Agent<C> {
         events.send(|| AgentEvent::RunStarted {
             session_id: self.session_id().as_str().into(),
             run_id,
-            user_input: user_input.to_string(),
+            user_input: preview.into_owned(),
         });
         self.ctx
             .manager()
-            .append_input(run_id, Message::new(Role::User, user_input), false)
+            .append_input(run_id, Message::user(user_input), false)
             .await?;
         Ok(())
     }
@@ -532,12 +544,14 @@ impl<C: LLMClient> Agent<C> {
                 self.execute_tool_calls(run_id, request_id, &msg, events)
                     .await?
             }
-            CompletionAction::ContinueGeneration => partial_answer.push_str(&msg.content),
+            CompletionAction::ContinueGeneration => {
+                partial_answer.push_str(&msg.content.text_preview())
+            }
             CompletionAction::FinalAnswer if partial_answer.is_empty() => {
-                return Ok(Some(msg.content));
+                return Ok(Some(msg.content.into_preview()));
             }
             CompletionAction::FinalAnswer => {
-                partial_answer.push_str(&msg.content);
+                partial_answer.push_str(&msg.content.text_preview());
                 return Ok(Some(std::mem::take(partial_answer)));
             }
         }
@@ -915,7 +929,7 @@ mod tests {
                 assert_eq!(
                     mem.messages()
                         .iter()
-                        .map(|m| m.content.as_str())
+                        .map(|m| m.content.text_preview())
                         .collect::<Vec<_>>(),
                     ["hi", "", "ok", "first", "second", "done"]
                 );

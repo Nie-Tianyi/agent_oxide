@@ -35,7 +35,8 @@ impl CompletionAction {
 
 /// Check a durable assistant body against the same rules used before dispatch.
 pub(in crate::core) fn valid_recorded_completion(reason: &FinishReason, message: &Message) -> bool {
-    message.role == Role::Assistant
+    message.content.as_text().is_some()
+        && message.role == Role::Assistant
         && message.tool_call_id.is_none()
         && resolve_completion(reason.clone(), message).is_ok()
 }
@@ -48,7 +49,7 @@ fn resolve_completion(
     let calls = message.tool_calls.as_deref().unwrap_or_default();
     match reason {
         FinishReason::Stop if calls.is_empty() => {
-            if message.content.trim().is_empty() {
+            if message.content.text_preview().trim().is_empty() {
                 return Err(AgentError::NoOutput);
             }
             Ok(CompletionAction::FinalAnswer)
@@ -279,7 +280,7 @@ impl<C: LLMClient> Agent<C> {
             .ok_or(AgentError::MissingFinishReason)?;
         let msg = Message {
             role: Role::Assistant,
-            content: choice.message.content.unwrap_or_default(),
+            content: choice.message.content.unwrap_or_default().into(),
             reasoning_content: choice.message.reasoning_content,
             tool_calls: choice.message.tool_calls.filter(|calls| !calls.is_empty()),
             tool_call_id: None,
@@ -298,6 +299,7 @@ fn is_retryable(err: &ProviderError) -> bool {
         ProviderError::Parse(_)
         | ProviderError::RequestTimeout(_)
         | ProviderError::StepTimeout(_)
+        | ProviderError::InvalidRequest(_)
         | ProviderError::InvalidLimit(_) => false,
         ProviderError::ClientUnavailable
         | ProviderError::StreamingNotSupported
@@ -480,6 +482,9 @@ mod tests {
 
     #[test]
     fn test_is_retryable() {
+        assert!(!is_retryable(&ProviderError::InvalidRequest(
+            "too many images"
+        )));
         assert!(is_retryable(&ProviderError::http_message("timeout")));
         assert!(is_retryable(&ProviderError::Api {
             status: 503,
@@ -776,7 +781,11 @@ mod tests {
             .hook(Seed(edits.clone()))
             .tool(RecordingTool(Default::default()))
             .build()?;
-        assert_eq!(agent.run("go").await?, "done");
+        let input = crate::MessageContent::blocks(vec![
+            crate::ContentBlock::text("go"),
+            crate::ContentBlock::image(crate::Image::from_bytes(b"GIF89a")?),
+        ])?;
+        assert_eq!(agent.run(input.clone()).await?, "done");
         agent.close().await?;
         assert_eq!(edits.load(Ordering::Relaxed), 1);
         let history = load_trajectory(store.as_ref(), id).await?;
@@ -797,6 +806,12 @@ mod tests {
                 .messages
                 .iter()
                 .any(|message| message.content == "[test] seed")
+        );
+        assert!(
+            first
+                .messages
+                .iter()
+                .any(|message| message.content == input)
         );
         assert_eq!(first.messages, retry.messages);
         assert_eq!(first.model, retry.model);

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- DeepSeek Chat Completions accepts ordered text and image blocks from local
+  bytes, data URLs, HTTP(S) URLs and existing file IDs. Direct and managed
+  agents can retain images across turns and session replay.
+
 - Both engine builders and Agent Kit's `BuildConfig` accept `.reasoning_effort(...)`.
   The prelude now exports `ReasoningEffort`.
 - Both engine builders and Agent Kit accept an `ExecutionPolicy` for reasoning
@@ -23,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking** `Message.content` and `UserCommand::Run` now use `MessageContent`.
+  Text constructors and `LLMClient` signatures are unchanged.
 - Agent Kit selects one output format for prompting and parsing. Generic
   callers of `run_generation` need a `'static` output type for type identity.
 - Complete `BuildConfig` literals need a `policy` field or `..Default::default()`.

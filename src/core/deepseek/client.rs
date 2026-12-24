@@ -62,7 +62,8 @@ impl DeepSeekClient {
             .http
             .post(endpoint)
             .bearer_auth(&self.api_key)
-            .json(request)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(super::vision::encode(request)?)
             .send()
             .await?;
         let status = response.status();
@@ -70,6 +71,20 @@ impl DeepSeekClient {
             return Ok(response);
         }
 
+        // A provider may echo signed URLs or file contents in a rejection. Preserve
+        // the status for retry classification without exposing those bytes to hooks.
+        if request.messages.iter().any(|message| {
+            message.content.as_blocks().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| matches!(block, crate::ContentBlock::Image(_)))
+            })
+        }) {
+            return Err(DeepSeekError::Api {
+                status: status.as_u16(),
+                body: "image request failed (response body redacted)".into(),
+            });
+        }
         // Keep the API error contract without logging response text or URLs.
         let body = match response.text().await {
             Ok(body) => body,
@@ -240,6 +255,44 @@ mod tests {
         CompletionRequest::new("fixture", vec![Message::new(Role::User, "hello")])
     }
 
+    /// Inspect actual POST bodies from both transport modes without remote access.
+    #[tokio::test]
+    async fn image_blocks_reach_both_chat_transports() -> TestResult {
+        use crate::{ContentBlock, Image, MessageContent};
+        let content = MessageContent::blocks(vec![
+            ContentBlock::text("describe"),
+            ContentBlock::image(Image::from_bytes(b"GIF89a")?),
+        ])?;
+        let request = CompletionRequest::new(
+            "deepseek-flash",
+            vec![Message::with_content(Role::User, content)?],
+        );
+        let endpoint = Endpoint::bind().await?;
+        let response=br#"{"id":"one","object":"chat.completion","created":1,"model":"deepseek-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+        let chunks: &[&[u8]] = &[response, b""];
+        let (reply, sent) = tokio::join!(
+            endpoint.client.generate(request.clone()),
+            endpoint.reply(200, chunks)
+        );
+        reply?;
+        let sent = sent?;
+        assert_eq!(
+            sent["messages"][0]["content"],
+            serde_json::json!([
+                {"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}
+            ])
+        );
+        let (stream, stream_request) = tokio::join!(
+            endpoint.client.stream(request),
+            endpoint.reply(200, &[b"data: [DONE]\n\n", b""])
+        );
+        assert!(stream?.next().await.is_none());
+        let stream_request = stream_request?;
+        assert_eq!(stream_request["stream"], true);
+        assert_eq!(stream_request["messages"], sent["messages"]);
+        Ok(())
+    }
+
     /// Exercise request serialization, response decoding and provider conversion.
     #[tokio::test]
     async fn completion_round_trip_preserves_answer_and_usage() -> TestResult {
@@ -263,6 +316,27 @@ mod tests {
         assert_eq!(choice.message.content.as_deref(), Some("hi"));
         assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
         assert_eq!(answer.usage.map(|usage| usage.total_tokens), Some(3));
+        Ok(())
+    }
+
+    /// Some upstream errors echo input. Neither Debug nor Display may reveal that data.
+    #[tokio::test]
+    async fn image_rejection_keeps_status_and_hides_echoed_source() -> TestResult {
+        let endpoint = Endpoint::bind().await?;
+        let image = crate::Image::from_url("https://example.org/private")?;
+        let content = crate::MessageContent::blocks(vec![crate::ContentBlock::image(image)])?;
+        let request = CompletionRequest::new(
+            "deepseek-flash",
+            vec![Message::with_content(Role::User, content)?],
+        );
+        let (result, sent) = tokio::join!(
+            endpoint.client.generate(request),
+            endpoint.reply(400, &[b"private", b""])
+        );
+        sent?;
+        let error = result.err().ok_or("missing API error")?;
+        assert!(matches!(error, ProviderError::Api { status: 400, .. }));
+        assert!(!format!("{error:?} {error}").contains("private"));
         Ok(())
     }
 

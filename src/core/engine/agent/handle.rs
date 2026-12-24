@@ -86,7 +86,7 @@ impl<C: LLMClient + 'static> Agent<C> {
             let input = match next.take() {
                 Some(prompt) => prompt,
                 None => match commands.recv().await {
-                    Some(WorkerCommand::Run(prompt)) => prompt.text,
+                    Some(WorkerCommand::Run(prompt)) => prompt.content,
                     Some(WorkerCommand::ClearContext) => {
                         self.clear_context().await?;
                         continue;
@@ -103,7 +103,7 @@ impl<C: LLMClient + 'static> Agent<C> {
                 .ok_or_else(|| AgentError::Worker("agent already running".into()))?;
             let output = events.clone();
             let mut task = tokio::spawn(async move {
-                let result = self.run_reserved(&input, output).await;
+                let result = self.run_reserved(input, output).await;
                 (self, result)
             });
             let mut post_run_action = PostRunAction::Continue;
@@ -206,6 +206,25 @@ mod tests {
             received.push(event);
         }
         Err("worker closed before Done".into())
+    }
+
+    /// Generic inputs must accept an existing String by reference and by value.
+    #[tokio::test]
+    async fn borrowed_and_owned_prompts_reach_the_same_text_path() -> TestResult {
+        let agent = Agent::builder(client(), "test").build()?;
+        let prompt = String::from("question");
+        assert_eq!(agent.run(&prompt).await?, "ok");
+        let (tx, mut events) = mpsc::unbounded_channel();
+        assert_eq!(agent.run_with_events(prompt, tx).await?, "ok");
+        let delivered = turn(&mut events).await?;
+        assert!(
+            matches!(delivered.first(), Some(AgentEvent::RunStarted { user_input, .. }) if user_input == "question")
+        );
+        let memory = agent.memory().read()?;
+        assert_eq!(memory.messages()[0].content, "question");
+        assert_eq!(memory.messages()[2].content, "question");
+        agent.close().await?;
+        Ok(())
     }
 
     /// Drive the identical response through all public run entry points.
@@ -315,7 +334,13 @@ mod tests {
             .session(session)
             .build()?
             .spawn()?;
-        handle.send(UserCommand::Run("x".repeat(2048)))?;
+        // Use a small configured frame limit to exercise the same admission failure as a large photo.
+        let mut bytes = vec![0; 2048];
+        bytes[..6].copy_from_slice(b"GIF89a");
+        let image = crate::Image::from_bytes(&bytes)?;
+        handle.send(UserCommand::Run(crate::MessageContent::blocks(vec![
+            crate::ContentBlock::image(image),
+        ])?))?;
         let terminal = turn(&mut events).await?;
         let other = handle.clone();
         let (a, b) = tokio::join!(handle.shutdown_detailed(), other.shutdown_detailed());
@@ -337,7 +362,7 @@ mod tests {
         ));
         let batch = record.batch_id.to_string();
         assert!(terminal.iter().any(
-            |event| matches!(event, AgentEvent::RunFailed { error } if error.contains(&batch))
+            |event| matches!(event, AgentEvent::RunFailed { error } if error.contains(&batch) && error.contains("file_id"))
         ));
         assert!(
             handle
@@ -375,6 +400,51 @@ mod tests {
             Ok::<(), crate::memory::ContextError>(())
         })
         .await??;
+        Ok(())
+    }
+
+    /// Pause the first reply to exercise both idle submission and late image promotion.
+    #[tokio::test]
+    async fn queued_image_turns_retain_sources_and_redact_previews() -> TestResult {
+        use crate::{ContentBlock, Image, MessageContent};
+        let gate = Arc::new(Notify::new());
+        let model = ScriptedStreamClient::new([
+            final_answer_chunks("first answer"),
+            final_answer_chunks("second answer"),
+        ]);
+        let agent = Agent::builder(model, "test")
+            .hook(PauseReply(gate.clone()))
+            .build()?;
+        let hints = agent.ctx.pending_hints.clone();
+        let (handle, mut events) = agent.spawn()?;
+        let first = MessageContent::blocks(vec![ContentBlock::image(Image::from_file_id(
+            "file-api-one",
+        )?)])?;
+        let second = MessageContent::blocks(vec![
+            ContentBlock::text("compare"),
+            ContentBlock::image(Image::from_bytes(b"GIF89a")?),
+        ])?;
+        handle.send(UserCommand::Run(first.clone()))?;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv()).await? {
+                Some(AgentEvent::Token(_)) => break,
+                None | Some(AgentEvent::Done) => return Err("missing first preview".into()),
+                _ => {}
+            }
+        }
+        handle.send(UserCommand::Run(second.clone()))?;
+        buffered(&hints, 1).await?;
+        assert_eq!(hints.snapshot()?[0].content, second);
+        gate.notify_one();
+        turn(&mut events).await?;
+        let follow = turn(&mut events).await?;
+        assert!(
+            matches!(follow.first(),Some(AgentEvent::RunStarted{user_input,..}) if user_input=="compare[Image]")
+        );
+        let memory = handle.memory().read()?;
+        assert_eq!(memory.messages()[0].content, first);
+        assert_eq!(memory.messages()[2].content, second);
+        handle.shutdown().await?;
         Ok(())
     }
 
@@ -437,7 +507,7 @@ mod tests {
         assert_eq!(
             copy.messages()
                 .iter()
-                .map(|m| m.content.as_str())
+                .map(|m| m.content.text_preview())
                 .collect::<Vec<_>>(),
             ["first", "first answer", "second", "third", "second answer"]
         );
@@ -513,6 +583,10 @@ mod tests {
                     _ => continue,
                 }
             };
+            // A queued image must remain behind the observation for this tool call.
+            let extra = crate::MessageContent::blocks(vec![crate::ContentBlock::image(
+                crate::Image::from_file_id("file-api-extra")?,
+            )])?;
             // The only blocking thread must be available before we reply.
             tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
                 .await??;
@@ -525,7 +599,7 @@ mod tests {
                 handle.send(UserCommand::ClearContext)?;
                 handle.send(UserCommand::Run("fresh".into()))?;
             } else {
-                handle.send(UserCommand::Run("extra".into()))?;
+                handle.send(UserCommand::Run(extra.clone()))?;
                 buffered(&hints, 1).await?;
                 assert_eq!(handle.memory().with_read(crate::Memory::len)?, 1);
                 handle.send(UserCommand::InterventionResponse {
@@ -546,7 +620,7 @@ mod tests {
                 assert_eq!(copy.messages()[0].content, "fresh");
             } else {
                 assert_eq!(copy.messages()[2].role, Role::Tool);
-                assert_eq!(copy.messages()[3].content, "extra");
+                assert_eq!(copy.messages()[3].content, extra);
             }
             handle.shutdown().await?;
             handle.shutdown().await?;
@@ -622,7 +696,7 @@ mod tests {
                 assert_eq!(
                     sent[0]
                         .iter()
-                        .map(|m| m.content.as_str())
+                        .map(|m| m.content.text_preview())
                         .collect::<Vec<_>>(),
                     ["first", "second"]
                 );

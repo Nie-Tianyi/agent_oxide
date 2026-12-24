@@ -220,7 +220,7 @@ async fn codeact_generate<C: LLMClient + Clone + 'static, T: DeserializeOwned + 
         .max_steps(max_iterations)
         .build()?;
     let prompt = method_prompt.render(None);
-    let answer = Agent::new(ctx).run(&prompt).await?;
+    let answer = Agent::new(ctx).run(prompt).await?;
     match method_prompt.finish(&answer) {
         Ok(value) => Ok(value),
         Err(error) if max_retries == 0 => Err(GenerationError::Parse(error)),
@@ -539,7 +539,7 @@ mod tests {
             assert!(
                 req.messages
                     .iter()
-                    .any(|message| message.content.contains("invalid result"))
+                    .any(|message| message.content.text_preview().contains("invalid result"))
             );
             let content = if self.invalid_repairs {
                 "invalid"
@@ -564,9 +564,18 @@ mod tests {
         > {
             let step = self.steps.fetch_add(1, Ordering::SeqCst);
             assert_eq!(req.messages[0].role, Role::System);
-            assert!(req.messages[1].content.contains("question"));
-            if req.messages[1].content.contains("Answer the question") {
-                assert!(req.messages[1].content.contains(r#"{"value": 7}"#));
+            assert!(req.messages[1].content.text_preview().contains("question"));
+            if req.messages[1]
+                .content
+                .text_preview()
+                .contains("Answer the question")
+            {
+                assert!(
+                    req.messages[1]
+                        .content
+                        .text_preview()
+                        .contains(r#"{"value": 7}"#)
+                );
             }
             assert_eq!(req.tools.as_ref().map(Vec::len), Some(3));
             let choice = match step {

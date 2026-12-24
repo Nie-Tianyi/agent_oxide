@@ -42,6 +42,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `DEEPSEEK_API` unset and run `cargo run --example feedback_agent` to check
 tool registration, argument schemas, and tool execution offline.
 
+## Image input (unreleased)
+
+Set `DEEPSEEK_API` and run `cargo run --example deepseek_vision -- chart.png`
+from this checkout. The [example](examples/deepseek_vision.rs) sends the
+file to `deepseek-flash`. For remote images the provider fetches the URL.
+
+```rust,no_run
+use agent_oxide::prelude::*;
+
+async fn describe() -> Result<String, Box<dyn std::error::Error>> {
+    let client = DeepSeekClient::new(std::env::var("DEEPSEEK_API")?);
+    let agent = Agent::builder(client, "deepseek-flash").build()?;
+    let image = Image::from_url("https://example.org/chart.png")?
+        .with_detail(ImageDetail::Low)?;
+    let input = MessageContent::blocks(vec![
+        ContentBlock::text("What changed between the two quarters?"),
+        ContentBlock::image(image),
+    ])?;
+    Ok(agent.run(input).await?)
+}
+```
+
+Use `run_with_events` or `UserCommand::Run` for event-driven
+conversations. See [image input](docs/image-input.md) for file references
+and persistence limits.
+
 ## Architecture
 
 Your application owns the UI and orchestration. Agent Oxide connects an

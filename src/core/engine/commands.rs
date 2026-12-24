@@ -10,8 +10,8 @@ use tokio::sync::{mpsc, watch};
 pub enum UserCommand {
     /// Interrupt model waits, release pending approvals and drain dispatched tools.
     CancelGeneration,
-    /// Submit text. A managed agent starts a turn if idle or buffers it while busy.
-    Run(String),
+    /// Submit text or ordered blocks. Start a managed turn when idle or queue it while busy.
+    Run(crate::MessageContent),
     /// Stop active work and clear the conversation before processing later input.
     ClearContext,
     /// Drain active work and close the managed session.
@@ -152,7 +152,7 @@ impl AgentHandle {
                 .filter(|tx| !tx.is_closed())
                 .ok_or(UserCommandError::Closed)?;
             let queued = match command {
-                UserCommand::Run(text) => WorkerCommand::Run(self.hints.reserve(text)?),
+                UserCommand::Run(content) => WorkerCommand::Run(self.hints.reserve(content)?),
                 UserCommand::ClearContext => WorkerCommand::ClearContext,
                 UserCommand::CancelGeneration => WorkerCommand::CancelGeneration,
                 UserCommand::Shutdown => {
@@ -176,14 +176,7 @@ impl AgentHandle {
             UserCommand::CancelGeneration => {
                 self.cancel();
             }
-            UserCommand::Run(text) => {
-                // Keep the session stable through the short synchronous enqueue.
-                let run_state = self.run_state.borrow();
-                let AgentRunState::Running(session) = &*run_state else {
-                    return Err(UserCommandError::Inactive);
-                };
-                self.hints.push(session, text)?;
-            }
+            UserCommand::Run(content) => self.enqueue_content(content)?,
             UserCommand::InterventionResponse {
                 request_id,
                 response,
@@ -191,6 +184,16 @@ impl AgentHandle {
                 return self.reply(request_id, response);
             }
         }
+        Ok(())
+    }
+
+    /// Hold the active session stable until the prompt has reserved its queue slot.
+    fn enqueue_content(&self, content: crate::MessageContent) -> Result<(), UserCommandError> {
+        let run_state = self.run_state.borrow();
+        let AgentRunState::Running(session) = &*run_state else {
+            return Err(UserCommandError::Inactive);
+        };
+        self.hints.enqueue(session, self.hints.reserve(content)?)?;
         Ok(())
     }
 

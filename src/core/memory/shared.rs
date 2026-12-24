@@ -117,15 +117,18 @@ mod tests {
     #[test]
     fn short_reads_borrow_messages_and_owned_reads_isolate_edits() -> Result<(), ContextError> {
         let message = Message::new(Role::User, "original");
-        let original = message.content.as_ptr();
+        let original = message.content.as_text().map(str::as_ptr);
         let shared = SharedMemory::from(Memory::from(vec![message]));
         let reader = shared.clone();
         assert_eq!(
-            reader.with_read(|live| live.messages()[0].content.as_ptr())?,
+            reader.with_read(|live| live.messages()[0].content.as_text().map(str::as_ptr))?,
             original
         );
         let mut detached: Memory = reader.read()?;
-        assert_ne!(detached.messages()[0].content.as_ptr(), original);
+        assert_ne!(
+            detached.messages()[0].content.as_text().map(str::as_ptr),
+            original
+        );
         detached.push(Message::new(Role::Assistant, "local"));
         assert_eq!(shared.with_read(Memory::len)?, 1);
 
@@ -135,7 +138,10 @@ mod tests {
             .push(Message::new(Role::Assistant, "confirmed"));
         assert_eq!(detached.messages()[1].content, "local");
         reader.with_read(|live| {
-            assert_eq!(live.messages()[0].content.as_ptr(), original);
+            assert_eq!(
+                live.messages()[0].content.as_text().map(str::as_ptr),
+                original
+            );
             assert_eq!(live.messages()[1].content, "confirmed");
         })?;
         Ok(())

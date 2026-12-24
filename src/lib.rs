@@ -83,8 +83,9 @@ pub use core::sqlite;
 /// LLM provider abstraction — `LLMClient` trait and shared types.
 pub use core::provider;
 pub use provider::{
-    Choice, ChoiceMessage, ChunkChoice, CompletionRequest, CompletionResponse, Delta, FinishReason,
-    FunctionDef, LLMClient, Message, ProviderError, ReasoningEffort, Role, StreamChunk, ToolCall,
+    Choice, ChoiceMessage, ChunkChoice, CompletionRequest, CompletionResponse, ContentBlock,
+    ContentError, Delta, FinishReason, FunctionDef, Image, ImageDetail, ImageSource, LLMClient,
+    Message, MessageContent, ProviderError, ReasoningEffort, Role, StreamChunk, ToolCall,
     ToolCallFunction, ToolCallKind, ToolChoice, ToolChoiceFunction, ToolDef, ToolDefKind, Usage,
 };
 
@@ -152,10 +153,10 @@ pub mod prelude {
     #[cfg(feature = "persistence-sqlite")]
     pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
-        Agent, AgentBuilder, AgentHandle, AgentHook, DeepSeekClient, HookContext, LLMClient,
-        Memory, Message, ReasoningEffort, Role, SharedMemory, Tool, ToolContext, ToolOutcome,
-        ToolRegistry, UserCommand, UserCommandError, UserCommandSender, agent_impl, agent_kit,
-        compact, deepseek, engine, events, in_ram, jsonl, memory, observability, persistence,
-        provider, sandbox, skills, subagent, tool, tools, util,
+        Agent, AgentBuilder, AgentHandle, AgentHook, ContentBlock, DeepSeekClient, HookContext,
+        Image, ImageDetail, LLMClient, Memory, Message, MessageContent, ReasoningEffort, Role,
+        SharedMemory, Tool, ToolContext, ToolOutcome, ToolRegistry, UserCommand, UserCommandError,
+        UserCommandSender, agent_impl, agent_kit, compact, deepseek, engine, events, in_ram, jsonl,
+        memory, observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
     };
 }

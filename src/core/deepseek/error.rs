@@ -10,6 +10,9 @@ use crate::provider::ProviderError;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DeepSeekError {
+    /// Input violates a protocol limit before any network I/O.
+    #[error("invalid DeepSeek request: {0}")]
+    InvalidRequest(&'static str),
     /// Network / transport error.
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
@@ -33,6 +36,7 @@ pub enum DeepSeekError {
 impl From<DeepSeekError> for ProviderError {
     fn from(e: DeepSeekError) -> Self {
         match e {
+            DeepSeekError::InvalidRequest(reason) => ProviderError::InvalidRequest(reason),
             // Box the transport error so the source chain survives the
             // provider boundary: AgentError → ProviderError → reqwest::Error.
             DeepSeekError::Http(err) => ProviderError::Http(Box::new(err)),

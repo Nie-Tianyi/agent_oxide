@@ -33,6 +33,14 @@ cargo test -p agent_oxide parallel_results_follow_completion_but_memory_keeps_re
 - 缺少结果时，工具可能已产生外部影响。恢复返回 `StoreError::Pending`，调用方应先核实工具实际执行情况。直接重试可能重复操作。
 - 结果齐全、只缺提交标记时，恢复可以补齐标记。第二次打开应看到相同历史。
 
+## 图文消息如何传递
+
+`run`、`run_with_events` 和托管命令 `Run` 都传递 `MessageContent`。运行中收到的图文追问与文字共用队列和容量限制，等工具结果全部写入后再进入上下文。启动 Hook 和 UI 只接收文本预览，每张图片显示为 `[Image]`。
+
+`CompletionRequest.messages` 保留内容块的原始顺序。`LLMClient` 仍只有 `generate` 和 `stream`。DeepSeek 发送前检查完整历史，由请求序列化层将图片映射为 `image_url` 或 `file`。新增 Provider 时应显式处理内容块，无法支持时返回 `ProviderError::InvalidRequest`，避免静默丢图。
+
+持久化记录保存完整内容，包括内联图片和签名链接。JSONL 每批仍限 16 MiB。宏压缩只向摘要模型传递占位符，被摘要替代的原图会退出活跃上下文。详见[图像输入](image-input.md)。
+
 ## 用其他入口检验理解
 
 将下面的测试名接在 `cargo test -p agent_oxide` 后面即可单独运行。

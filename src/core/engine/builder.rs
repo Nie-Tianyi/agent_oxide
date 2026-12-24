@@ -377,7 +377,12 @@ mod tests {
         let mem = agent.memory().read().expect("memory lock poisoned");
         assert_eq!(mem.len(), 1);
         assert_eq!(mem.messages()[0].role, Role::System);
-        assert!(mem.messages()[0].content.contains("test bot"));
+        assert!(
+            mem.messages()[0]
+                .content
+                .text_preview()
+                .contains("test bot")
+        );
     }
 
     #[tokio::test]

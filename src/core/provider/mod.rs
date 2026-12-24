@@ -8,6 +8,10 @@
 //! crates and implement [`LLMClient`].
 
 mod client;
+mod content;
+pub mod image;
+pub use content::{ContentBlock, MessageContent};
+pub use image::{ContentError, Image, ImageDetail, ImageSource};
 mod error;
 mod message;
 mod request;

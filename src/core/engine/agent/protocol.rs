@@ -6,6 +6,20 @@ use crate::provider::{FinishReason, ProviderError};
 use crate::tools::ToolError;
 use thiserror::Error;
 
+/// Offer recovery guidance only for a known size failure. Arbitrary recorder
+/// errors can contain private data and must stay out of user-facing messages.
+fn recording_hint(record: &RecordError) -> &'static str {
+    match record
+        .source
+        .downcast_ref::<crate::persistence::StoreError>()
+    {
+        Some(crate::persistence::StoreError::TooLarge { .. }) => {
+            " (recording limit exceeded. For inline images use a URL or file_id)"
+        }
+        _ => "",
+    }
+}
+
 /// Errors produced during an agent run.
 ///
 /// Source chains are preserved (`Provider(#[source] ProviderError)` →
@@ -29,7 +43,7 @@ pub enum AgentError {
     #[error("multiple event recorders configured")]
     DuplicateRecorder,
     /// Execution stopped at an unconfirmed lifecycle transition.
-    #[error(transparent)]
+    #[error("{0}{hint}", hint=recording_hint(.0))]
     Record(#[from] RecordError),
     /// The LLM provider call failed.
     #[error("provider error: {0}")]

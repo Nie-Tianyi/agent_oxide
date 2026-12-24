@@ -369,7 +369,7 @@ async fn cold_replay_preserves_original_tools_and_every_compacted_request()
                 before
                     .messages()
                     .iter()
-                    .any(|msg| msg.content.contains("third"))
+                    .any(|msg| msg.content.text_preview().contains("third"))
             );
         } else {
             assert!(edits.is_empty());
@@ -498,7 +498,7 @@ async fn session_reopens_with_original_context_and_continues_without_duplicate_p
             restored
                 .messages()
                 .iter()
-                .map(|message| message.content.as_str())
+                .map(|message| message.content.text_preview())
                 .collect::<Vec<_>>(),
             ["seed", "hi", "partial", "end", "next", "again"]
         );
@@ -586,5 +586,55 @@ async fn ordered_reply_edits_survive_cold_replay_and_idle_clear()
     assert!(resumed.memory().read()?.is_empty());
     assert!(!edited.is_empty());
     resumed.close().await?;
+    Ok(())
+}
+
+/// Reopen each supported store and inspect the next request seen by a text-only mock.
+#[tokio::test]
+async fn image_history_survives_session_reopen_and_follow_up()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        ContentBlock, Image, MessageContent,
+        persistence::{Session, SessionStore},
+    };
+    /// The first run records the structured payload. The second run sends it again.
+    async fn exercise<S: SessionStore>(store: Arc<S>) -> Result<(), Box<dyn std::error::Error>> {
+        let session = Session::create(store.clone()).await?;
+        let id = session.id();
+        let content = MessageContent::blocks(vec![
+            ContentBlock::image(Image::from_bytes(b"GIF89a")?),
+            ContentBlock::text("what?"),
+        ])?;
+        let agent = Agent::builder(
+            ScriptedStreamClient::new([final_answer_chunks("chart")]),
+            "model",
+        )
+        .session(session)
+        .build()?;
+        let (tx, mut events) = mpsc::unbounded_channel();
+        assert_eq!(agent.run_with_events(content.clone(), tx).await?, "chart");
+        assert!(
+            matches!(events.recv().await,Some(AgentEvent::RunStarted{user_input,..}) if user_input=="[Image]what?")
+        );
+        agent.close().await?;
+        let resumed = Session::open(store, id).await?;
+        let client = ScriptedStreamClient::new([final_answer_chunks("blue")]);
+        let requests = client.requests.clone();
+        let agent = Agent::builder(client, "model").session(resumed).build()?;
+        assert_eq!(agent.run("color?").await?, "blue");
+        agent.close().await?;
+        let sent = requests.lock().map_err(|_| "request log poisoned")?;
+        assert_eq!(sent[0][0].content, content);
+        assert_eq!(sent[0][2].content, "color?");
+        Ok(())
+    }
+    exercise(Arc::new(crate::in_ram::InRAMStore::new())).await?;
+    let directory = tempfile::tempdir()?;
+    exercise(Arc::new(crate::jsonl::JsonlStore::new(directory.path()))).await?;
+    #[cfg(feature = "persistence-sqlite")]
+    exercise(Arc::new(
+        crate::sqlite::SqliteStore::open(directory.path().join("images.db")).await?,
+    ))
+    .await?;
     Ok(())
 }

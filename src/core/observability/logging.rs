@@ -98,7 +98,11 @@ impl EventObserver for TracingObserver {
             ),
             ToolGroupCommitted(request) => tracing::debug!(%request,"tool group committed"),
             Input { hint, message } => {
-                tracing::debug!(hint, bytes = message.body.content.len(), "input accepted")
+                tracing::debug!(
+                    hint,
+                    bytes = message.body.content.byte_len(),
+                    "input accepted"
+                )
             }
         }
     }

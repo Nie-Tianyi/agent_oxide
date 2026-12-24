@@ -228,7 +228,7 @@ handle.shutdown().await?;
 
 | Input | Effect |
 | --- | --- |
-| `UserCommand::Run(text)` | Start a turn when idle. During a turn, accept messages in order at the next safe request boundary. |
+| `UserCommand::Run(text.into())` | Start a turn when idle. During a turn, accept messages in order at the next safe request boundary. |
 | `UserCommand::CancelGeneration` | Stop model waits, release approvals and drain dispatched tools. |
 | `UserCommand::InterventionResponse { request_id, response }` | Answer one pending approval or question. |
 | `UserCommand::ClearContext` | Stop the current turn and clear messages and pending input before later commands. |

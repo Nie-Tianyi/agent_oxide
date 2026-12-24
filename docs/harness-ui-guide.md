@@ -289,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 The engine passes each call's `ToolContext` to its approval hooks and tool.
 Use `agent.spawn()?` or supply an existing event channel with
 `agent.spawn_with_events(tx)?`. Each context uses the agent's reply router.
-The UI sends every prompt as `UserCommand::Run(text)`. The worker accepts
+The UI sends every prompt as `UserCommand::Run(text.into())`. The worker accepts
 input before dispatch or buffers it while the model or tools are working.
 After the final answer it starts a follow-up for any unconsumed input.
 Keep receiving events after `Done` for multi-turn sessions. Send

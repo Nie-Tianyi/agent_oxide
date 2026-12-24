@@ -120,7 +120,7 @@ impl AgentHook for WorkspacePrompt {
 For idle application actions use `agent.memory_mut().apply_patch(patch).await?`.
 `agent.memory_mut().clear().await?` retires active references and keeps the
 history. Creating a new session allocates a different UUID. Use
-`handle.send(UserCommand::Run(text))?` during a run.
+`handle.send(UserCommand::Run(text.into()))?` during a run.
 Agent Kit accepts a prepared session through `BuildConfig::session`. Seed
 the blueprint prompt when creating it. Restored sessions own their prompt.
 

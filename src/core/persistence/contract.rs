@@ -40,7 +40,7 @@ pub enum StoreError {
     #[error("invalid session operation: {0}")]
     Invalid(&'static str),
     /// A complete batch exceeded the configured frame budget.
-    #[error("batch exceeds {limit} bytes for {session:?}")]
+    #[error("batch exceeds {limit} bytes for {session:?}. For inline images use a URL or file_id")]
     TooLarge {
         /// Target session.
         session: SessionId,

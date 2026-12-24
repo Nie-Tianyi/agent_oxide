@@ -8,6 +8,7 @@ mod error;
 mod request;
 mod response;
 mod stream;
+mod vision;
 
 pub use client::DeepSeekClient;
 pub use error::DeepSeekError;

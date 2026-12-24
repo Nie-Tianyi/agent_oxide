@@ -12,6 +12,7 @@ use crate::provider::{CompletionRequest, Message, ReasoningEffort, ToolChoice, T
 #[derive(Clone, Debug, Serialize)]
 pub struct DeepSeekRequest {
     /// Ordered conversation including paired tool calls and results.
+    #[serde(serialize_with = "super::vision::serialize_messages")]
     pub messages: Vec<Message>,
     /// Provider model identifier.
     pub model: String,

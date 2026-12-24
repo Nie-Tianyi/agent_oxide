@@ -257,7 +257,12 @@ mod tests {
         crate::memory::test_edit(&hook, &memory).await;
         let snapshot = memory.read()?;
         assert_eq!(snapshot.messages().len(), 1);
-        assert!(snapshot.messages()[0].content.contains("count=42"));
+        assert!(
+            snapshot.messages()[0]
+                .content
+                .text_preview()
+                .contains("count=42")
+        );
         Ok(())
     }
 
@@ -282,8 +287,18 @@ mod tests {
         let memory = SharedMemory::default();
         crate::memory::test_edit(&hook, &memory).await;
         let snapshot = memory.read()?;
-        assert!(snapshot.messages()[0].content.contains("early"));
-        assert!(snapshot.messages()[1].content.contains("late"));
+        assert!(
+            snapshot.messages()[0]
+                .content
+                .text_preview()
+                .contains("early")
+        );
+        assert!(
+            snapshot.messages()[1]
+                .content
+                .text_preview()
+                .contains("late")
+        );
         Ok(())
     }
 }

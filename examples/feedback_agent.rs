@@ -139,9 +139,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // into_agent: assemble a core::engine::Agent for the existing TUI / tooling.
     let core_agent = agent.clone().into_agent("deepseek-v4-pro")?;
-    let seeded = core_agent
-        .memory()
-        .with_read(|memory| memory.messages().iter().any(|m| m.content.contains("反馈")))?;
+    let seeded = core_agent.memory().with_read(|memory| {
+        memory
+            .messages()
+            .iter()
+            .any(|m| m.content.text_preview().contains("反馈"))
+    })?;
     assert!(seeded, "core agent seeded with the struct's system prompt");
     println!("[ok] into_agent: core::engine::Agent assembled with system prompt seeded");
     println!("example finished");

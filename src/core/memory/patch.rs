@@ -159,7 +159,7 @@ impl Memory {
                 continue;
             }
             if let Some(content) = desired.next() {
-                if content != msg.content {
+                if msg.content != content {
                     ops.push(ContextOperation::Replace(
                         self.references[index],
                         Arc::new(Message::new(Role::System, content)),
@@ -407,7 +407,7 @@ mod tests {
         ]);
         memory.accept_usage(None);
         let mut ids = memory.references().iter().map(|key| key.id).collect();
-        let retained = memory.messages()[1].content.as_ptr();
+        let retained = memory.messages()[1].content.as_text().map(str::as_ptr);
         let keys = memory.references();
         let patch = memory.patch(
             "compact",
@@ -421,7 +421,10 @@ mod tests {
         )?;
         let expected = memory.patched(&patch)?;
         let replayed = memory.replay_patch(&patch, &mut ids)?;
-        assert_eq!(replayed.messages()[1].content.as_ptr(), retained);
+        assert_eq!(
+            replayed.messages()[1].content.as_text().map(str::as_ptr),
+            retained
+        );
         assert_eq!(replayed.messages(), expected.messages());
         assert_eq!(replayed.references(), expected.references());
         assert_eq!(replayed.version(), expected.version());

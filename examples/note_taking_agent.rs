@@ -132,10 +132,18 @@ async fn validate_context(agent: &NoteTakingAgent) -> Result<(), Box<dyn std::er
     let injected = updated
         .messages()
         .iter()
-        .find(|message| message.content.starts_with("[CONTEXT:notes]"))
+        .find(|message| {
+            message
+                .content
+                .as_text()
+                .is_some_and(|text| text.starts_with("[CONTEXT:notes]"))
+        })
         .ok_or("patched memory is missing the notes block")?;
-    assert!(injected.content.contains("buy milk"), "notes rendered");
-    assert!(injected.content.contains("call bob"));
+    assert!(
+        injected.content.text_preview().contains("buy milk"),
+        "notes rendered"
+    );
+    assert!(injected.content.text_preview().contains("call bob"));
 
     println!("[ok] blueprint: context block renders in hook pipeline and context prompt");
     Ok(())

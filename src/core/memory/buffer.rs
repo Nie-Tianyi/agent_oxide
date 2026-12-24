@@ -105,7 +105,7 @@ impl Memory {
     pub fn push(&mut self, message: Message) {
         tracing::trace!(
             role = ?message.role,
-            content_len = message.content.len(),
+            content_len = message.content.byte_len(),
             message_count = self.messages.len() + 1,
             "message pushed to memory",
         );
@@ -187,7 +187,7 @@ impl Memory {
     pub fn text_bytes(&self) -> usize {
         self.messages
             .iter()
-            .map(|m| m.content.len() + m.reasoning_content.as_ref().map_or(0, |r| r.len()))
+            .map(|m| m.content.byte_len() + m.reasoning_content.as_ref().map_or(0, |r| r.len()))
             .sum()
     }
 }

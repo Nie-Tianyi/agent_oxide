@@ -1,3 +1,4 @@
+use super::{ContentError, MessageContent};
 use serde::{Deserialize, Serialize};
 
 /// A single message in a conversation.
@@ -5,8 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct Message {
     /// The role of the message author.
     pub role: Role,
-    /// The text content of the message.
-    pub content: String,
+    /// The text or ordered blocks of the message.
+    pub content: MessageContent,
     /// Chain-of-thought / reasoning content (provider-specific).
     /// Only meaningful for `Assistant` role messages from models that
     /// support thinking/reasoning (e.g. DeepSeek R1, Claude Opus).
@@ -24,11 +25,43 @@ pub struct Message {
 }
 
 impl Message {
+    /// Build a message from structured input. Assistant output must remain text.
+    pub fn with_content(role: Role, content: MessageContent) -> Result<Self, ContentError> {
+        if let Some(blocks) = content.as_blocks() {
+            if blocks.is_empty() {
+                return Err(ContentError("empty message block array"));
+            }
+            if role == Role::Assistant {
+                return Err(ContentError("assistant messages require plain text"));
+            }
+        }
+        Ok(Self {
+            content,
+            ..Self::new(role, "")
+        })
+    }
+    /// Associate a structured observation with the originating tool call.
+    pub fn tool_result_with_content(
+        id: impl Into<String>,
+        content: MessageContent,
+    ) -> Result<Self, ContentError> {
+        let mut message = Self::with_content(Role::Tool, content)?;
+        message.tool_call_id = Some(id.into());
+        Ok(message)
+    }
+    /// Promote queued user content without losing its block order.
+    pub(crate) fn user(content: MessageContent) -> Self {
+        Self {
+            content,
+            ..Self::new(Role::User, "")
+        }
+    }
+
     /// Create a text message without tool calls, tool identity or reasoning.
     pub fn new(role: Role, content: impl Into<String>) -> Self {
         Self {
             role,
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
@@ -40,7 +73,7 @@ impl Message {
     pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role: Role::Assistant,
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             reasoning_content: None,
             tool_calls: Some(tool_calls),
             tool_call_id: None,
@@ -52,7 +85,7 @@ impl Message {
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: Role::Tool,
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),

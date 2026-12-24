@@ -46,6 +46,7 @@ impl SkillHook {
         }
         let (key, content) = message
             .content
+            .as_text()?
             .strip_prefix(SKILL_MARKER)?
             .split_once("\n\n")?;
         Some((serde_json::from_str(key).ok()?, content))
@@ -167,7 +168,12 @@ mod tests {
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(messages[0].content, "You are a helpful agent.");
         assert!(messages[1].content.starts_with(SKILL_MARKER));
-        assert!(messages[1].content.contains("Review carefully."));
+        assert!(
+            messages[1]
+                .content
+                .text_preview()
+                .contains("Review carefully.")
+        );
         assert_eq!(messages[2].role, Role::User);
         assert_eq!(messages[2].content, "Hello!");
     }

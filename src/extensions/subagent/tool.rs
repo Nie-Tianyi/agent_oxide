@@ -279,7 +279,7 @@ async fn run_subagent<C: LLMClient + 'static>(
     let _ = progress_tx.send(progress_line("Task", &description, ""));
 
     // 5. Spawn the agent loop in its own task.
-    let agent_handle = tokio::spawn(async move { agent.run_with_events(&prompt, sub_tx).await });
+    let agent_handle = tokio::spawn(async move { agent.run_with_events(prompt, sub_tx).await });
 
     // 6. Drive event forwarding, racing against timeout.
     let timeout = config

@@ -145,7 +145,13 @@ impl MacroCompactHook {
     /// Skip the model entirely when the retained suffix covers all history.
     fn summary_request(&self, messages: &[Message]) -> Option<(CompletionRequest, usize)> {
         let entries: Vec<_> = compact_prefix(messages, self.keep_last_n)
-            .map(|message| format!("[{}]: {}", message.role.label(), message.content))
+            .map(|message| {
+                format!(
+                    "[{}]: {}",
+                    message.role.label(),
+                    message.content.text_preview()
+                )
+            })
             .collect();
         if entries.is_empty() {
             return None;
@@ -156,6 +162,7 @@ impl MacroCompactHook {
         let prompt = if let Some(previous) = previous_summary(messages) {
             let prev = previous
                 .content
+                .as_text()?
                 .trim_start_matches(COMPACT_SUMMARY_MARKER)
                 .trim();
             format!(
@@ -399,6 +406,31 @@ mod tests {
     };
     use std::sync::Arc;
 
+    /// Never forward an attachment or signed URL to the separate summary model.
+    #[test]
+    fn image_summary_uses_only_ordered_placeholders() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{ContentBlock, Image, MessageContent};
+        let input = MessageContent::blocks(vec![
+            ContentBlock::text("before"),
+            ContentBlock::image(Image::from_url("https://example.org/secret")?),
+            ContentBlock::text("after"),
+        ])?;
+        let messages = vec![
+            Message::user(input),
+            Message::new(Role::Assistant, "answer"),
+            Message::new(Role::User, "latest"),
+        ];
+        let (request, _) = MacroCompactHook::new("summary", 1, 1)
+            .summary_request(&messages)
+            .ok_or("missing summary")?;
+        let prompt = request.messages[0]
+            .content
+            .as_text()
+            .ok_or("non-text summary")?;
+        assert!(prompt.contains("before[Image]after") && !prompt.contains("secret"));
+        Ok(())
+    }
+
     /// Panic if a skipped compaction reaches the model.
     struct PanicClient;
 
@@ -469,7 +501,7 @@ mod tests {
             self.prompts
                 .lock()
                 .expect("prompt log poisoned")
-                .push(req.messages[0].content.clone());
+                .push(req.messages[0].content.text_preview().into_owned());
             Ok(CompletionResponse {
                 id: "test".into(),
                 object: "chat.completion".into(),

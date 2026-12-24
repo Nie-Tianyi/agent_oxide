@@ -76,7 +76,7 @@ impl EventSender {
         {
             self.preview(|| AgentEvent::ReasoningToken(reasoning.clone()));
         }
-        self.preview(|| AgentEvent::Token(message.content.clone()));
+        self.preview(|| AgentEvent::Token(message.content.text_preview().into_owned()));
     }
 
     /// Announce the complete call before approval.

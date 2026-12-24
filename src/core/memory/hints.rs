@@ -43,13 +43,13 @@ impl PendingHints {
             .map_err(|_| super::ContextError::Invalid("hint queue poisoned"))
     }
 
-    /// Queue a user hint only if its originating session is still current.
+    /// Queue text or ordered blocks only if the originating session is still current.
     pub fn push(
         &self,
         session: &SessionId,
-        text: impl Into<String>,
+        content: impl Into<MessageContent>,
     ) -> Result<(), super::ContextError> {
-        let prompt = self.reserve(MessageContent::Text(text.into()))?;
+        let prompt = self.reserve(content.into())?;
         self.enqueue(session, prompt)
     }
 

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - DeepSeek Chat Completions accepts ordered text and image blocks from local
   bytes, data URLs, HTTP(S) URLs and existing file IDs. Direct and managed
   agents can retain images across turns and session replay.
+- `PendingHints::push` accepts text and structured image prompts for active runs.
 
 - Both engine builders and Agent Kit's `BuildConfig` accept `.reasoning_effort(...)`.
   The prelude now exports `ReasoningEffort`.

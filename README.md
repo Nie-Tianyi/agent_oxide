@@ -85,6 +85,25 @@ History stays in memory by default. Attach a [session](docs/sessions.md) to
 resume across restarts with JSONL or SQLite. SQLite requires the
 `persistence-sqlite` feature.
 
+## Inspect saved sessions
+
+Run [Session Viewer](docs/sessions.md#local-session-viewer) from the
+workspace, then open the loopback address printed in the terminal.
+
+```bash
+cargo run -p session-viewer
+cargo run -p session-viewer -- ./sessions.db
+```
+
+The first command reads `.agent/sessions`. You can also pass a directory or
+one `<uuid>.jsonl` file. Switch between the conversation and its execution
+trace to inspect retries, tool results and token usage.
+
+The [session-viewer crate](bin/session-viewer/Cargo.toml) owns the HTTP
+server, Markdown renderer and bundled web assets. It enables SQLite on
+its local `agent_oxide` dependency. Use `cargo build -p agent_oxide` for
+the default framework build or `cargo build --workspace` to include the viewer.
+
 ## Where to go next
 
 | I want to… | Start here |

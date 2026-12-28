@@ -41,9 +41,10 @@ before pushing.
 
 ## Architecture
 
-Two-crate workspace: `agent_oxide` (all framework code) +
-`agent_oxide-macros` (proc macros: `#[derive(Agent)]`, `#[agent_impl]`,
-`#[tool]`).
+The workspace contains `agent_oxide` (all framework code), `agent-oxide-macros`
+(`#[derive(Agent)]`, `#[agent_impl]`, `#[tool]`) and the local
+[`session-viewer` binary](bin/session-viewer/Cargo.toml). The viewer enables
+`persistence-sqlite` on its framework dependency and owns its web assets.
 
 Source is split `src/core/` (engine layer) vs `src/extensions/` (optional
 capabilities). **The split is purely internal organization**: every module

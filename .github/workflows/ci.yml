@@ -27,45 +27,46 @@ jobs:
     name: clippy
     strategy:
       matrix:
-        features: ["", "--all-features"]
+        # Building the viewer enables persistence-sqlite on the framework.
+        args: ["--exclude session-viewer", "--all-features"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --all --all-targets --locked ${{ matrix.features }}
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.args }}
 
   test:
-    name: test (${{ matrix.os }} ${{ matrix.features }})
+    name: test (${{ matrix.os }} ${{ matrix.args }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            features: ""
+            args: "--exclude session-viewer"
           - os: ubuntu-latest
-            features: "--all-features"
+            args: "--all-features"
           - os: windows-latest
-            features: "--all-features"
+            args: "--all-features"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all --locked ${{ matrix.features }}
+      - run: cargo test --workspace --locked ${{ matrix.args }}
 
       - name: Check platform-specific API documentation
-        if: matrix.features == '--all-features'
+        if: matrix.args == '--all-features'
         env:
           RUSTDOCFLAGS: "-D warnings -D missing-docs"
         run: cargo doc --workspace --all-features --locked --no-deps --document-private-items
 
-      - name: Keep database drivers out of default builds
-        if: matrix.features == ''
+      - name: Keep database drivers and viewer dependencies out of default framework builds
+        if: matrix.args == '--exclude session-viewer'
         run: |
-          cargo tree --workspace --locked --prefix none > default-tree.txt
-          if grep -Eq '^(sqlite|sqlite3-src|sqlite3-sys|rusqlite|libsqlite3-sys) ' default-tree.txt; then
+          cargo tree --workspace --exclude session-viewer --locked --prefix none > default-tree.txt
+          if grep -Eq '^(sqlite|sqlite3-src|sqlite3-sys|rusqlite|libsqlite3-sys|axum|pulldown-cmark) ' default-tree.txt; then
             exit 1
           fi
 
@@ -73,14 +74,14 @@ jobs:
     name: msrv (1.100)
     strategy:
       matrix:
-        features: ["", "--all-features"]
+        args: ["--exclude session-viewer", "--all-features"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
       # --locked: fail loudly instead of silently re-resolving the lockfile
       # (newest deps may require newer rustc than the MSRV).
-      - run: cargo build --all --locked ${{ matrix.features }}
+      - run: cargo build --workspace --locked ${{ matrix.args }}
 
   audit:
     name: audit

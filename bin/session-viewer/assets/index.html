@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Session Viewer · Agent Oxide</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/viewer.css">
+  <script defer src="/viewer.js"></script>
+</head>
+<body>
+  <aside id="sidebar" aria-label="会话列表">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" aria-hidden="true" width="32" height="32">
+        <path fill="#138572" d="m18 1 15 8.5v17L18 35 3 26.5v-17z"/>
+        <path fill="#0b6059" d="M18 35V18l15-8.5v17z"/>
+        <path fill="#42b99c" d="m18 1 15 8.5L18 18 3 9.5z"/>
+        <path fill="none" stroke="white" stroke-width="2.6" stroke-linejoin="round" d="m18 10 7 4v8l-7 4-7-4v-8z"/>
+      </svg>
+      Session Viewer
+      <button id="close-nav" class="icon-button" data-icon="x" aria-label="关闭会话列表"></button>
+    </div>
+    <label class="search">
+      <span data-icon="search"></span>
+      <input id="search" type="search" placeholder="搜索会话标题或 ID" aria-label="搜索会话标题或 ID" autocomplete="off">
+      <kbd>/</kbd>
+    </label>
+    <div class="nav-label">会话列表 <span id="count"></span></div>
+    <nav id="sessions" aria-label="选择会话"></nav>
+    <div class="source"><span data-icon="database"></span><strong id="format">本地会话</strong>
+      <span class="readonly"><span data-icon="lock"></span>只读</span>
+    </div>
+  </aside>
+  <button id="shade" tabindex="-1" aria-label="收起会话列表"></button>
+  <main>
+    <header>
+      <div class="top">
+        <button id="nav" class="icon-button" data-icon="panel" aria-label="切换会话列表" title="切换会话列表"></button>
+        <h1 id="title">会话查看器</h1>
+        <button id="identity" class="button" hidden title="复制会话 ID"></button>
+        <span class="badge" id="masked" hidden>已脱敏</span>
+        <button class="button" id="refresh" data-icon="refresh" title="刷新会话">刷新</button>
+      </div>
+      <div class="tabs">
+        <button id="chat" data-icon="chat" aria-pressed="true">对话</button>
+        <button id="trace" data-icon="tree" aria-pressed="false">执行轨迹</button>
+        <span id="summary"></span>
+      </div>
+    </header>
+    <div class="workspace">
+      <div id="scroll"><div id="content" aria-live="polite"></div></div>
+      <aside id="inspector" hidden aria-label="节点详情">
+        <div class="detail-head"><strong id="detail-title"></strong>
+          <button id="close-detail" data-icon="x" aria-label="关闭详情" class="icon-button"></button>
+        </div>
+        <div id="details"></div>
+      </aside>
+    </div>
+  </main>
+  <div id="notice" role="status" hidden></div>
+</body>
+</html>

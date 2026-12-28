@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Standalone `session-viewer` workspace crate for browsing
+  local JSONL and SQLite sessions in conversation and execution trace views.
+  Includes read-only store constructors and paginated JSONL ID discovery
+  so busy or damaged files can be reported individually.
+
 - `BlockingTool` and `AsyncTool` share registration, per-call progress via
   `ToolContext::progress` and a single result. Use `#[tool(..., mode = "async")]`
   for asynchronous execution. The default is blocking. Handwritten

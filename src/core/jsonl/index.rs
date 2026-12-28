@@ -60,7 +60,7 @@ impl FrameIndex {
         file: &mut File,
         path: &Path,
         id: &SessionId,
-        exclusive: bool,
+        access: Access,
     ) -> Result<Self, StoreError> {
         file.rewind().map_err(io_error("rewind", path))?;
         let mut reader = BufReader::new(file);
@@ -84,7 +84,7 @@ impl FrameIndex {
             }
             if !line.ends_with(b"\n") {
                 // Never rewrite a malformed complete line or remove the sole creation record.
-                if !exclusive || index.end == 0 {
+                if access != Access::Write || index.end == 0 {
                     return Err(StoreError::IncompleteTail(id.clone(), index.end));
                 }
                 let backup = path.with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
@@ -112,6 +112,10 @@ impl FrameIndex {
         }
         if index.entries.is_empty() {
             return Err(StoreError::Corrupt(id.clone(), 1));
+        }
+        // Diagnostic readers have no write access and make no durability claim.
+        if access == Access::Inspect {
+            return Ok(index);
         }
         // A complete frame may have survived an interrupted acknowledgement.
         // Reconfirm before exposing the newly discovered tail.

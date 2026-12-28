@@ -2,6 +2,51 @@
 use super::*;
 use std::num::NonZeroUsize;
 
+/// Inspect a file even when Windows cannot open it for FlushFileBuffers.
+/// An incomplete line must survive the read byte-for-byte, without a backup.
+#[tokio::test]
+async fn read_only_inspection_never_claims_a_writer_or_repairs_a_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let reader = Arc::new(JsonlStore::open_read_only(root.path()));
+    assert!(matches!(
+        Session::create(reader.clone()).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    let session = Session::create(Arc::new(JsonlStore::new(root.path()))).await?;
+    let id = session.id();
+    assert!(matches!(
+        reader.metadata(id.clone()).await,
+        Err(StoreError::Busy(_))
+    ));
+    session.close().await?;
+    let path = root.path().join(format!("{}.jsonl", id.as_str()));
+    let original = fs::metadata(&path)?.permissions();
+    let mut protected = original.clone();
+    protected.set_readonly(true);
+    fs::set_permissions(&path, protected)?;
+    let result = load_trajectory(reader.as_ref(), id.clone()).await;
+    fs::set_permissions(&path, original)?;
+    assert_eq!(result?.batches.len(), 1);
+    assert!(matches!(
+        Session::open(reader.clone(), id.clone()).await,
+        Err(StoreError::Invalid(_))
+    ));
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{")?;
+    let damaged = fs::read(&path)?;
+    assert!(matches!(
+        reader.metadata(id).await,
+        Err(StoreError::IncompleteTail(..))
+    ));
+    assert_eq!(fs::read(&path)?, damaged);
+    assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn jsonl_passes_shared_contract() {
     let root = tempfile::tempdir().unwrap();

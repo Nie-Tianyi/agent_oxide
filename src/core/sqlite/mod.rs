@@ -35,6 +35,8 @@ type DatabaseJob = Box<dyn FnOnce(&mut Database) + Send>;
 pub struct SqliteStore {
     /// Dropping the last sender lets the worker drain and exit.
     job_sender: mpsc::Sender<DatabaseJob>,
+    /// Reject leases before any attempt to create adjacent lock files.
+    read_only: bool,
 }
 
 impl SqliteStore {
@@ -43,7 +45,24 @@ impl SqliteStore {
     /// # Errors
     /// Reports worker startup, filesystem, schema and locking failures.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let path = path.as_ref().to_owned();
+        Self::start(path.as_ref(), false).await
+    }
+
+    /// Inspect an existing Agent Oxide database using SQLite's read-only mode.
+    /// This validates the schema without initialization or journal changes.
+    /// SQLite may need access to adjacent WAL and shared-memory files. All
+    /// writer requests fail without acquiring a session lease.
+    ///
+    /// # Errors
+    /// Reports missing files, worker startup, schema and SQLite access failures.
+    pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::start(path.as_ref(), true).await
+    }
+
+    /// Start one worker for either access mode. Dropping the awaiting caller
+    /// closes the queue and lets the worker release its connection.
+    async fn start(path: &Path, read_only: bool) -> Result<Self, StoreError> {
+        let path = path.to_owned();
         let target = path.clone();
         // Bound outstanding closures independently of session recorder queues.
         let (job_sender, mut job_receiver) = mpsc::channel::<DatabaseJob>(32);
@@ -51,7 +70,7 @@ impl SqliteStore {
         std::thread::Builder::new()
             .name("oxide-sqlite".into())
             .spawn(move || {
-                let mut database = match Database::open(&target) {
+                let mut database = match Database::open(&target, read_only) {
                     Ok(database) => database,
                     Err(error) => {
                         let _ = ready.send(Err(error.context("open", &target, None)));
@@ -74,7 +93,10 @@ impl SqliteStore {
                 source,
             })?;
         started.await.map_err(|_| StoreError::Closed)??;
-        Ok(Self { job_sender })
+        Ok(Self {
+            job_sender,
+            read_only,
+        })
     }
 
     /// Transfer owned arguments and return the result without blocking Tokio.
@@ -111,6 +133,9 @@ pub struct SqliteWriter {
 impl SessionStore for SqliteStore {
     type Writer = SqliteWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError> {
+        if self.read_only {
+            return Err(StoreError::Invalid("read-only SQLite store"));
+        }
         let id = match &request {
             OpenWriterRequest::CreateNew(first) => first.session_id(),
             OpenWriterRequest::Resume(id) => id,

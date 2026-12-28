@@ -6,6 +6,45 @@ use std::num::NonZeroUsize;
 /// Propagate setup failures with their original cause.
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+/// A diagnostic connection must neither initialize a file nor contend for a
+/// write transaction. Keep a second connection in BEGIN IMMEDIATE to prove it.
+#[tokio::test]
+async fn read_only_open_preserves_unknown_files_and_reads_during_writes() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("history.db");
+    assert!(SqliteStore::open_read_only(&path).await.is_err());
+    assert!(!path.exists());
+    std::fs::write(&path, [])?;
+    assert!(SqliteStore::open_read_only(&path).await.is_err());
+    assert_eq!(std::fs::metadata(&path)?.len(), 0);
+    let writer = Arc::new(SqliteStore::open(&path).await?);
+    // Keep the original connection alive: the last WAL close may take an
+    // exclusive checkpoint lock just as the competing transaction starts.
+    let session = Session::create(writer.clone()).await?;
+    let id = session.id();
+    session.close().await?;
+    let other = Connection::open(&path)?;
+    other.execute("BEGIN IMMEDIATE")?;
+    let reader = Arc::new(SqliteStore::open_read_only(&path).await?);
+    assert_eq!(
+        load_trajectory(reader.as_ref(), id.clone())
+            .await?
+            .batches
+            .len(),
+        1
+    );
+    assert!(matches!(
+        Session::open(reader.clone(), id).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        Session::create(reader).await,
+        Err(StoreError::Invalid(_))
+    ));
+    other.execute("ROLLBACK")?;
+    Ok(())
+}
+
 /// Run the same cursor, ownership and duplicate-key suite as JSONL.
 #[tokio::test]
 async fn sqlite_honors_writer_contract() -> TestResult {

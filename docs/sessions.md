@@ -4,7 +4,7 @@ Use `InRAMStore` for process-local replay, `JsonlStore` for files, or
 `SqliteStore` for a database. To start with ordinary in-memory conversation
 history, follow the [quick start](../README.md#quick-start).
 
-[In-memory sessions](#in-memory-sessions) · [Context edits](#versioned-context-edits) · [JSONL](#jsonl-sessions) · [SQLite](#sqlite-sessions) · [Masked archives](#session-format-and-masked-archives) · [Metrics](#run-metrics-and-structured-tracing)
+[In-memory sessions](#in-memory-sessions) · [Context edits](#versioned-context-edits) · [JSONL](#jsonl-sessions) · [SQLite](#sqlite-sessions) · [Viewer](#local-session-viewer) · [Masked archives](#session-format-and-masked-archives) · [Metrics](#run-metrics-and-structured-tracing)
 
 ## Lifecycle events
 
@@ -185,6 +185,87 @@ Keep the database, WAL, shared memory and adjacent `sessions.db.locks/`
 directory private. Message bodies are plaintext. Use a single path per
 database without hard-link aliases. Leave lock files in place across restarts.
 Close agents before moving the database and use SQLite-aware backups.
+
+## Local session viewer
+
+Session Viewer is a standalone binary crate in [bin/session-viewer](../bin/session-viewer).
+From the repository root, run one of these commands and open the printed
+`http://127.0.0.1:<port>/` address. Each process exposes one local source.
+The default directory is relative to the current working directory.
+
+```bash
+cargo run -p session-viewer
+cargo run -p session-viewer -- ./archive
+cargo run -p session-viewer -- ./archive/64a787b3-b3bf-4b35-b973-267c224d43b1.jsonl
+cargo run -p session-viewer -- ./sessions.db
+```
+
+For repeated use, install with
+`cargo install --path bin/session-viewer --locked`
+and run `session-viewer [path]`. The binary includes the Chinese-language
+web interface and the SQLite driver. No API key, model, Node.js or external
+assets are required. Stop the server with Ctrl+C.
+
+- Press `/` to search session titles and IDs. A JSONL file must keep its
+  canonical lowercase UUID filename. A database must carry the Agent Oxide
+  application ID and a supported schema. Missing explicit paths fail on startup.
+- **对话** shows messages in the original history. Expand the initial context,
+  reasoning, edits and tool rows on demand. Inline images require a click.
+  Remote image URLs and provider file handles appear as placeholders.
+- **执行轨迹** groups each run by step and model attempt. Click a row for
+  details or the run heading for usage split by main model, hooks and children.
+  Conversation tools use request order. Trace results use completion order.
+  Elapsed values belong to individual calls. A missing sample remains unknown.
+- **查看轨迹** and **查看对话** jump to the same run. Both tabs share a fixed
+  snapshot of the selected session. **刷新** reloads it and the catalog.
+  The viewer loads the full selected history into memory, including folded
+  output. Masked archives retain their stored placeholders.
+
+The server binds only to loopback and checks the host and browser origin.
+It has no local user authentication. Run on a trusted machine, avoid port
+forwarding and close the tab and server when finished. Message bodies,
+tool arguments and outputs may contain sensitive data.
+
+### Read-only inspection in Rust
+
+`JsonlStore::open_read_only(directory)` validates complete frames under a
+shared lock without syncing or repairing the file. A valid frame may have
+survived an interrupted acknowledgement. Use normal session recovery for
+durable resumption. `list_session_ids` lists filenames without reading their
+bodies, so callers can handle an error for one file and continue with others.
+
+```rust,no_run
+use agent_oxide::{jsonl::JsonlStore, persistence::{SessionQuery, SessionStore, StoreError}};
+use std::num::NonZeroUsize;
+
+# async fn inspect() -> Result<(), StoreError> {
+let store = JsonlStore::open_read_only(".agent/sessions");
+let mut after = None;
+loop {
+    let (ids, next) = store.list_session_ids(SessionQuery {
+        after, limit: NonZeroUsize::MIN,
+    }).await?;
+    for id in ids {
+        match store.metadata(id.clone()).await {
+            Ok(info) => println!("{} through {}", id.as_str(), info.last_sequence.0),
+            Err(StoreError::Busy(_)) => eprintln!("{} is in use", id.as_str()),
+            Err(error) => return Err(error),
+        }
+    }
+    if next.is_none() { break; }
+    after = next;
+}
+# Ok(())
+# }
+```
+
+An independent JSONL reader must wait until the writer closes. Incomplete
+tails and corrupt frames are reported without changing the file. For SQLite,
+use `SqliteStore::open_read_only(path).await?` with `persistence-sqlite`.
+It never creates a database, initializes a schema or changes journal mode.
+Keep the WAL and shared-memory files beside the database. SQLite may need
+to create or access those sidecars. Both read-only stores reject
+`Session::create` and `Session::open`. Use `load_trajectory` to inspect them.
 
 ## Session format and masked archives
 

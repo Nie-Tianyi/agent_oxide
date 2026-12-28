@@ -151,8 +151,19 @@ fn ensure_directory(directory: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// A diagnostic read validates bytes but cannot confirm their durability.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Shared lock, no write permission or recovery work.
+    Inspect,
+    /// Shared lock, sync any newly discovered prefix before replay.
+    Confirm,
+    /// Exclusive lock, including permission to recover an incomplete tail.
+    Write,
+}
+
 /// Open an existing regular session file without creating any paths.
-fn existing(path: &Path, id: &SessionId, writer: bool) -> Result<LockedFile, StoreError> {
+fn existing(path: &Path, id: &SessionId, access: Access) -> Result<LockedFile, StoreError> {
     let map = |error: io::Error| {
         if error.kind() == io::ErrorKind::NotFound {
             StoreError::Missing(id.clone())
@@ -166,10 +177,10 @@ fn existing(path: &Path, id: &SessionId, writer: bool) -> Result<LockedFile, Sto
     // FlushFileBuffers requires write access on Windows, including recovery reads.
     let file = OpenOptions::new()
         .read(true)
-        .write(writer || cfg!(windows))
+        .write(access == Access::Write || (cfg!(windows) && access == Access::Confirm))
         .open(path)
         .map_err(map)?;
-    acquire(file, path, id, writer)
+    acquire(file, path, id, access == Access::Write)
 }
 
 /// Publish a fully synchronized creation frame without replacing another creator.
@@ -263,6 +274,8 @@ pub struct JsonlStore {
     sessions: Arc<Mutex<HashMap<SessionId, Arc<Mutex<JsonlSessionState>>>>>,
     /// Admission limit for new frames.
     limit: usize,
+    /// Independent reads either confirm durability or only inspect the file.
+    read_access: Access,
 }
 impl JsonlStore {
     /// Use the directory directly, without adding another prefix.
@@ -271,6 +284,19 @@ impl JsonlStore {
             root: root.into(),
             sessions: Arc::default(),
             limit: MAX_FRAME,
+            read_access: Access::Confirm,
+        }
+    }
+    /// Inspect an existing session directory without write permission.
+    ///
+    /// Construction performs no I/O. Reads take shared locks and validate complete
+    /// frames without syncing, repairing or guaranteeing crash durability. A live
+    /// writer returns [StoreError::Busy]. All writer requests fail before any I/O.
+    /// Use [Self::new] for normal recording and durable replay.
+    pub fn open_read_only(root: impl Into<PathBuf>) -> Self {
+        Self {
+            read_access: Access::Inspect,
+            ..Self::new(root)
         }
     }
     /// Select a smaller per-write limit without making previously valid history unreadable.
@@ -299,7 +325,7 @@ impl JsonlStore {
             // A live reader borrows the writer's lock and must leave it held.
             return inspect(&state.index, lock(&writer)?.active()?, &path);
         }
-        let mut lease = existing(&path, id, false)?;
+        let mut lease = existing(&path, id, self.read_access)?;
         let file = lease.active()?;
         let metadata = file.metadata().map_err(io_error("stat", &path))?;
         let stamp = metadata
@@ -307,7 +333,7 @@ impl JsonlStore {
             .ok()
             .map(|modified| (metadata.len(), modified));
         if stamp.is_none() || state.stamp != stamp {
-            state.index = FrameIndex::scan(file, &path, id, false)?;
+            state.index = FrameIndex::scan(file, &path, id, self.read_access)?;
             state.stamp = stamp;
         }
         let result = inspect(&state.index, file, &path);
@@ -328,6 +354,9 @@ impl Default for JsonlStore {
 impl SessionStore for JsonlStore {
     type Writer = JsonlWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<JsonlWriter, StoreError> {
+        if self.read_access == Access::Inspect {
+            return Err(StoreError::Invalid("read-only JSONL store"));
+        }
         let store = self.clone();
         blocking(move || {
             let id = match &request {
@@ -345,10 +374,10 @@ impl SessionStore for JsonlStore {
             }
             let mut file = match request {
                 OpenWriterRequest::CreateNew(first) => create(&path, &first, store.limit)?,
-                OpenWriterRequest::Resume(_) => existing(&path, &id, true)?,
+                OpenWriterRequest::Resume(_) => existing(&path, &id, Access::Write)?,
             };
             state.stamp = None;
-            state.index = FrameIndex::scan(file.active()?, &path, &id, true)?;
+            state.index = FrameIndex::scan(file.active()?, &path, &id, Access::Write)?;
             state.pending = None;
             let file = Arc::new(Mutex::new(file));
             state.writer = Arc::downgrade(&file);
@@ -377,6 +406,30 @@ impl SessionStore for JsonlStore {
         .await
     }
     async fn list_sessions(&self, query: SessionQuery) -> Result<SessionPage, StoreError> {
+        let (ids, next) = self.list_session_ids(query).await?;
+        let store = self.clone();
+        blocking(move || {
+            let sessions = ids
+                .iter()
+                .map(|id| store.info(id))
+                .collect::<Result<_, _>>()?;
+            Ok(SessionPage { sessions, next })
+        })
+        .await
+    }
+}
+
+impl JsonlStore {
+    /// List canonical filenames in creation order without opening session data.
+    /// The optional last ID resumes the next page. Inspect individual entries
+    /// with [SessionStore::metadata] to isolate busy or damaged files.
+    ///
+    /// # Errors
+    /// Reports directory I/O failures or a cursor absent from this directory.
+    pub async fn list_session_ids(
+        &self,
+        query: SessionQuery,
+    ) -> Result<(Vec<SessionId>, Option<SessionId>), StoreError> {
         let store = self.clone();
         blocking(move || {
             let mut files = Vec::new();
@@ -422,12 +475,12 @@ impl SessionStore for JsonlStore {
                 }
             };
             let end = start.saturating_add(query.limit.get()).min(files.len());
-            let sessions = files[start..end]
+            let ids = files[start..end]
                 .iter()
-                .map(|entry| store.info(&entry.1))
-                .collect::<Result<_, _>>()?;
+                .map(|entry| entry.1.clone())
+                .collect();
             let next = (end < files.len()).then(|| files[end - 1].1.clone());
-            Ok(SessionPage { sessions, next })
+            Ok((ids, next))
         })
         .await
     }

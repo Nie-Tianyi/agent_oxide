@@ -53,7 +53,7 @@ name = "bench"
 harness = false
 
 [workspace]
-members = ["agent_oxide-macros"]
+members = ["agent_oxide-macros", "bin/session-viewer"]
 resolver = "2"
 
 [workspace.package]

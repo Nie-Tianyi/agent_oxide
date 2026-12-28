@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::persistence::wire::RecordV1;
-use sqlite_driver::{Connection, State, Statement};
+use sqlite_driver::{Connection, OpenFlags, State, Statement};
 use std::{
     fs::{self, OpenOptions},
     num::NonZeroU64,
@@ -76,32 +76,46 @@ fn io_error<'a>(
 }
 
 impl Database {
-    /// Accept only a new empty file or the known application and schema.
-    pub(super) fn open(path: &Path) -> DbResult<Self> {
+    /// Only writable opens may initialize an empty file or configure WAL.
+    pub(super) fn open(path: &Path, read_only: bool) -> DbResult<Self> {
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err(StoreError::Invalid("SQLite requires a file").into());
         }
-        let mut connection = Connection::open(path)?;
+        let mut connection = if read_only {
+            Connection::open_with_flags(path, OpenFlags::new().with_read_only())?
+        } else {
+            Connection::open(path)?
+        };
         let path = fs::canonicalize(path).map_err(io_error(path, "resolve database"))?;
         connection.set_busy_timeout(500)?;
         // Closing a failed initialization rolls back any pending schema changes.
-        connection.execute("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?;
+        if read_only {
+            connection.execute("PRAGMA trusted_schema=OFF; BEGIN")?;
+        } else {
+            connection.execute("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?;
+        }
         let app = scalar(&connection, "PRAGMA application_id")?;
         let version = scalar(&connection, "PRAGMA user_version")?;
         match (app, version) {
-            (0, 0) if scalar(&connection, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)")? == 0 => {
+            (0, 0)
+                if !read_only
+                    && scalar(&connection, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)")? == 0 =>
+            {
                 connection.execute(include_str!("schema.sql"))?
             }
             (0x414F5844, 1) => {}
             _ => return Err(StoreError::Invalid("unknown SQLite application or schema").into()),
         }
-        connection.execute("COMMIT; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?;
-        if scalar(
-            &connection,
-            "SELECT journal_mode='wal' FROM pragma_journal_mode",
-        )? != 1
-        {
-            return Err(StoreError::Invalid("SQLite WAL unavailable").into());
+        connection.execute("COMMIT")?;
+        if !read_only {
+            connection.execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?;
+            if scalar(
+                &connection,
+                "SELECT journal_mode='wal' FROM pragma_journal_mode",
+            )? != 1
+            {
+                return Err(StoreError::Invalid("SQLite WAL unavailable").into());
+            }
         }
         Ok(Self {
             path,

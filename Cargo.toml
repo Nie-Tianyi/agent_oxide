@@ -36,8 +36,7 @@ time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
-# uuid 1.27 raised its MSRV to 1.89.
-uuid = { version = "~1.26", features = ["v4", "serde"] }
+uuid = { version = "1.26", features = ["v4", "serde"] }
 fs2 = "0.4"
 crc32fast = "1"
 
@@ -64,7 +63,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Nie-Tianyi/agent_oxide"
 keywords = ["agent", "llm", "react", "framework", "ai"]
 categories = ["asynchronous", "development-tools"]
-rust-version = "1.88"
+rust-version = "1.100"
 
 [workspace.dependencies]
 reqwest = { version = "0.13.4", features = ["json", "stream"] }

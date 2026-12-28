@@ -11,7 +11,7 @@ decide which actions need approval.
 
 ## Quick start
 
-Use Rust 1.88 or later. Add these dependencies to `Cargo.toml`.
+Use Rust 1.100 or later. Add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]

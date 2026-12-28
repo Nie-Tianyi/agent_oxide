@@ -33,24 +33,15 @@ impl EventSender {
         self
     }
 
-    /// Only transient previews are eligible for suppression. A lost race
-    /// retries against the new remaining count without copying any payload.
+    /// Reserve one preview before building its payload. An exhausted budget
+    /// suppresses the event without decrementing below zero.
     pub(super) fn preview(&self, event: impl FnOnce() -> AgentEvent) {
         if let Some(remaining) = &self.remaining {
-            let mut available = remaining.load(Ordering::Relaxed);
-            loop {
-                if available == 0 {
-                    return;
-                }
-                match remaining.compare_exchange_weak(
-                    available,
-                    available - 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => available = current,
-                }
+            // The counter coordinates only the quota. The channel delivers the payload.
+            let reservation =
+                remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            if reservation.is_err() {
+                return;
             }
         }
         self.send(event);

@@ -82,7 +82,7 @@ use agent_oxide::jsonl::JsonlStore;
 use agent_oxide::sqlite::SqliteStore;
 ~~~
 
-引擎执行路径只认识事件、观察者和记录接口。组装层连接 Session 与 EngineContext。观测和存储彼此独立，任何一方关闭都不影响另一方。核心事件不引用 CompactHook、SkillHook 或具体数据库类型。数据库驱动按 feature 启用，选型前验证 Rust 1.88、许可证及现有 unsafe 约束。
+引擎执行路径只认识事件、观察者和记录接口。组装层连接 Session 与 EngineContext。观测和存储彼此独立，任何一方关闭都不影响另一方。核心事件不引用 CompactHook、SkillHook 或具体数据库类型。数据库驱动按 feature 启用，选型前验证 Rust 1.100、许可证及现有 unsafe 约束。
 
 ## 3. 执行事实与记录边界
 
@@ -426,7 +426,7 @@ PR 0–4 是历史完整性的关键路径。在所有上下文写入点接通�
 4. 使用大工具输出和长会话测量每步新增字节、吞吐、写入确认 p95、恢复耗时、峰值内存和关闭功能时的开销。禁止每步重写历史与逐请求复制完整上下文到日志。
 5. 测试两个写入者竞争、写入成功但确认丢失、相同 ID 不同内容、只读分页中途追加以及恢复两次。确保已确认序号无缺口、重复批次不重复计费、过期摘要不改变版本。
 6. 在 Loomis 审批等待、并行工具执行、用户命令未结束时分别取消、切换和退出。断言正常终态只发送一次，Done 最后，旧任务无法污染新会话，写入失败不会显示成功。
-7. 两仓执行 `cargo fmt --all -- --check`、`cargo clippy --all --all-targets -- -D warnings`、`cargo test --all`、`cargo doc --workspace --no-deps --document-private-items`。框架另跑 `cargo test --doc --workspace`、`cargo bench --no-run` 和 Rust 1.88 的 locked 构建。新增 feature 后补默认、独立后端及组合构建，执行依赖许可证和审计检查。PR 逐项复核代码标准，文档化所有示例中的错误处理和生命周期。
+7. 两仓执行 `cargo fmt --all -- --check`、`cargo clippy --all --all-targets -- -D warnings`、`cargo test --all`、`cargo doc --workspace --no-deps --document-private-items`。框架另跑 `cargo test --doc --workspace`、`cargo bench --no-run` 和 Rust 1.100 的 locked 构建。新增 feature 后补默认、独立后端及组合构建，执行依赖许可证和审计检查。PR 逐项复核代码标准，文档化所有示例中的错误处理和生命周期。
 
 ## 9. 首版取舍与后续优化
 

@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Raised the minimum supported Rust version from 1.88 to 1.100 for both
+  workspace crates. The edition remains 2024. Removed the Rust 1.88
+  compatibility cap on `uuid` 1.x.
+
 - **Breaking** Add `#[agent_oxide::async_trait]` to implementations of
   `LLMClient`, `EventRecorder`, `SessionStore` and `SessionWriter`. Implement
   `commit` as an `async fn` returning `Result<CommitReceipt, RecordError>`.

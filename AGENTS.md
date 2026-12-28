@@ -20,7 +20,7 @@ Agent Oxide — a modular agent framework for Rust: a ReAct loop engine, LLM
 provider abstraction, tool system, events, persistence, observability, and
 extensions (sandbox, skills, subagents). It implements the bottom two layers of a
 four-layer design (LLM client + agent core); UI and Harness layers are
-user-owned. Rust 2024 edition, Tokio async, MSRV 1.88.
+user-owned. Rust 2024 edition, Tokio async, MSRV 1.100.
 
 ## Commands
 
@@ -35,7 +35,7 @@ cargo deny check                 # license/advisory policy (cargo-deny)
 ```
 
 Tests are **inline** (`#[cfg(test)] mod tests { ... }`) co-located with
-source — no separate `tests/` directories. CI also runs an MSRV (1.88) build
+source — no separate `tests/` directories. CI also runs an MSRV (1.100) build
 with `--locked`, `cargo audit`, and coverage; run fmt/clippy/test locally
 before pushing.
 

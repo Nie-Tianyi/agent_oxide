@@ -70,14 +70,14 @@ jobs:
           fi
 
   msrv:
-    name: msrv (1.88)
+    name: msrv (1.100)
     strategy:
       matrix:
         features: ["", "--all-features"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.100.0
       # --locked: fail loudly instead of silently re-resolving the lockfile
       # (newest deps may require newer rustc than the MSRV).
       - run: cargo build --all --locked ${{ matrix.features }}

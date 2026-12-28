@@ -98,6 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BuildConfig.memory` field. Pass a seeded or reopened session via `.session()`
   for existing history. Use `agent.memory()` to read the current context.
 
+### Security
+
+- Require `pulldown-cmark` 0.13.6 or later in the 0.13 series for
+  `session-viewer` to address RUSTSEC-2026-0414 and RUSTSEC-2026-0433.
+  The viewer keeps wikilink parsing disabled.
+
 ## [0.10.0] - 2026-12-21
 
 We extensively refactored the memory and persistence modules to prepare for future agent evaluations.

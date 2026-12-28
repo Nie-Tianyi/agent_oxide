@@ -478,8 +478,7 @@ mod tests {
     mod agent_oxide {}
     use crate::agent_kit::AgentBlueprint;
     use crate::provider::{ProviderError, StreamChunk};
-    use crate::tools::{Progress, ToolError};
-    use futures_util::StreamExt;
+    use crate::tools::{Tool, ToolError};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Distinguish absent provider data from an intentional, nonempty string.
@@ -605,12 +604,8 @@ mod tests {
 
     impl Echo {
         /// Use the decoded argument to distinguish successful adapter dispatch.
-        fn execute_stream(
-            &self,
-            input: Mock,
-            _ctx: &crate::ToolContext,
-        ) -> Result<crate::ProgressStream, ToolError> {
-            Ok(crate::ProgressStream::done(input.value.to_string()))
+        fn execute(&self, input: Mock, _ctx: &crate::ToolContext) -> Result<String, ToolError> {
+            Ok(input.value.to_string())
         }
     }
 
@@ -673,12 +668,13 @@ mod tests {
             assert_eq!(schema["properties"]["value"]["type"], "integer");
             assert_eq!(schema, tool.parameter_schema());
             assert!(matches!(
-                tool.execute_stream("{}", &crate::ToolContext::default()),
+                tool.execute("{}", &crate::ToolContext::default()).await,
                 Err(ToolError::InvalidArgs(_))
             ));
-            let mut stream =
-                tool.execute_stream(r#"{"value":4}"#, &crate::ToolContext::default())?;
-            assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == expected));
+            let output = tool
+                .execute(r#"{"value":4}"#, &crate::ToolContext::default())
+                .await?;
+            assert!(output == expected);
         }
         Ok(())
     }
@@ -714,10 +710,11 @@ mod tests {
         let mut registry = ToolRegistry::new();
         agent.blueprint_register_tools(&mut registry);
         assert_eq!(registry.len(), 1);
-        let mut stream = registry
-            .execute_stream("echo", r#"{"value":4}"#, &crate::ToolContext::default())
+        let output = registry
+            .execute("echo", r#"{"value":4}"#, &crate::ToolContext::default())
+            .await
             .ok_or("missing overlapping tool")??;
-        assert!(matches!(stream.next().await, Some(Progress::Done(text)) if text == "8"));
+        assert!(output == "8");
         assert_eq!(
             agent.client.steps.load(Ordering::SeqCst),
             0,
@@ -830,19 +827,17 @@ mod tests {
             ("double", r#"{"x":3}"#, "6"),
             ("divide", r#"{"x":8,"y":2}"#, "4"),
         ] {
-            let mut stream = registry
-                .execute_stream(name, args, &crate::ToolContext::default())
+            let output = registry
+                .execute(name, args, &crate::ToolContext::default())
+                .await
                 .ok_or("missing calculator method")??;
-            assert!(
-                matches!(stream.next().await,Some(Progress::Done(text)) if text==expected),
-                "{name}"
-            );
+            assert!(output == expected, "{name}");
         }
         assert!(
-            matches!(divide.execute_stream(r#"{"x":8,"y":0}"#, &crate::ToolContext::default()),Err(ToolError::Execution(e)) if e=="bad division")
+            matches!(divide.execute(r#"{"x":8,"y":0}"#, &crate::ToolContext::default()).await,Err(ToolError::Execution(e)) if e=="bad division")
         );
         assert!(matches!(
-            divide.execute_stream("{}", &crate::ToolContext::default()),
+            divide.execute("{}", &crate::ToolContext::default()).await,
             Err(ToolError::InvalidArgs(_))
         ));
         Ok(())

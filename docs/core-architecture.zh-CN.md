@@ -23,8 +23,9 @@ cargo test -p agent_oxide parallel_results_follow_completion_but_memory_keeps_re
 
 1. 在 [agent.rs](../src/core/engine/agent.rs) 找到 `prepare_llm_call`。一次逻辑步骤先应用钩子的上下文编辑，再构造请求。进入 [dispatch.rs](../src/core/engine/agent/dispatch.rs) 后，重试只增加 `attempt`。读者可以用下方的重试测试核对两次请求。
 2. 模型返回工具调用时，`accept_completion` 先确认响应。继续看 [tools.rs](../src/core/engine/agent/tools.rs) 的 `prepare` 和 `execute_approved`。执行前要完成审批和意图记录。这个测试只开放两个并发名额。第二个调用失败后，第三个才能启动。
-3. `notify_hooks` 从 `ToolAttempt` 推导结果，`finish_tool` 记录单次调用。界面可以先看到 `fast`。完整工具组提交后，模型仍按请求顺序读到 `slow`、`panic`、`fast` 等结果。把两个顺序分别写在纸上，就能看出为什么不能直接按界面顺序重建历史。
-4. 测试关闭原会话，通过 [Session::open](../src/core/persistence/session.rs) 重新打开，再发一条消息。新模型应收到原有历史和这一条输入。离线的 `RunSnapshot::from_events` 也应与实时统计相同。
+3. `execute_guarded` 通过 `RegisteredTool` 分派调用。Tokio 在阻塞线程池执行 `BlockingTool`，直接轮询 `AsyncTool` 的 Future。两种调用共用并发名额。`ctx.progress()` 只发界面预览，最终结果由 `execute` 的返回值决定。
+4. `notify_hooks` 从 `ToolAttempt` 推导结果，`finish_tool` 记录单次调用。界面可以先看到 `fast`。完整工具组提交后，模型仍按请求顺序读到 `slow`、`panic`、`fast` 等结果。把两个顺序分别写在纸上，就能看出为什么不能直接按界面顺序重建历史。
+5. 测试关闭原会话，通过 [Session::open](../src/core/persistence/session.rs) 重新打开，再发一条消息。新模型应收到原有历史和这一条输入。离线的 `RunSnapshot::from_events` 也应与实时统计相同。
 
 ## 如果最后一次写入失败
 

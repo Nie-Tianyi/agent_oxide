@@ -1,19 +1,11 @@
 //! [`Tool`] trait — the core abstraction for LLM-callable tools.
 //!
-//! ## Why sync?
-//!
-//! The trait methods are synchronous (`fn execute`, not `async fn execute`).
-//! This is intentional:
-//!
-//! - **Object-safe** — sync traits naturally support `dyn Tool` without `async_trait`.
-//! - **All current tools are CPU-bound** (expression eval, string ops, file I/O).
-//! - **Extensible** — if async tools are needed later, wrap in `spawn_blocking`
-//!   or add an `AsyncTool` sub-trait.
+//! Implement one execution trait per tool. The registry selects scheduling
+//! before user code runs. Both paths report previews through ToolContext.
 
 use serde_json::Value;
 
 use super::ToolError;
-use super::progress::ProgressStream;
 
 /// A tool that can be called by an LLM.
 ///
@@ -32,15 +24,6 @@ use super::progress::ProgressStream;
 /// | [`name`](Tool::name) | Tool name, maps to `function.name` in API requests |
 /// | [`description`](Tool::description) | Human-readable description for the model |
 /// | [`parameter_schema`](Tool::parameter_schema) | JSON Schema for the tool's arguments |
-/// | [`execute_stream`](Tool::execute_stream) | Execute and return a [`ProgressStream`] |
-///
-/// # Progress streaming
-///
-/// Every tool returns a [`ProgressStream`] — a boxed, `Send`-able
-/// [`Stream`](futures_core::Stream) of [`crate::tools::Progress`] events.  Short-lived
-/// tools (calculator, file ops) emit a single [`crate::tools::Progress::Done`] event.
-/// Long-running tools (shell) emit [`crate::tools::Progress::InProgress`] updates
-/// followed by [`crate::tools::Progress::Done`] or [`crate::tools::Progress::Failed`].
 pub trait Tool: Send + Sync {
     /// Tool name — used as `function.name` in API requests.
     fn name(&self) -> &str;
@@ -51,33 +34,17 @@ pub trait Tool: Send + Sync {
     /// JSON Schema describing the tool's expected arguments.
     fn parameter_schema(&self) -> Value;
 
-    /// Execute using the same [`crate::ToolContext`] as the approval hooks.
-    /// Clone the context into asynchronous streams and join workers before completion.
-    /// Await `ctx.request_intervention(...)` inside the stream. Tokio runs
-    /// this synchronous entry point on its blocking pool. Keep stream polls
-    /// nonblocking and finish cleanup before emitting the terminal event.
-    /// Return a tool error if the operation cannot start.
-    ///
-    /// Emit exactly one terminal event after cleanup. The engine stops polling
-    /// at the first [`crate::tools::Progress::Done`] or [`crate::tools::Progress::Failed`].
-    /// Ending the stream without either event fails this call.
-    fn execute_stream(
-        &self,
-        args: &str,
-        ctx: &crate::ToolContext,
-    ) -> Result<ProgressStream, ToolError>;
-
     /// Convert an execution failure to a shareable observation. By default the
     /// engine preserves the original text so the model can correct its request.
     ///
     /// The engine calls this once for a failed execution, including startup
     /// errors and caught panics, before notifying hooks or publishing results.
     /// Keep the filter nonblocking. A caught filter panic yields a fixed message.
-    /// Direct calls to `execute_stream` bypass this step. Protect arguments,
+    /// Direct calls to `execute` bypass this step. Protect arguments,
     /// approval decisions, progress, successful output and panic logs separately.
     ///
     /// ```
-    /// use agent_oxide::tools::{tool, ProgressStream, Tool, ToolContext, ToolError};
+    /// use agent_oxide::tools::{tool, Tool, ToolContext, ToolError};
     ///
     /// fn redact(_error: String) -> String {
     ///     "Lookup failed. Verify access before retrying.".into()
@@ -88,7 +55,7 @@ pub trait Tool: Send + Sync {
     /// struct Lookup;
     ///
     /// impl Lookup {
-    ///     fn execute_stream(&self, _: String, _: &ToolContext) -> Result<ProgressStream, ToolError> {
+    ///     fn execute(&self, _: String, _: &ToolContext) -> Result<String, ToolError> {
     ///         Err(ToolError::Execution("private detail".into()))
     ///     }
     /// }
@@ -110,4 +77,23 @@ pub trait Tool: Send + Sync {
             },
         }
     }
+}
+
+/// A synchronous operation run on the blocking pool when Tokio is available.
+pub trait BlockingTool: Tool {
+    /// Decode JSON arguments and return one observation or a tool error.
+    /// Report previews via the invocation context and join workers before returning.
+    /// Once started, blocking work cannot be forcibly cancelled by the executor.
+    fn execute(&self, args: &str, ctx: &crate::ToolContext) -> Result<String, ToolError>;
+}
+
+/// A nonblocking operation polled by the caller's executor.
+/// Apply `#[agent_oxide::async_trait]` to handwritten implementations.
+/// The `#[tool(..., mode = "async")]` macro adds it automatically.
+#[crate::async_trait]
+pub trait AsyncTool: Tool {
+    /// Decode JSON arguments and return one observation or a tool error.
+    /// Implement with `async fn execute`. Dropping the future cancels polling.
+    /// Keep blocking work off the executor and finish cleanup before returning.
+    async fn execute(&self, args: &str, ctx: &crate::ToolContext) -> Result<String, ToolError>;
 }

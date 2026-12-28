@@ -11,6 +11,7 @@
 //! calls only run when `DEEPSEEK_API` is set.
 
 use agent_oxide::DeepSeekClient;
+use agent_oxide::Tool;
 use agent_oxide::schemars::JsonSchema;
 use agent_oxide::serde::{Deserialize, Serialize};
 use agent_oxide::{Agent, agent_impl};
@@ -76,15 +77,10 @@ async fn validate_blueprint(agent: &FeedbackAgent) -> Result<(), Box<dyn std::er
     assert!(schema["properties"]["note"].is_object());
 
     // 4. Tool execution delegates to the user's method.
-    let mut stream =
-        tool.execute_stream(r#"{"note": "hello"}"#, &agent_oxide::ToolContext::default())?;
-    let first = futures_util::StreamExt::next(&mut stream).await;
-    match first {
-        Some(agent_oxide::agent_kit::tools::Progress::Done(out)) => {
-            assert!(out.contains("note recorded: hello"));
-        }
-        _ => return Err("add_note did not return a final result".into()),
-    }
+    let output = tool
+        .execute(r#"{"note": "hello"}"#, &agent_oxide::ToolContext::default())
+        .await?;
+    assert!(output.contains("note recorded: hello"));
 
     // 5. Generation methods were wrapped in Result and carry the strategy.
     //    (Their bodies run the LLM, so they are only exercised live below.)

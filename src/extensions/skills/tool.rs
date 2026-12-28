@@ -3,7 +3,7 @@
 //!
 //! Follows the same pattern as [`SubagentTool`](crate::subagent::SubagentTool):
 //! define args struct → hand-write the [`Tool`] impl →
-//! implement `execute_stream`.
+//! implement `execute`.
 //!
 //! On success, the skill's content is written to the shared
 //! [`ActiveSkills`] state so
@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::skills::{ActiveSkills, SkillRegistry};
-use crate::tools::{ProgressStream, Tool, ToolError, generate_schema};
+use crate::tools::{Tool, ToolError, generate_schema};
 
 /// Description shown to the LLM for the `skill` tool.
 const SKILL_TOOL_DESCRIPTION: &str = "\
@@ -67,11 +67,8 @@ impl SkillTool {
         Self { registry, active }
     }
 
-    fn execute_stream(
-        &self,
-        args: SkillArgs,
-        _ctx: &crate::ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
+    /// Load the selected skill and update the shared activation list.
+    fn activate(&self, args: SkillArgs) -> Result<String, ToolError> {
         let skill = self.registry.by_name(&args.name).ok_or_else(|| {
             let available = self.registry.names().join(", ");
             tracing::warn!(name = %args.name, "Unknown skill requested");
@@ -91,7 +88,7 @@ impl SkillTool {
         }
 
         tracing::info!(name = %skill.name, "Skill activated");
-        Ok(ProgressStream::done(skill.content.clone()))
+        Ok(skill.content.clone())
     }
 }
 
@@ -108,15 +105,12 @@ impl Tool for SkillTool {
         static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
         SCHEMA.get_or_init(generate_schema::<SkillArgs>).clone()
     }
-
-    fn execute_stream(
-        &self,
-        raw_args: &str,
-        ctx: &crate::ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
+}
+impl crate::BlockingTool for SkillTool {
+    fn execute(&self, raw_args: &str, _ctx: &crate::ToolContext) -> Result<String, ToolError> {
         let args: SkillArgs = serde_json::from_str(raw_args)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid args: {e}")))?;
-        SkillTool::execute_stream(self, args, ctx)
+        self.activate(args)
     }
 }
 
@@ -159,7 +153,7 @@ mod tests {
     #[test]
     fn test_execute_unknown_skill_returns_error() {
         let tool = tool_with_empty();
-        let err = Tool::execute_stream(
+        let err = crate::BlockingTool::execute(
             &tool,
             r#"{"name":"nonexistent"}"#,
             &crate::ToolContext::default(),
@@ -173,7 +167,8 @@ mod tests {
     #[test]
     fn test_execute_missing_name_field() {
         let tool = tool_with_empty();
-        let err = Tool::execute_stream(&tool, r#"{}"#, &crate::ToolContext::default()).unwrap_err();
+        let err = crate::BlockingTool::execute(&tool, r#"{}"#, &crate::ToolContext::default())
+            .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
@@ -191,13 +186,12 @@ mod tests {
         let active: ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
 
         let tool = SkillTool::new(registry, active.clone());
-        let result = Tool::execute_stream(
+        let result = crate::BlockingTool::execute(
             &tool,
             r#"{"name":"test-skill"}"#,
             &crate::ToolContext::default(),
         )
-        .unwrap()
-        .poll_done();
+        .unwrap();
         assert_eq!(result, "Skill content here.");
 
         // Check ActiveSkills side effect.

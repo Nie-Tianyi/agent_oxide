@@ -19,7 +19,6 @@ async-trait = "0.1"
 # Proc macros — #[derive(Agent)], #[agent_impl], #[tool].
 agent-oxide-macros = { version = "0.10.0", path = "agent_oxide-macros" }
 futures-core = { workspace = true }
-futures-executor = { workspace = true }
 futures-util = { workspace = true }
 glob = { workspace = true }
 regex = { workspace = true }
@@ -43,6 +42,7 @@ fs2 = "0.4"
 crc32fast = "1"
 
 [dev-dependencies]
+futures-executor = { workspace = true }
 criterion = "0.5"
 futures-util = { workspace = true }
 serde_json = { workspace = true }

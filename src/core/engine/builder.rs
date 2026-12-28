@@ -36,7 +36,7 @@ use crate::events::{EventObserver, EventRecorder};
 use std::sync::Arc;
 
 use crate::provider::{LLMClient, Message, Role};
-use crate::tools::{Tool, ToolRegistry};
+use crate::tools::{IntoRegisteredTool, RegisteredTool, ToolRegistry};
 
 use super::agent::Agent;
 use super::context::EngineContextBuilder;
@@ -66,7 +66,7 @@ pub struct AgentBuilder<C: LLMClient> {
     /// Duplicate session registrations must fail even if the first session was dropped.
     duplicate_session: bool,
     /// Preserve registration order until the final registry is built.
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<RegisteredTool>,
     /// Separate system messages in registration order.
     system_prompts: Vec<Message>,
 }
@@ -92,13 +92,16 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// ```no_run
     /// # use agent_oxide::prelude::*;
-    /// # async fn demo(client: DeepSeekClient, calculator: impl Tool + 'static) -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn demo(client: DeepSeekClient, calculator: impl BlockingTool + 'static) -> Result<(), Box<dyn std::error::Error>> {
     /// let agent = Agent::builder(client, "m").tool(calculator).build()?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
-        self.tools.push(Arc::new(tool));
+    pub fn tool<Mode, T>(mut self, tool: T) -> Self
+    where
+        Arc<T>: IntoRegisteredTool<Mode>,
+    {
+        self.tools.push(Arc::new(tool).into_registered_tool());
         self
     }
 
@@ -108,14 +111,14 @@ impl<C: LLMClient> AgentBuilder<C> {
     ///
     /// ```no_run
     /// # use agent_oxide::prelude::*;
-    /// # async fn demo(client: DeepSeekClient, calculator: impl Tool + 'static) -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn demo(client: DeepSeekClient, calculator: impl BlockingTool + 'static) -> Result<(), Box<dyn std::error::Error>> {
     /// use std::sync::Arc;
-    /// let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(calculator)];
+    /// let tools: Vec<RegisteredTool> = vec![Arc::new(calculator).into_registered_tool()];
     /// let agent = Agent::builder(client, "m").tools(tools).build()?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
+    pub fn tools(mut self, tools: impl IntoIterator<Item = RegisteredTool>) -> Self {
         self.tools.extend(tools);
         self
     }
@@ -308,7 +311,7 @@ mod tests {
         }
     }
 
-    impl Tool for MockTool {
+    impl crate::Tool for MockTool {
         fn name(&self) -> &str {
             self.name
         }
@@ -318,12 +321,14 @@ mod tests {
         fn parameter_schema(&self) -> serde_json::Value {
             serde_json::json!({"type": "object", "properties": {}})
         }
-        fn execute_stream(
+    }
+    impl crate::BlockingTool for MockTool {
+        fn execute(
             &self,
             _args: &str,
             _ctx: &crate::ToolContext,
-        ) -> Result<crate::tools::ProgressStream, crate::tools::ToolError> {
-            Ok(crate::tools::ProgressStream::done("mock output".into()))
+        ) -> Result<String, crate::tools::ToolError> {
+            Ok("mock output".into())
         }
     }
 

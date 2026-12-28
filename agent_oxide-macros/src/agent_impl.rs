@@ -485,11 +485,13 @@ fn make_tool_adapter(
                     .clone()
             }
 
-            fn execute_stream(
+        }
+        impl ::agent_oxide::agent_kit::tools::BlockingTool for #tool_struct_name {
+            fn execute(
                 &self,
                 raw_args: &str,
                 _ctx: &::agent_oxide::tools::ToolContext,
-            ) -> Result<::agent_oxide::agent_kit::tools::ProgressStream, ::agent_oxide::agent_kit::tools::ToolError> {
+            ) -> Result<::std::string::String, ::agent_oxide::agent_kit::tools::ToolError> {
                 let args: #args_struct_name = ::agent_oxide::agent_kit::serde_json::from_str(raw_args)
                     .map_err(|e| {
                         ::agent_oxide::agent_kit::tools::ToolError::InvalidArgs(format!("invalid args: {e}"))
@@ -498,7 +500,7 @@ fn make_tool_adapter(
                 let __json = ::agent_oxide::agent_kit::serde_json::to_string(&__result).map_err(|e| {
                     ::agent_oxide::agent_kit::tools::ToolError::Execution(format!("serialize result: {e}"))
                 })?;
-                Ok(::agent_oxide::agent_kit::tools::ProgressStream::done(__json))
+                Ok(__json)
             }
         }
     };

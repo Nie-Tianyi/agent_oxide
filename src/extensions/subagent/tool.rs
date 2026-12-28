@@ -3,7 +3,7 @@
 //! When the parent LLM calls the tool, this implementation creates a
 //! fresh agent with its own memory and a filtered tool set, runs it to
 //! completion, and streams progress events back to the parent via
-//! [`ProgressStream`].
+//! [`ToolContext::progress`].
 
 use std::sync::Arc;
 
@@ -11,9 +11,7 @@ use crate::engine::{Agent, EngineContext};
 use crate::memory::{Memory, SharedMemory};
 use crate::observability::RunMetrics;
 use crate::provider::{LLMClient, Message, Role};
-use crate::tools::{
-    Progress, ProgressStream, Tool, ToolContext, ToolError, ToolRegistry, generate_schema,
-};
+use crate::tools::{AsyncTool, Tool, ToolContext, ToolError, ToolRegistry, generate_schema};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -36,9 +34,7 @@ const OUTPUT_SUMMARY_CHARS: usize = 160;
 /// Generic over `C` — any LLM client that is cloneable.  Each invocation
 /// clones the client and runs a new [`Agent`].
 ///
-/// This is the [`Tool`] impl the `#[tool(...)]` macro would generate; it is
-/// written by hand because the macro's generated code references
-/// `agent_oxide::` paths that cannot resolve inside the crate itself.
+/// Metadata comes from the loaded definition. Each call owns its child metrics.
 pub struct SubagentTool<C: LLMClient + Clone + 'static> {
     llm: C,
     config: SubagentConfig,
@@ -68,15 +64,14 @@ impl<C: LLMClient + Clone + 'static> Tool for SubagentTool<C> {
         static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
         SCHEMA.get_or_init(generate_schema::<TaskArgs>).clone()
     }
+}
 
-    fn execute_stream(
-        &self,
-        raw_args: &str,
-        ctx: &ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
+#[crate::async_trait]
+impl<C: LLMClient + Clone + 'static> AsyncTool for SubagentTool<C> {
+    async fn execute(&self, raw_args: &str, ctx: &ToolContext) -> Result<String, ToolError> {
         let args: TaskArgs = serde_json::from_str(raw_args)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid args: {e}")))?;
-        SubagentTool::execute_stream(self, args, ctx)
+        self.run_task(args, ctx).await
     }
 }
 
@@ -164,19 +159,9 @@ struct TaskArgs {
     prompt: String,
 }
 
-// ── execute_stream (called by the manual Tool impl above) ─────────────────────
-
 impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
-    fn execute_stream(
-        &self,
-        args: TaskArgs,
-        _ctx: &ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
-        // Channel: the spawned task sends Progress events here, and the
-        // wrapping stream yields them to the parent agent's tool loop.
-        let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
-
-        // Clone everything the async task needs.
+    /// Drive the child until cleanup completes and attach its final usage.
+    async fn run_task(&self, args: TaskArgs, ctx: &ToolContext) -> Result<String, ToolError> {
         let llm = self.llm.clone();
         let config = self.config.clone();
         let subagent_tools = Arc::clone(&self.subagent_tools);
@@ -188,22 +173,13 @@ impl<C: LLMClient + Clone + 'static> SubagentTool<C> {
             policy: self.policy,
             description: args.description,
             prompt: args.prompt,
-            progress_tx,
+            context: ctx.clone(),
         };
-
-        // Spawn the sub-agent on the current tokio runtime.
-        // `execute_stream` is called from within the async agent loop,
-        // so `tokio::spawn` always has an active runtime context.
-        tokio::spawn(async move {
-            run_subagent(llm, config, subagent_tools, parent_memory, run).await;
-        });
-
-        // Return a ProgressStream backed by the channel receiver.
-        let stream = futures_util::stream::unfold(progress_rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        Ok(ProgressStream::new(Box::pin(stream))
-            .with_child(move || child_metrics.snapshot().child()))
+        let result = run_subagent(llm, config, subagent_tools, parent_memory, run).await;
+        if let Some(summary) = child_metrics.snapshot().child() {
+            ctx.record_child(summary);
+        }
+        result
     }
 }
 
@@ -221,8 +197,8 @@ struct SubagentRun {
     description: String,
     /// The task sent to the child as user input.
     prompt: String,
-    /// Reports activity and one terminal result to the parent tool.
-    progress_tx: mpsc::UnboundedSender<Progress>,
+    /// Parent invocation receiving previews while the child runs.
+    context: ToolContext,
 }
 
 /// Run a child with separate hooks, router and metrics. Forward progress,
@@ -233,14 +209,14 @@ async fn run_subagent<C: LLMClient + 'static>(
     subagent_tools: Arc<ToolRegistry>,
     parent_memory: SharedMemory,
     run: SubagentRun,
-) {
+) -> Result<String, ToolError> {
     let SubagentRun {
         policy,
         child_metrics,
         hooks,
         description,
         prompt,
-        progress_tx,
+        context,
     } = run;
 
     // 1. Build fresh, isolated memory (user prompt is pushed automatically
@@ -259,27 +235,20 @@ async fn run_subagent<C: LLMClient + 'static>(
         .metrics(child_metrics.clone())
         .build();
     // A failed assembly produces a terminal tool result without spawning a task.
-    let agent = match ctx {
-        Ok(context) => Agent::new(context),
-        Err(error) => {
-            if progress_tx
-                .send(Progress::Failed(format!("Sub-agent error: {error}")))
-                .is_err()
-            {
-                tracing::debug!("sub-agent progress receiver disconnected");
-            }
-            return;
-        }
-    };
+    let agent = Agent::new(
+        ctx.map_err(|error| ToolError::Observation(format!("Sub-agent error: {error}")))?,
+    );
 
     // 3. Channel for sub-agent events.
     let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
 
     // 4. Notify the parent: task started.
-    let _ = progress_tx.send(progress_line("Task", &description, ""));
+    context.progress(progress_line("Task", &description, ""));
 
     // 5. Spawn the agent loop in its own task.
-    let agent_handle = tokio::spawn(async move { agent.run_with_events(prompt, sub_tx).await });
+    // Dropping the parent future must not detach a running child.
+    let mut children = tokio::task::JoinSet::new();
+    children.spawn(async move { agent.run_with_events(prompt, sub_tx).await });
 
     // 6. Drive event forwarding, racing against timeout.
     let timeout = config
@@ -292,10 +261,12 @@ async fn run_subagent<C: LLMClient + 'static>(
         tokio::select! {
             event = sub_rx.recv() => {
                 match event {
-                    Some(evt) => forward_event_to_progress(evt, &progress_tx, &router),
+                    Some(evt) => forward_event_to_progress(evt, &context, &router),
                     None => {
                         // Channel closed — agent task finished or panicked.
-                        break agent_handle.await;
+                        break children.join_next().await.ok_or_else(|| {
+                            ToolError::Execution("Missing child task".into())
+                        })?;
                     }
                 }
             }
@@ -305,26 +276,18 @@ async fn run_subagent<C: LLMClient + 'static>(
                     tool_calls = child_metrics.snapshot().tool_calls,
                     "sub-agent timed out, aborting",
                 );
-                agent_handle.abort();
-                let _ = agent_handle.await;
-
-                let _ = progress_tx.send(Progress::Failed(format!(
-                    "Sub-agent timed out after {:.0}s",
-                    timeout.as_secs_f64()
+                children.shutdown().await;
+                return Err(ToolError::Observation(format!(
+                    "Sub-agent timed out after {:.0}s", timeout.as_secs_f64()
                 )));
-                return;
             }
         }
     };
 
     // The child has stopped updating metrics before the parent sees the terminal event.
     match result {
-        Ok(Ok(answer)) => {
-            let _ = progress_tx.send(Progress::Done(answer));
-        }
-        Ok(Err(e)) => {
-            let _ = progress_tx.send(Progress::Failed(format!("Sub-agent error: {e}")));
-        }
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(e)) => Err(ToolError::Observation(format!("Sub-agent error: {e}"))),
         Err(join_err) => {
             // The agent task panicked.
             let msg = if join_err.is_panic() {
@@ -333,7 +296,7 @@ async fn run_subagent<C: LLMClient + 'static>(
                 "Sub-agent task was cancelled"
             };
             tracing::error!("{msg}");
-            let _ = progress_tx.send(Progress::Failed(msg.into()));
+            Err(ToolError::Observation(msg.into()))
         }
     }
 }
@@ -387,20 +350,20 @@ fn build_subagent_memory(config: &SubagentConfig, parent_memory: &SharedMemory) 
 // ── Event forwarding ─────────────────────────────────────────────────────────
 
 /// Align short status labels and leave indentation to the parent display.
-fn progress_line(status: &str, subject: &str, detail: &str) -> Progress {
+fn progress_line(status: &str, subject: &str, detail: &str) -> String {
     let mut line = format!("{status:<8}  {subject}");
     if !detail.is_empty() {
         line.push_str("  ");
         line.push_str(detail);
     }
-    Progress::InProgress(line)
+    line
 }
 
 /// Forward tool activity while the parent is listening. The caller sends
 /// the final answer separately, so tokens and terminal events stay local.
 fn forward_event_to_progress(
     event: crate::engine::AgentEvent,
-    tx: &mpsc::UnboundedSender<Progress>,
+    context: &ToolContext,
     router: &crate::ResponseRouter,
 ) {
     use crate::engine::AgentEvent;
@@ -440,7 +403,7 @@ fn forward_event_to_progress(
             return;
         }
     };
-    let _ = tx.send(progress);
+    context.progress(progress);
 }
 
 /// Produce a one-line summary of a tool result for progress display.
@@ -473,9 +436,7 @@ mod tests {
             ("Failed", "missing", "Failed    read  missing"),
             ("Rejected", "denied", "Rejected  read  denied"),
         ] {
-            assert!(
-                matches!(progress_line(status, "read", detail), Progress::InProgress(line) if line == expected)
-            );
+            assert!(progress_line(status, "read", detail) == expected);
         }
     }
 
@@ -565,12 +526,10 @@ mod tests {
         fn parameter_schema(&self) -> serde_json::Value {
             serde_json::json!({})
         }
-        fn execute_stream(
-            &self,
-            _args: &str,
-            _ctx: &ToolContext,
-        ) -> Result<ProgressStream, ToolError> {
-            Ok(ProgressStream::done("ok".into()))
+    }
+    impl crate::BlockingTool for MockTool {
+        fn execute(&self, _args: &str, _ctx: &ToolContext) -> Result<String, ToolError> {
+            Ok("ok".into())
         }
     }
 
@@ -607,7 +566,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let router = Arc::new(crate::ResponseRouter::new());
         let (events, mut incoming) = mpsc::unbounded_channel();
-        let (progress, _receiver) = mpsc::unbounded_channel();
+
         let context = ToolContext::new(router.clone(), Some(events));
         let started = tokio::time::Instant::now();
         let (reply, forwarded) = tokio::join!(
@@ -619,7 +578,7 @@ mod tests {
             ),
             async {
                 let event = incoming.recv().await.ok_or("missing request")?;
-                forward_event_to_progress(event, &progress, &router);
+                forward_event_to_progress(event, &context, &router);
                 Ok::<_, &'static str>(())
             }
         );
@@ -906,7 +865,7 @@ mod tests {
             ("interrupted", "Sub-agent error", 3),
         ] {
             let child = Arc::new(RunMetrics::new());
-            let (progress_tx, mut rx) = mpsc::unbounded_channel();
+
             let run = SubagentRun {
                 child_metrics: child.clone(),
                 hooks: Vec::new(),
@@ -916,9 +875,9 @@ mod tests {
                 },
                 description: case.into(),
                 prompt: "go".into(),
-                progress_tx,
+                context: ToolContext::default(),
             };
-            run_subagent(
+            let result = run_subagent(
                 Script(case, AtomicUsize::new(0)),
                 SubagentConfig {
                     timeout_secs: Some(3),
@@ -929,22 +888,9 @@ mod tests {
                 run,
             )
             .await;
-            let mut answers = vec![];
-            while let Some(event) = rx.recv().await {
-                match event {
-                    Progress::InProgress(_) => continue,
-                    Progress::Done(answer) => {
-                        assert_eq!(case, "success");
-                        answers.push(answer);
-                    }
-                    Progress::Failed(error) => {
-                        assert_ne!(case, "success");
-                        answers.push(error);
-                    }
-                }
-            }
-            assert_eq!(answers.len(), 1, "{case}");
-            assert!(answers[0].starts_with(prefix), "{case}: {answers:?}");
+            assert_eq!(result.is_ok(), case == "success");
+            let answer = result.unwrap_or_else(|error| error.to_string());
+            assert!(answer.starts_with(prefix), "{case}: {answer}");
             let m = child.snapshot();
             assert_eq!((m.steps, m.llm_calls, m.attempts), (2, 2, 3), "{case}");
             // Both calls were requested, but only "read" has an execution body.

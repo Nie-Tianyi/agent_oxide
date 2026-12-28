@@ -98,10 +98,10 @@ Code:
 - EnvSanitizer: [`src/extensions/sandbox/env_sanitizer.rs`](../src/extensions/sandbox/env_sanitizer.rs)
 
 ```text
-ShellTool.execute_stream
+ShellTool.execute
   ├─ strict arg parse (fail closed on malformed JSON)
   ├─ second-pass ShellFilter.classify   ← check #13
-  └─ background thread → ShellRunner.run
+  └─ blocking pool → ShellRunner.run
        ├─ cmd /D /S /C <cmd> (AutoRun disabled) | sh -c <cmd> (own process group)
        ├─ env sanitize                  ← check #14
        ├─ Watchdog::spawn_tree          ← check #15 (timeout kill)
@@ -113,7 +113,7 @@ ShellTool.execute_stream
 
 ## Step 3: SandboxHook::on_tool_finish()
 
-Entering `execute_stream` consumes an operation, including argument errors
+Entering `execute` consumes an operation, including argument errors
 and panics. A later veto (`Rejected`) or an approved call that never starts
 (`Aborted`) refunds the operation and any shell slot. The audit log uses
 `hook_rejected` and `tool_aborted` respectively. A hook that rejects its own

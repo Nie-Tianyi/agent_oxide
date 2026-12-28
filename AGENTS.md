@@ -62,13 +62,13 @@ LLM generations, typed returns = structured output — down to the core
 ### Key patterns
 
 - **`LLMClient` trait** ([src/core/provider/client.rs](src/core/provider/client.rs)):
-  provider abstraction using Rust 2024 **native async fn in traits (RPITIT)**.
-  Reserve `async-trait` for dynamic hooks. `DeepSeekClient` is the reference provider.
-- **`Tool` trait** ([src/core/tools/tool.rs](src/core/tools/tool.rs)): sync and
-  object-safe. `execute_stream()` returns `ProgressStream` — short tools emit
-  a single `Progress::Done`; long-running tools emit `Progress::InProgress`
-  then `Done`. `#[tool]` derives the `Tool` impl and lazily generates JSON
-  Schema via `schemars`.
+  provider abstraction. `DeepSeekClient` is the reference provider.
+- **`Tool` trait** ([src/core/tools/tool.rs](src/core/tools/tool.rs)) supplies metadata.
+  Implement `BlockingTool` for synchronous work or `AsyncTool` for nonblocking
+  operations. Both return `Result<String, ToolError>` and use `ctx.progress()`
+  for previews. `#[tool]` defaults to blocking and accepts `mode = "async"`.
+  Use `#[agent_oxide::async_trait]` for handwritten `AsyncTool` implementations.
+  The registry stores `RegisteredTool`. The macro derives JSON Schema via `schemars`.
 - **`AgentHook`** ([src/core/engine/hooks.rs](src/core/engine/hooks.rs)): 12
   lifecycle callbacks, all default no-ops, run in registration order.
   Notifications use `on_<event>`. Tool approval uses `before_tool_call`.

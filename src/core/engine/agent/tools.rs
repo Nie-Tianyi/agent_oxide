@@ -5,9 +5,7 @@ use super::{Agent, AgentError, EventSender, ToolOutcome};
 use crate::ToolContext;
 use crate::events::{EventKind, MessageId, RecordedMessage, RunId, ToolExecution, ToolStatus};
 use crate::provider::{LLMClient, Message, ToolCall};
-use crate::tools::{Progress, ToolRegistry};
-use futures_util::StreamExt;
-use tokio::time::Instant;
+use crate::tools::{Tool, ToolRegistry};
 
 /// An approved call either stopped before startup or ran for a measured
 /// duration. Even an immediate error after startup consumes one operation.
@@ -18,7 +16,7 @@ enum ToolAttempt {
     Ran {
         /// Observation shared by hooks, the next model request and the UI.
         result: Result<String, String>,
-        /// Time since entering execute_stream, excluding queueing.
+        /// Time since entering the tool, excluding queueing.
         elapsed: std::time::Duration,
         /// Summary attached by a delegating tool, if any.
         child: Option<crate::events::ChildRun>,
@@ -476,69 +474,25 @@ fn unstarted_execution() -> ToolExecution {
     }
 }
 
-/// Keep startup off Tokio workers. Missing tools and cancelled queue entries
+/// Dispatch according to the registered execution mode. Missing tools and cancelled queue entries
 /// never enter execution, so only those paths can refund reservations.
 async fn execute_guarded(
     tools: &ToolRegistry,
     call: &ToolCall,
     context: &ToolContext,
 ) -> ToolAttempt {
-    use futures_util::FutureExt;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    let Some(tool) = tools.get(&call.function.name).cloned() else {
+    let Some(tool) = tools.get(&call.function.name) else {
         return ToolAttempt::Aborted(format!("Tool not found: {}", call.function.name));
     };
-    let arguments = call.function.arguments.clone();
-    let startup_context = context.clone();
-    let start = move || {
-        let entered = Instant::now();
-        let stream = catch_unwind(AssertUnwindSafe(|| {
-            tool.execute_stream(&arguments, &startup_context)
-        }));
-        (entered, stream)
-    };
-    let (entered, startup) = match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => match runtime.spawn_blocking(start).await {
-            Ok(attempt) => attempt,
-            Err(_) => return ToolAttempt::Aborted("Tool startup cancelled".into()),
+    // Close previews before result hooks run, including on cancellation.
+    let active = context.executing(call);
+    match tool.dispatch(&call.function.arguments, &active.0).await {
+        Err(error) => ToolAttempt::Aborted(error.to_string()),
+        Ok((entered, result)) => ToolAttempt::Ran {
+            result: result.map_err(|error| error.to_string()),
+            elapsed: entered.elapsed(),
+            child: active.0.take_child_summary(),
         },
-        // Standalone executors can drive synchronous tools directly.
-        Err(_) => start(),
-    };
-
-    // Both startup and polling panics are charged. The caller applies the
-    // tool's error filter before exposing any diagnostic to the model.
-    let mut child = None;
-    let drive = async {
-        let mut stream = startup
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            .map_err(|err| err.to_string())?;
-        // Stop at the first terminal event even if a sender outlives the tool.
-        let result = loop {
-            match stream.next().await {
-                Some(Progress::InProgress(msg)) => context.events.tool_progress(call, msg),
-                Some(Progress::Done(output)) => break Ok(output),
-                Some(Progress::Failed(message)) => break Err(message),
-                None => break Err("Tool stream ended without a terminal event".into()),
-            }
-        };
-        child = stream.child_summary();
-        result
-    };
-    let result = AssertUnwindSafe(drive)
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|payload| {
-            Err(format!(
-                "Tool task panicked: {}",
-                crate::engine::panic_message(&*payload)
-            ))
-        });
-    ToolAttempt::Ran {
-        result,
-        elapsed: entered.elapsed(),
-        child,
     }
 }
 
@@ -558,10 +512,10 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc;
 
-    /// Emit a scripted sequence, including malformed streams from third-party tools.
+    /// Exercise successful empty output and raw failure observations.
     struct ScriptedProgress {
-        /// Events in producer order, with optional updates after a terminal.
-        events: Vec<Progress>,
+        /// One terminal result per invocation.
+        result: Result<String, ToolError>,
     }
 
     impl crate::tools::Tool for ScriptedProgress {
@@ -574,34 +528,18 @@ mod tests {
         fn parameter_schema(&self) -> serde_json::Value {
             serde_json::json!({"type":"object"})
         }
-        fn execute_stream(
-            &self,
-            _: &str,
-            _: &ToolContext,
-        ) -> Result<crate::ProgressStream, ToolError> {
-            let updates = futures_util::stream::iter(self.events.clone());
-            Ok(crate::ProgressStream::new(Box::pin(updates)))
+    }
+    impl crate::BlockingTool for ScriptedProgress {
+        fn execute(&self, _: &str, ctx: &ToolContext) -> Result<String, ToolError> {
+            ctx.progress("working");
+            self.result.clone()
         }
     }
 
-    /// The first terminal wins. A missing terminal fails only the tool, so the
-    /// scripted second model response must still complete the run.
+    /// Previews precede a single observation shared by UI, memory and metrics.
     #[tokio::test]
-    async fn terminal_or_premature_close_controls_ui_memory_and_metrics()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let premature = "Tool stream ended without a terminal event";
-        let update = Progress::InProgress("working".into());
-        let failure = Progress::Failed("custom failure".into());
-        let empty = Progress::Done(String::new());
-        for (events, expected) in [
-            (vec![], Err(premature)),
-            (vec![update.clone()], Err(premature)),
-            (
-                vec![update, failure.clone(), empty.clone()],
-                Err("custom failure"),
-            ),
-            (vec![empty, failure], Ok("")),
-        ] {
+    async fn result_controls_ui_memory_and_metrics() -> Result<(), Box<dyn std::error::Error>> {
+        for expected in [Err("custom failure"), Ok("")] {
             let call = ToolCall {
                 index: 0,
                 id: "call".into(),
@@ -621,18 +559,31 @@ mod tests {
             let agent = Agent::builder(client, "model")
                 .streaming(false)
                 .metrics(metrics.clone())
-                .tool(ScriptedProgress { events })
+                .tool(ScriptedProgress {
+                    result: expected
+                        .map(String::from)
+                        .map_err(|e| ToolError::Observation(e.into())),
+                })
                 .build()?;
             let (sender, mut receiver) = mpsc::unbounded_channel();
             assert_eq!(agent.run_with_events("input", sender).await?, "done");
             let mut outcomes = Vec::new();
+            let mut previews = Vec::new();
             while let Ok(event) = receiver.try_recv() {
                 match event {
+                    AgentEvent::ToolProgress { id, name, message } => {
+                        assert!(outcomes.is_empty());
+                        previews.push((id, name, message));
+                    }
                     AgentEvent::ToolSuccessful { output, .. } => outcomes.push(Ok(output)),
                     AgentEvent::ToolFailure { error, .. } => outcomes.push(Err(error)),
                     _ => {}
                 }
             }
+            assert_eq!(
+                previews,
+                [("call".into(), "script".into(), "working".into())]
+            );
             assert_eq!(outcomes, [expected.map(String::from).map_err(String::from)]);
             assert_eq!(
                 metrics.snapshot().tool_errors,
@@ -660,12 +611,8 @@ mod tests {
 
     impl SensitiveLookup {
         /// Simulate a private upstream failure after startup.
-        fn execute_stream(
-            &self,
-            _: serde_json::Value,
-            _: &ToolContext,
-        ) -> Result<crate::ProgressStream, ToolError> {
-            Ok(crate::ProgressStream::failed("private detail".into()))
+        fn execute(&self, _: serde_json::Value, _: &ToolContext) -> Result<String, ToolError> {
+            Err(ToolError::Observation("private detail".into()))
         }
 
         /// Only the expected raw error can produce the public recovery hint.
@@ -695,7 +642,7 @@ mod tests {
 
     /// A failing redactor must never fall back to the original observation.
     #[tokio::test]
-    async fn filtered_stream_failure_reaches_hooks_ui_and_replay_without_private_details()
+    async fn filtered_tool_failure_reaches_hooks_ui_and_replay_without_private_details()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
             in_ram::InRAMStore,
@@ -953,23 +900,18 @@ mod tests {
             fn parameter_schema(&self) -> serde_json::Value {
                 serde_json::json!({"type":"object"})
             }
-            fn execute_stream(
-                &self,
-                _: &str,
-                _: &ToolContext,
-            ) -> Result<crate::ProgressStream, ToolError> {
+        }
+        #[crate::async_trait]
+        impl crate::AsyncTool for GatedTool {
+            async fn execute(&self, _: &str, _: &ToolContext) -> Result<String, ToolError> {
                 if self.starts.fetch_add(1, Ordering::SeqCst) >= 2 {
                     return Err(ToolError::Execution("extra tool dispatched".into()));
                 }
                 let entered = self.entered.clone();
                 let release = self.release.clone();
-                Ok(crate::ProgressStream::new(Box::pin(
-                    futures_util::stream::once(async move {
-                        entered.wait().await;
-                        release.wait().await;
-                        Progress::Done("finished".into())
-                    }),
-                )))
+                entered.wait().await;
+                release.wait().await;
+                Ok("finished".into())
             }
         }
 
@@ -1060,7 +1002,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn parallel_results_follow_completion_but_memory_keeps_request_order()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::tools::{ProgressStream, Tool};
+        use crate::tools::Tool;
         use crate::{
             in_ram::InRAMStore,
             persistence::{
@@ -1068,7 +1010,23 @@ mod tests {
                 load_trajectory,
             },
         };
+        /// The async branch waits for its blocking peer before completing.
         struct Batch(Arc<tokio::sync::Notify>);
+        /// Wake the slow call from the blocking pool under the same concurrency limit.
+        #[crate::tool(name = "fast", description = "Wake the first tool", args = serde_json::Value, mode = "blocking")]
+        struct Wake(Arc<tokio::sync::Notify>);
+        impl Wake {
+            /// Release the peer after publishing a progress preview.
+            fn execute(
+                &self,
+                _: serde_json::Value,
+                ctx: &ToolContext,
+            ) -> Result<String, ToolError> {
+                ctx.progress("ready");
+                self.0.notify_one();
+                Ok("second".into())
+            }
+        }
         impl Tool for Batch {
             /// Keep ordinary startup errors intact and redact this fixture's panic.
             fn filter_error(&self, error: String) -> String {
@@ -1087,45 +1045,37 @@ mod tests {
             fn parameter_schema(&self) -> serde_json::Value {
                 serde_json::json!({})
             }
-            fn execute_stream(
-                &self,
-                args: &str,
-                ctx: &ToolContext,
-            ) -> Result<ProgressStream, ToolError> {
+        }
+        #[crate::async_trait]
+        impl crate::AsyncTool for Batch {
+            async fn execute(&self, args: &str, ctx: &ToolContext) -> Result<String, ToolError> {
                 let arguments: serde_json::Value = serde_json::from_str(args).unwrap();
                 match arguments["case"].as_str().unwrap() {
                     "slow" => {
+                        ctx.progress("waiting");
                         let gate = self.0.clone();
                         // Move a clone into a separate task to exercise explicit propagation.
                         let context = ctx.clone();
-                        Ok(ProgressStream::new(Box::pin(futures_util::stream::once(
-                            async move {
-                                gate.notified().await;
-                                let worker = tokio::spawn(async move {
-                                    context
-                                        .request_intervention(
-                                            "execution".into(),
-                                            String::new(),
-                                            vec![],
-                                            Duration::ZERO,
-                                        )
-                                        .await
-                                });
-                                assert!(matches!(
-                                    worker.await,
-                                    Ok(Err(
-                                        crate::engine::intervention::InterventionError::Timeout
-                                    ))
-                                ));
-                                tokio::time::sleep(Duration::from_millis(80)).await;
-                                Progress::Done("first".into())
-                            },
-                        ))))
+
+                        gate.notified().await;
+                        let worker = tokio::spawn(async move {
+                            context
+                                .request_intervention(
+                                    "execution".into(),
+                                    String::new(),
+                                    vec![],
+                                    Duration::ZERO,
+                                )
+                                .await
+                        });
+                        assert!(matches!(
+                            worker.await,
+                            Ok(Err(crate::engine::intervention::InterventionError::Timeout))
+                        ));
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Ok("first".into())
                     }
-                    "fast" => {
-                        self.0.notify_one();
-                        Ok(ProgressStream::done("second".into()))
-                    }
+
                     "panic" => panic!("batch panic"),
                     "fail" => Err(ToolError::Execution("expected".into())),
                     _ => unreachable!(),
@@ -1187,7 +1137,12 @@ mod tests {
                 id: id.into(),
                 kind: ToolCallKind::Function,
                 function: ToolCallFunction {
-                    name: if id == "missing" { "absent" } else { "batch" }.into(),
+                    name: match id {
+                        "missing" => "absent",
+                        "fast" => "fast",
+                        _ => "batch",
+                    }
+                    .into(),
                     arguments: serde_json::json!({"case":id}).to_string(),
                 },
             })
@@ -1202,6 +1157,7 @@ mod tests {
         let session = Session::create(store.clone()).await.unwrap();
         let id = session.id();
         let metrics = Arc::new(crate::observability::RunMetrics::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
         let agent = Agent::builder(client, "model")
             .metrics(metrics.clone())
             .streaming(false)
@@ -1211,7 +1167,8 @@ mod tests {
                 ..Default::default()
             })
             .hook(Reject)
-            .tool(Batch(Default::default()))
+            .tool(Batch(gate.clone()))
+            .tool(Wake(gate))
             .build()
             .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1221,8 +1178,12 @@ mod tests {
             .unwrap();
         let mut terminal = Vec::new();
         let mut slow_prompts = Vec::new();
+        let mut previews = Vec::new();
         while let Ok(event) = rx.try_recv() {
             match event {
+                AgentEvent::ToolProgress { id, name, message } => {
+                    previews.push((id, name, message))
+                }
                 AgentEvent::InterventionRequired(request) if request.title != "policy" => {
                     slow_prompts.push(request.request_id);
                 }
@@ -1232,6 +1193,14 @@ mod tests {
                 _ => {}
             }
         }
+        previews.sort();
+        assert_eq!(
+            previews,
+            [
+                ("fast".into(), "fast".into(), "ready".into()),
+                ("slow".into(), "batch".into(), "waiting".into())
+            ]
+        );
         // The fast tool unblocks the slow one. Results are displayed as
         // available while provider messages always follow request order.
         assert_eq!(terminal[0].0, "reject");

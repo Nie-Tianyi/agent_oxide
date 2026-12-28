@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::tools::ToolRegistry;
 
 /// Build a subagent-safe tool registry by selecting a subset of tools
@@ -15,7 +13,7 @@ pub(crate) fn filter_tools(source: &ToolRegistry, allowed: &[&str]) -> ToolRegis
     let mut registry = ToolRegistry::new();
     for name in allowed {
         if let Some(tool) = source.get(name) {
-            registry.register(Arc::clone(tool));
+            registry.register(tool.clone());
         }
     }
     registry
@@ -24,7 +22,7 @@ pub(crate) fn filter_tools(source: &ToolRegistry, allowed: &[&str]) -> ToolRegis
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{ProgressStream, Tool, ToolError};
+    use crate::tools::{Tool, ToolError};
     use serde_json::Value;
     use std::sync::Arc;
 
@@ -42,12 +40,10 @@ mod tests {
         fn parameter_schema(&self) -> Value {
             serde_json::json!({})
         }
-        fn execute_stream(
-            &self,
-            _args: &str,
-            _ctx: &crate::ToolContext,
-        ) -> Result<ProgressStream, ToolError> {
-            Ok(ProgressStream::done("ok".into()))
+    }
+    impl crate::BlockingTool for MockTool {
+        fn execute(&self, _args: &str, _ctx: &crate::ToolContext) -> Result<String, ToolError> {
+            Ok("ok".into())
         }
     }
 

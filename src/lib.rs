@@ -100,10 +100,11 @@ pub use memory::{Memory, MemoryEditor, PendingHints, SharedMemory};
 /// Tool abstraction — `Tool` trait, `ToolRegistry`, and JSON Schema generation.
 pub use core::tools;
 pub use tools::{
-    Progress, ProgressStream, Tool, ToolContext, ToolError, ToolRegistry, tool_to_def,
+    Async, AsyncTool, Blocking, BlockingTool, IntoRegisteredTool, RegisteredTool, Tool,
+    ToolContext, ToolError, ToolRegistry, tool_to_def,
 };
 
-/// Attribute for implementing asynchronous lifecycle methods on [AgentHook].
+/// Attribute for implementing [AsyncTool] and asynchronous [AgentHook] callbacks.
 pub use async_trait::async_trait;
 
 /// Agent engine — ReAct loop, `AgentHook` lifecycle, `AgentEvent` streaming.
@@ -153,10 +154,11 @@ pub mod prelude {
     #[cfg(feature = "persistence-sqlite")]
     pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
-        Agent, AgentBuilder, AgentHandle, AgentHook, ContentBlock, DeepSeekClient, HookContext,
-        Image, ImageDetail, LLMClient, Memory, Message, MessageContent, ReasoningEffort, Role,
-        SharedMemory, Tool, ToolContext, ToolOutcome, ToolRegistry, UserCommand, UserCommandError,
-        UserCommandSender, agent_impl, agent_kit, compact, deepseek, engine, events, in_ram, jsonl,
-        memory, observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
+        Agent, AgentBuilder, AgentHandle, AgentHook, AsyncTool, BlockingTool, ContentBlock,
+        DeepSeekClient, HookContext, Image, ImageDetail, IntoRegisteredTool, LLMClient, Memory,
+        Message, MessageContent, ReasoningEffort, RegisteredTool, Role, SharedMemory, Tool,
+        ToolContext, ToolOutcome, ToolRegistry, UserCommand, UserCommandError, UserCommandSender,
+        agent_impl, agent_kit, compact, deepseek, engine, events, in_ram, jsonl, memory,
+        observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
     };
 }

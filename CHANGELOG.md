@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `BlockingTool` and `AsyncTool` share registration, per-call progress via
+  `ToolContext::progress` and a single result. Use `#[tool(..., mode = "async")]`
+  for asynchronous execution. The default is blocking. Handwritten
+  `AsyncTool` implementations use `#[agent_oxide::async_trait]` and support
+  direct registration of `Arc<dyn AsyncTool>`.
+
 - DeepSeek Chat Completions accepts ordered text and image blocks from local
   bytes, data URLs, HTTP(S) URLs and existing file IDs. Direct and managed
   agents can retain images across turns and session replay.
@@ -69,6 +75,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and capture limits fail before process creation.
 
 ### Removed
+
+- Breaking change for tool authors. Replaced `Tool::execute_stream`, `Progress`
+  and `ProgressStream` with typed execution traits and `ToolRegistry::execute`.
+  See the [migration guide](docs/runtime.md#tool-trait).
 
 - Removed `AgentBuilder::memory`, `agent_kit::BuildConfig::memory` and the
   `BuildConfig.memory` field. Pass a seeded or reopened session via `.session()`

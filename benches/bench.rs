@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use agent_oxide::{
-    Agent, Memory, ProgressStream, SharedMemory, Tool, ToolError, ToolRegistry,
+    Agent, Memory, SharedMemory, Tool, ToolError, ToolRegistry,
     provider::{
         Choice, ChoiceMessage, ChunkChoice, CompletionRequest, CompletionResponse, Delta,
         FinishReason, LLMClient, Message, ProviderError, Role, StreamChunk, ToolCall,
@@ -37,13 +37,10 @@ impl Tool for MockTool {
     fn parameter_schema(&self) -> serde_json::Value {
         serde_json::json!({ "type": "object", "properties": {} })
     }
-
-    fn execute_stream(
-        &self,
-        _args: &str,
-        _ctx: &agent_oxide::ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
-        Ok(ProgressStream::done("mock output".to_string()))
+}
+impl agent_oxide::BlockingTool for MockTool {
+    fn execute(&self, _args: &str, _ctx: &agent_oxide::ToolContext) -> Result<String, ToolError> {
+        Ok("mock output".to_string())
     }
 }
 

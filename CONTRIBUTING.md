@@ -44,9 +44,9 @@ and coverage on every push/PR — make sure these pass locally first.
 
 ## Code conventions
 
-- **Rust 2024 edition** with native async traits and explicit `Send` bounds
-  on provider futures. Use `#[agent_oxide::async_trait]` for `AgentHook`
-  implementations that override asynchronous callbacks.
+- **Rust 2024 edition**. Use `#[agent_oxide::async_trait]` for handwritten
+  `AsyncTool` implementations and `AgentHook` implementations that override
+  asynchronous callbacks.
 - **Inline tests** — tests live in `#[cfg(test)] mod tests { ... }`
   co-located with the source. No separate `tests/` directories.
 - **No `unsafe`** — the umbrella crate is `#![deny(unsafe_code)]`; keep

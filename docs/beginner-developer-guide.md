@@ -181,14 +181,14 @@ An agent without tools is just a chatbot.  **Tools are what make agents powerful
 
 A tool is a Rust struct that implements the `Tool` trait.  The `#[tool]` macro
 generates that implementation for you — you just define the struct, its
-arguments, and the `execute_stream` method.
+arguments, and the `execute` method.
 
 ### The `#[tool]` Macro in 30 Seconds
 
 ```rust
 use schemars::JsonSchema;
 use serde::Deserialize;
-use agent_oxide::tools::{tool, ProgressStream, ToolError};
+use agent_oxide::tools::{tool, ToolError};
 
 // 1. Define your argument struct
 #[derive(JsonSchema, Deserialize)]
@@ -208,9 +208,9 @@ struct MyTool;
 
 // 3. Implement the logic
 impl MyTool {
-    fn execute_stream(&self, args: MyArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
+    fn execute(&self, args: MyArgs, _ctx: &agent_oxide::ToolContext) -> Result<String, ToolError> {
         let result = format!("x + y = {}", args.x + args.y);
-        Ok(ProgressStream::done(result))
+        Ok(result)
     }
 }
 ```
@@ -218,7 +218,7 @@ impl MyTool {
 That's it!  Three parts:
 1. **Args struct** — what the LLM passes to your tool (uses Serde to deserialize JSON)
 2. **`#[tool(...)]`** — declares the tool's name, description, and argument type
-3. **`execute_stream()`** — your logic, returns `ProgressStream::done(output)` for simple tools
+3. **`execute()`** — return `Ok(output)` or `Err(ToolError)` and use `ctx.progress()` for updates
 
 ### Our First Tool: Calculator
 
@@ -230,7 +230,7 @@ use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::Agent;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use agent_oxide::tools::{tool, ProgressStream, ToolError};
+use agent_oxide::tools::{tool, ToolError};
 
 // ── Calculator Tool ──────────────────────────────────────────────────────────
 
@@ -251,11 +251,11 @@ struct CalculatorArgs {
 struct CalculatorTool;
 
 impl CalculatorTool {
-    fn execute_stream(&self, args: CalculatorArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
+    fn execute(&self, args: CalculatorArgs, _ctx: &agent_oxide::ToolContext) -> Result<String, ToolError> {
         // This is a simplified evaluator.  In production you'd use a proper
         // expression parser, but this demonstrates the pattern.
         let result = simple_eval(&args.expression)?;
-        Ok(ProgressStream::done(result))
+        Ok(result)
     }
 }
 
@@ -302,7 +302,7 @@ LLM responds: "I'll use the calculator tool."
   │  tool_calls: [{ name: "calculator", arguments: {"expression": "15 * 7 + 3"} }]
   │
   ▼
-Agent executes CalculatorTool::execute_stream()
+Agent executes CalculatorTool::execute()
   │  returns: "Expression received: 15 * 7 + 3"
   │
   ▼
@@ -343,7 +343,7 @@ You don't need to memorize this — bookmark it for reference.
 │ tools         │ │ hooks        │ │ engine          │
 │ Tool trait    │ │ MicroCompact │ │ Agent           │
 │ ToolRegistry  │ │ MacroCompact │ │ AgentHook trait │
-│ ProgressStream│ │              │ │ AgentEvent      │
+│ ToolContext   │ │              │ │ AgentEvent      │
 │ WorkspaceFs   │ │              │ │ AgentBuilder    │
 └───────┬───────┘ └──────────────┘ └────────┬────────┘
         │                                    │
@@ -419,7 +419,7 @@ sandboxed file system that keeps the agent inside the workspace root.
 ### WorkspaceFs Basics
 
 ```rust
-use agent_oxide::tools::WorkspaceFs;
+use agent_oxide::sandbox::WorkspaceFs;
 
 let fs = WorkspaceFs::new("/path/to/workspace").unwrap();
 
@@ -445,7 +445,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use agent_oxide::tools::{tool, ProgressStream, ToolError, WorkspaceFs};
+use agent_oxide::tools::{tool, ToolError};
+use agent_oxide::sandbox::WorkspaceFs;
 
 // ── ReadTool ─────────────────────────────────────────────────────────────────
 
@@ -473,12 +474,12 @@ impl ReadTool {
         }
     }
 
-    fn execute_stream(&self, args: ReadArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
+    fn execute(&self, args: ReadArgs, _ctx: &agent_oxide::ToolContext) -> Result<String, ToolError> {
         let content = self
             .fs
             .read_to_string(&args.file_path)
             .map_err(|e| ToolError::Fs(e.to_string()))?;
-        Ok(ProgressStream::done(content))
+        Ok(content)
     }
 }
 ```
@@ -653,7 +654,7 @@ Agent:
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fs;
-use agent_oxide::tools::{tool, ProgressStream, ToolError};
+use agent_oxide::tools::{tool, ToolError};
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -685,7 +686,7 @@ impl TodoTool {
         Self { todo_path }
     }
 
-    fn execute_stream(&self, args: TodoArgs, _ctx: &agent_oxide::ToolContext) -> Result<ProgressStream, ToolError> {
+    fn execute(&self, args: TodoArgs, _ctx: &agent_oxide::ToolContext) -> Result<String, ToolError> {
         match args.action.as_str() {
             "add" => {
                 let item = args.item.ok_or_else(|| {
@@ -696,15 +697,15 @@ impl TodoTool {
                 content.push_str(&format!("- [ ] {}\n", item));
                 fs::write(&self.todo_path, &content)
                     .map_err(|e| ToolError::Fs(e.to_string()))?;
-                Ok(ProgressStream::done(format!("Added: {}", item)))
+                Ok(format!("Added: {}", item))
             }
             "list" => {
                 let content = fs::read_to_string(&self.todo_path)
                     .map_err(|e| ToolError::Fs(e.to_string()))?;
                 if content.trim().is_empty() {
-                    Ok(ProgressStream::done("Todo list is empty.".into()))
+                    Ok("Todo list is empty.".into())
                 } else {
-                    Ok(ProgressStream::done(content))
+                    Ok(content)
                 }
             }
             "remove" => {
@@ -720,7 +721,7 @@ impl TodoTool {
                     .join("\n");
                 fs::write(&self.todo_path, &filtered)
                     .map_err(|e| ToolError::Fs(e.to_string()))?;
-                Ok(ProgressStream::done(format!("Removed: {}", item)))
+                Ok(format!("Removed: {}", item))
             }
             _ => Err(ToolError::InvalidArgs(format!(
                 "Unknown action '{}'. Use add, list, or remove.",

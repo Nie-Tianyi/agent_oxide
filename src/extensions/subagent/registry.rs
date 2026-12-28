@@ -176,7 +176,7 @@ mod tests {
     use crate::engine::Agent;
 
     use crate::provider::{CompletionRequest, CompletionResponse, LLMClient};
-    use crate::tools::{ProgressStream, Tool, ToolError};
+    use crate::tools::{Tool, ToolError};
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
 
@@ -209,12 +209,10 @@ mod tests {
         fn parameter_schema(&self) -> Value {
             serde_json::json!({})
         }
-        fn execute_stream(
-            &self,
-            _args: &str,
-            _ctx: &crate::ToolContext,
-        ) -> Result<ProgressStream, ToolError> {
-            Ok(ProgressStream::done("ok".into()))
+    }
+    impl crate::BlockingTool for MockTool {
+        fn execute(&self, _args: &str, _ctx: &crate::ToolContext) -> Result<String, ToolError> {
+            Ok("ok".into())
         }
     }
 

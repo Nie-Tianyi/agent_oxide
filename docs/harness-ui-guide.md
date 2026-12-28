@@ -306,7 +306,7 @@ its index directly. `InterventionOption::TextInput` also requests free-form
 text for `custom_text`. Punctuation in a label has no effect.
 
 ```rust,ignore
-// In an async approval hook or a tool's async progress stream
+// In an async approval hook or an async tool's execute method
 let reply = ctx.request_intervention(
     "Continue?".into(), String::new(), vec!["Yes".into(), "No".into(), agent_oxide::InterventionOption::TextInput("Explain".into())],
     std::time::Duration::from_secs(60),

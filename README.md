@@ -75,6 +75,8 @@ Your application owns the UI and orchestration. Agent Oxide connects an
 DeepSeek is included. Implement `LLMClient` to use another provider.
 
 When a model requests tools, hooks can approve or reject each call.
+Use [`BlockingTool` or `AsyncTool`](docs/runtime.md#tool-trait) for execution.
+Both report previews with `ctx.progress()` and return one result.
 Independent calls can run concurrently. The UI receives results as they
 finish, while the next model request preserves the original call order.
 

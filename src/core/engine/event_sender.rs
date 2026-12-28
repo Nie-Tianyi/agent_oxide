@@ -99,10 +99,10 @@ impl EventSender {
     }
 
     /// Forward a tool's intermediate output.
-    pub(super) fn tool_progress(&self, call: &ToolCall, message: String) {
+    pub(super) fn tool_progress(&self, id: &str, name: &str, message: String) {
         self.preview(|| AgentEvent::ToolProgress {
-            id: call.id.clone(),
-            name: call.function.name.clone(),
+            id: id.to_owned(),
+            name: name.to_owned(),
             message,
         });
     }

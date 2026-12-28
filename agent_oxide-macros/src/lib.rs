@@ -57,7 +57,11 @@ pub fn agent_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     agent_impl::expand(attr, item)
 }
 
-/// Attribute macro that generates a `Tool` trait implementation (see crate docs).
+/// Generate tool metadata and a typed execution adapter for a struct.
+///
+/// The default mode calls a blocking `fn execute`. Use `mode = "async"` for
+/// `async fn execute`. Both receive parsed arguments and a borrowed ToolContext
+/// and return `Result<String, ToolError>`.
 ///
 /// On a tool struct, `error_filter = redact` calls a function taking and returning
 /// `String`. Use `error_filter = self.redact` for an inherent method with an

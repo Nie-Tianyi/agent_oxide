@@ -9,6 +9,9 @@ use thiserror::Error;
 /// See [`Tool::filter_error`](crate::tools::Tool::filter_error).
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum ToolError {
+    /// A complete failure observation, including any safe partial output.
+    #[error("{0}")]
+    Observation(String),
     /// Tool runtime error (division by zero, invalid expression, etc.).
     #[error("tool execution error: {0}")]
     Execution(String),

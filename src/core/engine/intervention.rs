@@ -36,10 +36,36 @@ impl Drop for PendingReply<'_> {
     }
 }
 
+/// Per-call routing and child accounting, without retaining the argument payload.
+struct ActiveInvocation {
+    /// Correlates previews with an invocation, including repeated calls.
+    id: String,
+    /// Name shown in the UI.
+    name: String,
+    /// Bounded usage collected after the single child worker has stopped.
+    child: Option<crate::events::ChildRun>,
+}
+
+/// Close progress on return, panic or cancellation of the dispatch future.
+pub(super) struct ActiveCall(
+    /// Context passed to the selected executor.
+    pub(super) ToolContext,
+);
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0.invocation {
+            *state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+}
+
 /// One invocation's UI connection and intervention history.
 ///
-/// Clone this handle into a stream or worker and finish that work before the
-/// stream ends. The engine collects the history once at the terminal result.
+/// Clone this handle into a worker and finish that work before the
+/// call returns. The engine collects the history once at the terminal result.
 /// Use a fresh default context for each standalone call without a UI.
 #[derive(Clone, Default)]
 pub struct ToolContext {
@@ -47,6 +73,8 @@ pub struct ToolContext {
     router: Arc<ResponseRouter>,
     /// Absent for runs without a UI.
     pub(super) events: EventSender,
+    /// Execution and its clones share a single scope, closed before result delivery.
+    invocation: Option<Arc<Mutex<Option<ActiveInvocation>>>>,
     /// Only clones of this invocation share the log. Never lock while waiting.
     interventions: Arc<Mutex<Vec<Intervention>>>,
 }
@@ -65,8 +93,61 @@ impl ToolContext {
         Self {
             router,
             events,
+            invocation: None,
             interventions: Arc::default(),
         }
+    }
+
+    /// Report a best-effort preview without blocking on UI delivery.
+    /// Calls outside active execution or without a UI safely produce no events.
+    pub fn progress(&self, message: impl Into<String>) {
+        // Convert before locking. Serialize the short send with scope closure.
+        let message = message.into();
+        if let Some(state) = &self.invocation
+            && let Some(call) = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            self.events.tool_progress(&call.id, &call.name, message);
+        }
+    }
+
+    /// Share the approval history, but give execution its own progress lifetime.
+    pub(super) fn executing(&self, call: &crate::provider::ToolCall) -> ActiveCall {
+        ActiveCall(Self {
+            invocation: Some(Arc::new(Mutex::new(Some(ActiveInvocation {
+                id: call.id.clone(),
+                name: call.function.name.clone(),
+                child: None,
+            })))),
+            ..self.clone()
+        })
+    }
+
+    /// Attach this invocation's sole child summary after its worker stops.
+    pub(crate) fn record_child(&self, child: crate::events::ChildRun) {
+        // Standalone calls have no parent ledger. A retained context cannot
+        // attach a summary after the agent has closed its invocation.
+        if let Some(state) = &self.invocation
+            && let Some(call) = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+        {
+            call.child = Some(child);
+        }
+    }
+
+    /// Move child accounting to the parent result exactly once.
+    pub(crate) fn take_child_summary(&self) -> Option<crate::events::ChildRun> {
+        self.invocation
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()?
+            .child
+            .take()
     }
 
     /// Ask the UI and record the outcome, including timeouts and disconnects.
@@ -188,6 +269,40 @@ pub async fn request_intervention(
 mod tests {
     use super::InterventionResponse;
     use super::*;
+
+    /// Retained handles cannot send late previews or consume another call's budget.
+    #[test]
+    fn progress_is_scoped_to_active_calls_and_the_shared_budget() {
+        use crate::provider::{ToolCall, ToolCallFunction, ToolCallKind};
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let events = EventSender::new(Some(sender)).for_run(Some(2));
+        let ctx = ToolContext::for_run(Arc::default(), events);
+        let call = |id: &str| ToolCall {
+            index: 0,
+            id: id.into(),
+            kind: ToolCallKind::Function,
+            function: ToolCallFunction {
+                name: "echo".into(),
+                arguments: "{}".into(),
+            },
+        };
+        ctx.progress("outside");
+        let first = ctx.executing(&call("a"));
+        let second = ctx.executing(&call("b"));
+        let retained = first.0.clone();
+        retained.progress("first");
+        drop(first);
+        retained.progress("late");
+        second.0.progress("second");
+        second.0.progress("over budget");
+        for (expected_id, expected_text) in [("a", "first"), ("b", "second")] {
+            assert!(
+                matches!(receiver.try_recv(), Ok(AgentEvent::ToolProgress { id, name, message })
+                if id == expected_id && name == "echo" && message == expected_text)
+            );
+        }
+        assert!(receiver.try_recv().is_err());
+    }
 
     fn make_router() -> Arc<ResponseRouter> {
         Arc::new(ResponseRouter::new())

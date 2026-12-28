@@ -66,7 +66,7 @@ derive features.
 
 ```rust
 use agent_oxide::prelude::*;
-use agent_oxide::tools::{Progress, ProgressStream, ToolError};
+use agent_oxide::tools::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -81,8 +81,9 @@ struct EchoArgs {
 pub struct EchoTool;
 
 impl EchoTool {
-    fn execute_stream(&self, args: EchoArgs, _ctx: &ToolContext) -> Result<ProgressStream, ToolError> {
-        Ok(ProgressStream::done(args.text))
+    fn execute(&self, args: EchoArgs, ctx: &ToolContext) -> Result<String, ToolError> {
+        ctx.progress("Echoing input");
+        Ok(args.text)
     }
 }
 ```
@@ -93,11 +94,35 @@ impl EchoTool {
 
 ## `Tool` trait
 
-The synchronous, object-safe `execute_stream()` returns `Err(ToolError)` if
-the tool cannot start. Once started, emit zero or more `Progress::InProgress`
-updates and finish cleanup before sending exactly one `Progress::Done(String)`
-or `Progress::Failed(String)`. The engine stops at the first terminal event.
-Closing early fails the call. Empty success output is valid. Failure text
+Implement `Tool` for metadata and choose one execution trait. The struct
+macro generates both implementations and validates typed arguments.
+For a handwritten `impl AsyncTool`, add `#[agent_oxide::async_trait]`
+above the impl block. You can store these tools as `Arc<dyn AsyncTool>`.
+
+| Mode | Macro attribute | Method | Scheduling |
+|---|---|---|---|
+| `BlockingTool` | `mode = "blocking"` or omit | `fn execute` | Tokio blocking pool, inline outside Tokio |
+| `AsyncTool` | `mode = "async"` | `async fn execute` | Polled on the caller's executor |
+
+### Migrating an existing tool
+
+1. Rename the typed method to `execute`. Keep its arguments and return
+   `Result<String, ToolError>`. Handwritten implementations take `args: &str`
+   and `ctx: &ToolContext` on the chosen execution trait.
+2. Replace intermediate updates with `ctx.progress(message)`. Consume any
+   upstream stream in the async method. Complete cleanup before returning
+   `Ok(output)` or `Err(error)`. Use `ToolError::Observation(text)` for a
+   complete failure message that needs no prefix.
+3. Keep `.tool(tool)` or `registry.register(Arc::new(tool))`. For a type with
+   both implementations specify `.tool::<agent_oxide::Async, _>(tool)` or
+   `registry.register::<agent_oxide::Blocking, _>(Arc::new(tool))`.
+   Bulk registration accepts `RegisteredTool` values. Import `Tool` for
+   metadata methods on values returned by the registry.
+4. Direct callers await `registry.execute(name, args, &ctx)`. An unknown tool
+   returns `None`. Direct calls bypass approval, filtering and recording.
+   Only agent execution binds call IDs for progress previews.
+
+Empty success output is valid. Failure text
 reaches the model, UI and configured recorders, so omit sensitive details.
 Shell reports normal exit codes (including nonzero codes) as observations.
 Timeouts, signal termination and runner errors fail the call.
@@ -122,21 +147,17 @@ struct BillingTool;
 ```
 
 The engine applies the tool's filter once per execution failure before
-delivery. It covers `ToolError`, `Progress::Failed` and caught tool panics.
+delivery. It covers `ToolError` and caught tool panics.
 A filter panic produces a fixed message. The policy follows the tool when
 another agent reuses it. Protect arguments, approval messages, progress,
 successful outputs and local panic logs separately. Direct registry calls
 bypass the engine's filtering step.
 
-Each call has its own `ToolContext`. The engine passes the same context to
-`AgentHook::before_tool_call` and `Tool::execute_stream`. Use
-`ctx.request_intervention(title, description, options, timeout).await` in
-the approval hook or clone the context into an async progress stream.
-The tool result records the request ID, elapsed time and outcome.
-Under Tokio the engine runs synchronous tool startup on the blocking pool.
-Keep stream polling nonblocking and finish all work before the terminal event.
-For direct calls without a UI, pass a fresh `&ToolContext::default()` as
-the last argument to `ToolRegistry::execute_stream`.
+Each call has its own `ToolContext`. The approval hook and tool share a
+reply router and intervention history. Await `ctx.request_intervention(...)`
+in an async hook or async tool. Progress shares the run's preview budget
+and closes when execution ends. Dropping a future stops polling. A blocking
+operation already running can continue, so keep resource limits in the tool.
 
 ## Lifecycle hooks
 
@@ -169,7 +190,7 @@ the run future can prevent cleanup, so use cooperative cancellation.
 | Outcome | Meaning | Sandbox quota |
 | --- | --- | --- |
 | `Success(output)` | The tool returned a successful observation | Charge |
-| `Failed(error)` | The tool entered `execute_stream` and failed or panicked | Charge |
+| `Failed(error)` | The tool entered `execute` and failed or panicked | Charge |
 | `Rejected(reason)` | A later hook denied approval | Refund |
 | `Aborted(reason)` | The approved call never entered the tool | Refund |
 

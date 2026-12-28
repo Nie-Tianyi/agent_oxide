@@ -14,6 +14,7 @@
 //! ```
 //! (requires `DEEPSEEK_API`; blueprint checks run without it)
 
+use agent_oxide::Tool;
 use std::collections::HashMap;
 
 use agent_oxide::DeepSeekClient;

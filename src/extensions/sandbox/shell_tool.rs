@@ -27,12 +27,10 @@
 //! ```
 
 use std::path::PathBuf;
-use std::thread;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
-use crate::tools::{Progress, ProgressStream, Tool, ToolError};
+use crate::tools::{BlockingTool, Tool, ToolError};
 
 use super::config::SandboxConfig;
 use super::shell_filter::{CommandVerdict, ShellFilter};
@@ -164,12 +162,10 @@ impl Tool for ShellTool {
             "required": ["command"]
         })
     }
+}
 
-    fn execute_stream(
-        &self,
-        args: &str,
-        _ctx: &crate::ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
+impl BlockingTool for ShellTool {
+    fn execute(&self, args: &str, ctx: &crate::ToolContext) -> Result<String, ToolError> {
         let (command, timeout_secs) = parse_command_strict(args)?;
 
         // ── Second-pass classification (sandbox check #13). ──
@@ -189,48 +185,22 @@ impl Tool for ShellTool {
             _ => {}
         }
 
-        // ── Run on a background thread, stream progress over a channel ──
-        // (same pattern as SubagentTool).  The tokio worker driving the
-        // tool loop stays free, and InProgress events reach the TUI live.
-        //
-        // If the stream is dropped (cancellation), the thread keeps
-        // running until the command finishes or the watchdog kills it —
-        // bounded by the sandbox timeout.
-        let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
-        let runner = self.runner.clone();
-        let command_for_thread = command.clone();
-        thread::spawn(move || {
-            let _ = progress_tx.send(Progress::InProgress(format!(
-                "running: {command_for_thread}"
-            )));
-            match runner.run(&command_for_thread, timeout_secs) {
-                Ok(output) => {
-                    if output.timed_out {
-                        let _ = progress_tx.send(Progress::InProgress(
-                            "timed out — killed by watchdog".into(),
-                        ));
-                    }
-                    // Normal exit codes are command observations, including nonzero
-                    // codes. Preserve partial output when execution was interrupted.
-                    let observation = render_output(&output);
-                    let terminal = if output.timed_out || output.exit_code.is_none() {
-                        Progress::Failed(observation)
-                    } else {
-                        Progress::Done(observation)
-                    };
-                    let _ = progress_tx.send(terminal);
-                }
-                Err(e) => {
-                    let _ =
-                        progress_tx.send(Progress::Failed(format!("shell execution failed: {e}")));
-                }
-            }
-        });
-
-        let stream = futures_util::stream::unfold(progress_rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        Ok(ProgressStream::new(Box::pin(stream)))
+        // The engine already runs this operation on the blocking pool.
+        ctx.progress(format!("running: {command}"));
+        let output = self
+            .runner
+            .run(&command, timeout_secs)
+            .map_err(|e| ToolError::Observation(format!("shell execution failed: {e}")))?;
+        if output.timed_out {
+            ctx.progress("timed out — killed by watchdog");
+        }
+        // Preserve partial output on interruption and ordinary nonzero exits.
+        let observation = render_output(&output);
+        if output.timed_out || output.exit_code.is_none() {
+            Err(ToolError::Observation(observation))
+        } else {
+            Ok(observation)
+        }
     }
 }
 
@@ -239,7 +209,6 @@ impl Tool for ShellTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::StreamExt;
 
     /// Test config with tight limits so timeout tests run fast.
     fn test_config() -> SandboxConfig {
@@ -257,20 +226,6 @@ mod tests {
         ShellTool::new(runner, filter, mode)
     }
 
-    /// Drive a ProgressStream to its final `Done` event, skipping
-    /// InProgress updates (which `poll_done` would reject).
-    fn drive_to_done(stream: &mut ProgressStream) -> String {
-        futures_executor::block_on(async {
-            let mut last = None;
-            while let Some(ev) = stream.next().await {
-                if let Progress::Done(output) = ev {
-                    last = Some(output);
-                }
-            }
-            last.expect("stream must end with Progress::Done")
-        })
-    }
-
     #[test]
     fn schema_requires_command_and_offers_timeout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -285,15 +240,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
         assert!(matches!(
-            tool.execute_stream("not json", &crate::ToolContext::default()),
+            tool.execute("not json", &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
         assert!(matches!(
-            tool.execute_stream(r#"{"other": 1}"#, &crate::ToolContext::default()),
+            tool.execute(r#"{"other": 1}"#, &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
         assert!(matches!(
-            tool.execute_stream(r#"{"command": "   "}"#, &crate::ToolContext::default()),
+            tool.execute(r#"{"command": "   "}"#, &crate::ToolContext::default()),
             Err(ToolError::InvalidArgs(_))
         ));
     }
@@ -305,7 +260,7 @@ mod tests {
         // The default deny patterns block `rm -rf /` — the second-pass
         // check (sandbox check #13) must catch it even without a hook.
         let err = tool
-            .execute_stream(r#"{"command": "rm -rf /"}"#, &crate::ToolContext::default())
+            .execute(r#"{"command": "rm -rf /"}"#, &crate::ToolContext::default())
             .unwrap_err();
         assert!(matches!(err, ToolError::Execution(_)), "got: {err:?}");
     }
@@ -316,7 +271,7 @@ mod tests {
         let tool = make_tool(&tmp, ToolApprovalMode::DenyUnapproved);
         // `curl` is not in the auto-approve list → RequiresApproval.
         let err = tool
-            .execute_stream(
+            .execute(
                 r#"{"command": "curl example.com"}"#,
                 &crate::ToolContext::default(),
             )
@@ -330,13 +285,13 @@ mod tests {
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
         // A nonexistent binary is RequiresApproval but harmless to run —
         // BlockOnly lets it through to the runner.
-        let mut stream = tool
-            .execute_stream(
+        let done = tool
+            .execute(
                 r#"{"command": "definitely_not_a_real_cmd_xyz"}"#,
                 &crate::ToolContext::default(),
             )
             .unwrap();
-        let done = drive_to_done(&mut stream);
+
         assert!(
             done.contains("exit code"),
             "observation must carry the exit code: {done}"
@@ -347,13 +302,13 @@ mod tests {
     fn echo_produces_done_with_exit_code() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
-        let mut stream = tool
-            .execute_stream(
+        let done = tool
+            .execute(
                 r#"{"command": "echo hello"}"#,
                 &crate::ToolContext::default(),
             )
             .unwrap();
-        let done = drive_to_done(&mut stream);
+
         assert!(done.contains("hello"), "got: {done}");
         assert!(done.contains("[exit code: 0]"), "got: {done}");
     }
@@ -365,15 +320,12 @@ mod tests {
         let tool = make_tool(&tmp, ToolApprovalMode::BlockOnly);
         let child = crate::sandbox::shell_runner::slow_command(tmp.path())?;
         let command = serde_json::json!({"command": child, "timeout_secs": 2});
-        let stream = tool.execute_stream(&command.to_string(), &crate::ToolContext::default())?;
-        // Ignore live updates and verify the watchdog verdict in the terminal event.
+        let mut registry = crate::ToolRegistry::new();
+        let name = tool.name().to_owned();
+        registry.register(std::sync::Arc::new(tool));
         let terminal = tokio::time::timeout(
             std::time::Duration::from_secs(11),
-            stream
-                .filter(|event| {
-                    futures_util::future::ready(!matches!(event, Progress::InProgress(_)))
-                })
-                .next(),
+            registry.execute(&name, &command.to_string(), &crate::ToolContext::default()),
         )
         .await?;
         assert!(
@@ -381,7 +333,7 @@ mod tests {
             "child failed to start: {terminal:?}"
         );
         assert!(
-            matches!(&terminal, Some(Progress::Failed(message)) if message.contains("timed out") && message.contains("watchdog ready")),
+            matches!(&terminal, Some(Err(ToolError::Observation(message))) if message.contains("timed out") && message.contains("watchdog ready")),
             "expected a timeout with partial stdout, got {terminal:?}"
         );
         Ok(())

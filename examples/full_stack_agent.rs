@@ -50,8 +50,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use futures_util::StreamExt;
-
 use agent_oxide::compact::{
     DEFAULT_COMPACT_TOKEN_LIMIT, DEFAULT_KEEP_LAST_N, DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
     MacroCompactHook, MicroCompactHook,
@@ -62,7 +60,7 @@ use agent_oxide::sandbox::resource_tracker::ResourceTracker;
 use agent_oxide::sandbox::{SandboxConfig, SandboxHook, ShellFilter, ShellTool, WorkspaceFs};
 use agent_oxide::skills::{ActiveSkills, SkillHook, SkillRegistry, SkillTool};
 use agent_oxide::subagent::{SubagentRegistry, register_subagents};
-use agent_oxide::tools::{Progress, ProgressStream, ToolError};
+use agent_oxide::tools::ToolError;
 use agent_oxide::{
     Agent, AgentEvent, DeepSeekClient, InterventionResponse, Message, Role, ToolRegistry, tool,
 };
@@ -122,16 +120,16 @@ struct ReadFileTool {
 }
 
 impl ReadFileTool {
-    fn execute_stream(
+    fn execute(
         &self,
         args: ReadArgs,
         _ctx: &agent_oxide::ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
+    ) -> Result<String, ToolError> {
         let text = self
             .fs
             .read(&args.path, args.offset, args.limit)
             .map_err(|e| ToolError::Execution(e.to_string()))?;
-        Ok(ProgressStream::done(text))
+        Ok(text)
     }
 }
 
@@ -155,11 +153,7 @@ struct ListDirTool {
 }
 
 impl ListDirTool {
-    fn execute_stream(
-        &self,
-        args: LsArgs,
-        _ctx: &agent_oxide::ToolContext,
-    ) -> Result<ProgressStream, ToolError> {
+    fn execute(&self, args: LsArgs, _ctx: &agent_oxide::ToolContext) -> Result<String, ToolError> {
         let entries = self
             .fs
             .ls(args.path.as_deref())
@@ -176,7 +170,7 @@ impl ListDirTool {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(ProgressStream::done(rendered))
+        Ok(rendered)
     }
 }
 
@@ -341,7 +335,7 @@ async fn build_stack(
     );
 
     // ── Agent: simple builder, parent tools + all hooks ──────────────────
-    let parent_tools: Vec<Arc<dyn agent_oxide::Tool>> =
+    let parent_tools: Vec<agent_oxide::RegisteredTool> =
         tools.iter().map(|(_, t)| t.clone()).collect();
     let mut builder = Agent::builder(client.clone(), MODEL)
         .session(session)
@@ -491,20 +485,13 @@ async fn audit_without_llm(stack: &FullStack) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Forward progress until the tool succeeds, fails or closes unexpectedly.
+/// Invoke a tool outside the agent lifecycle for the local assembly audit.
 async fn run_tool(registry: &ToolRegistry, name: &str, args: &str) -> Result<String, String> {
-    let mut stream = registry
-        .execute_stream(name, args, &agent_oxide::ToolContext::default())
+    registry
+        .execute(name, args, &agent_oxide::ToolContext::default())
+        .await
         .ok_or_else(|| format!("tool `{name}` is not registered"))?
-        .map_err(|e| e.to_string())?;
-    while let Some(progress) = stream.next().await {
-        match progress {
-            Progress::InProgress(msg) => println!("    [progress] {msg}"),
-            Progress::Done(done) => return Ok(done),
-            Progress::Failed(message) => return Err(message),
-        }
-    }
-    Err("Tool stream ended without a terminal event".into())
+        .map_err(|e| e.to_string())
 }
 
 // ── Event stream: the UI half (phase-tagged, auto-approving) ─────────────────

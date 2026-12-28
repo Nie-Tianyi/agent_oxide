@@ -257,37 +257,27 @@ pub struct RecordPage {
 }
 
 /// Shared discovery and read interface. Implementations never invoke tools or models.
+/// Use `#[agent_oxide::async_trait]` on both the store and its associated writer.
+#[crate::async_trait]
 pub trait SessionStore: Send + Sync + 'static {
     /// Backend-specific exclusive lease.
     type Writer: SessionWriter;
     /// Atomically create or acquire. Reject missing, duplicate or busy sessions.
-    fn open_writer(
-        &self,
-        request: OpenWriterRequest,
-    ) -> impl Future<Output = Result<Self::Writer, StoreError>> + Send;
+    async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError>;
     /// Return a consistent title and tail or a missing-session error.
-    fn metadata(
-        &self,
-        session_id: SessionId,
-    ) -> impl Future<Output = Result<SessionMetadata, StoreError>> + Send;
+    async fn metadata(&self, session_id: SessionId) -> Result<SessionMetadata, StoreError>;
     /// Read a bounded page or reject an unknown cursor.
-    fn list_sessions(
-        &self,
-        query: SessionQuery,
-    ) -> impl Future<Output = Result<SessionPage, StoreError>> + Send;
+    async fn list_sessions(&self, query: SessionQuery) -> Result<SessionPage, StoreError>;
     /// Read complete batches or reject invalid boundaries and gaps.
-    fn read_page(
-        &self,
-        window: ReadWindow,
-    ) -> impl Future<Output = Result<RecordPage, StoreError>> + Send;
+    async fn read_page(&self, window: ReadWindow) -> Result<RecordPage, StoreError>;
 }
+
 /// Exclusive lease owned by a single serial writer task.
+/// Annotate implementations with `#[agent_oxide::async_trait]`.
+#[crate::async_trait]
 pub trait SessionWriter: Send + 'static {
     /// Return the original receipt on an exact retry. Never renumber stale batches.
-    fn append_batch(
-        &mut self,
-        batch: &RecordBatch,
-    ) -> impl Future<Output = Result<CommitReceipt, StoreError>> + Send;
+    async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError>;
     /// Synchronize and release the lease, propagating backend errors.
-    fn close(self) -> impl Future<Output = Result<(), StoreError>> + Send;
+    async fn close(self) -> Result<(), StoreError>;
 }

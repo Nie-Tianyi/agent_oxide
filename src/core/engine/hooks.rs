@@ -6,35 +6,15 @@ use crate::memory::SharedMemory;
 use crate::provider::{
     CompletionRequest, CompletionResponse, LLMClient, Message, ProviderError, ToolCall,
 };
-use futures_util::future::BoxFuture;
 
 use super::agent::{AgentError, RunOutcome, ToolOutcome};
-
-/// Erase only the non-streaming request used by hooks. Main-loop dispatch
-/// continues to use the provider's native future without boxing it.
-trait HookModel: Send + Sync {
-    /// Forward one request without rewriting the model or provider error.
-    fn complete(
-        &self,
-        request: CompletionRequest,
-    ) -> BoxFuture<'_, Result<CompletionResponse, ProviderError>>;
-}
-
-impl<C: LLMClient> HookModel for C {
-    fn complete(
-        &self,
-        request: CompletionRequest,
-    ) -> BoxFuture<'_, Result<CompletionResponse, ProviderError>> {
-        Box::pin(self.generate(request))
-    }
-}
 
 /// One hook and its optional client override, kept together in registration order.
 pub struct HookRegistration {
     /// Lifecycle callbacks for this registration.
     pub hook: Box<dyn AgentHook>,
     /// An absent override selects the agent's client at invocation time.
-    client: Option<Box<dyn HookModel>>,
+    client: Option<Box<dyn LLMClient>>,
 }
 
 impl HookRegistration {
@@ -55,7 +35,7 @@ impl HookRegistration {
     }
 
     /// Start an isolated measurement buffer for a single callback.
-    pub(super) fn context<'a>(&'a self, main: &'a impl LLMClient) -> HookContext<'a> {
+    pub(super) fn context<'a>(&'a self, main: &'a dyn LLMClient) -> HookContext<'a> {
         HookContext {
             client: Some(self.client.as_deref().unwrap_or(main)),
             purpose: self.hook.name(),
@@ -80,7 +60,7 @@ impl From<Box<dyn AgentHook>> for HookRegistration {
 #[derive(Default)]
 pub struct HookContext<'a> {
     /// Engine callbacks always have a client. Standalone tests may omit one.
-    client: Option<&'a dyn HookModel>,
+    client: Option<&'a dyn LLMClient>,
     /// Stable event label supplied by [`AgentHook::name`].
     purpose: &'static str,
     /// Completed calls without request or response bodies.
@@ -89,7 +69,7 @@ pub struct HookContext<'a> {
 
 impl<'a> HookContext<'a> {
     /// Borrow a client for direct invocation without an engine event sink.
-    pub fn new(client: &'a impl LLMClient) -> Self {
+    pub fn new(client: &'a dyn LLMClient) -> Self {
         Self {
             client: Some(client),
             purpose: "standalone",
@@ -130,7 +110,7 @@ impl<'a> HookContext<'a> {
         let client = self.client.ok_or(ProviderError::ClientUnavailable)?;
         let model = request.model.clone();
         let started = tokio::time::Instant::now();
-        let result = client.complete(request).await;
+        let result = client.generate(request).await;
         let response = result.as_ref().ok();
         self.calls.push(AuxiliaryCall {
             purpose: self.purpose.into(),

@@ -528,6 +528,7 @@ mod tests {
         invalid_repairs: bool,
     }
 
+    #[crate::async_trait]
     impl LLMClient for RetryClient {
         async fn generate(
             &self,

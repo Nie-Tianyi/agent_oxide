@@ -324,6 +324,7 @@ impl Default for JsonlStore {
     }
 }
 
+#[crate::async_trait]
 impl SessionStore for JsonlStore {
     type Writer = JsonlWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<JsonlWriter, StoreError> {
@@ -453,6 +454,7 @@ enum Fault {
     LostAck,
 }
 
+#[crate::async_trait]
 impl SessionWriter for JsonlWriter {
     async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
         if batch.session_id() != &self.id {

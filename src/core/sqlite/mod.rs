@@ -107,6 +107,7 @@ pub struct SqliteWriter {
     lease: Arc<File>,
 }
 
+#[crate::async_trait]
 impl SessionStore for SqliteStore {
     type Writer = SqliteWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError> {
@@ -144,6 +145,7 @@ impl SessionStore for SqliteStore {
     }
 }
 
+#[crate::async_trait]
 impl SessionWriter for SqliteWriter {
     async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
         if batch.session_id() != &self.id {

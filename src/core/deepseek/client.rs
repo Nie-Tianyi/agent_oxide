@@ -139,6 +139,7 @@ impl DeepSeekClient {
     }
 }
 
+#[crate::async_trait]
 impl LLMClient for DeepSeekClient {
     /// Convert the provider-neutral request and return the decoded choices.
     async fn generate(

@@ -46,28 +46,24 @@ impl SessionWriteQueue {
         confirmation.await.map_err(|_| StoreError::Closed)?
     }
 }
+#[crate::async_trait]
 impl EventRecorder for SessionWriteQueue {
-    fn commit(
-        &self,
-        batch: EventBatch,
-    ) -> futures_util::future::BoxFuture<'_, Result<CommitReceipt, RecordError>> {
-        Box::pin(async move {
-            let records = batch
-                .events()
-                .iter()
-                .cloned()
-                .map(SessionRecord::Execution)
-                .collect();
-            self.submit(batch.id, records)
-                .await
-                .and_then(|receipt| receipt.ok_or(StoreError::Closed))
-                .map_err(|source| RecordError {
-                    batch_id: batch.id,
-                    last_confirmed: std::num::NonZeroU64::new(self.tail.load(Ordering::Acquire))
-                        .map(SequenceNumber),
-                    source: Box::new(source),
-                })
-        })
+    async fn commit(&self, batch: EventBatch) -> Result<CommitReceipt, RecordError> {
+        let records = batch
+            .events()
+            .iter()
+            .cloned()
+            .map(SessionRecord::Execution)
+            .collect();
+        self.submit(batch.id, records)
+            .await
+            .and_then(|receipt| receipt.ok_or(StoreError::Closed))
+            .map_err(|source| RecordError {
+                batch_id: batch.id,
+                last_confirmed: std::num::NonZeroU64::new(self.tail.load(Ordering::Acquire))
+                    .map(SequenceNumber),
+                source: Box::new(source),
+            })
     }
 }
 
@@ -364,6 +360,7 @@ mod tests {
         /// Count attempts to confirm that exactly one retry occurs.
         attempts: usize,
     }
+    #[crate::async_trait]
     impl SessionWriter for LostAck {
         async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
             self.attempts += 1;
@@ -413,6 +410,7 @@ mod tests {
 
     /// Inject a permanent sequence conflict and an independent close failure.
     struct FailingWriter;
+    #[crate::async_trait]
     impl SessionWriter for FailingWriter {
         async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
             Err(StoreError::Conflict {

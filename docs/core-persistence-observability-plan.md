@@ -118,7 +118,7 @@ use agent_oxide::sqlite::SqliteStore;
 
 ### 3.4 给引擎的两个接口
 
-观察器只读借用单个事实。记录器接收有所有权的非空批次，异步返回提交结果。二者都能动态分发，启用不同组合无需给 `Agent<C>` 增加后端泛型。下例的 `BoxFuture` 来自 `futures_util::future`，只在异步动态分发边界使用。存储 Trait 使用与 `LLMClient` 一致的静态分发。
+观察器只读借用单个事实。记录器接收有所有权的非空批次，异步返回提交结果。二者都能动态分发，启用不同组合无需给 `Agent<C>` 增加后端泛型。记录器、存储后端和写入器的 Trait 与实现都使用 `#[agent_oxide::async_trait]`。
 
 ~~~rust
 /// Observes a fact after the engine has accepted the corresponding transition.
@@ -131,6 +131,7 @@ pub trait EventObserver: Send + Sync {
 }
 
 /// Commits the execution facts that must survive beyond the current step.
+#[agent_oxide::async_trait]
 pub trait EventRecorder: Send + Sync {
     /// Transfer one non-empty, ordered batch to the session's single writer.
     ///
@@ -139,10 +140,10 @@ pub trait EventRecorder: Send + Sync {
     ///
     /// # Errors
     /// A failed or uncertain commit blocks further execution until resolved.
-    fn commit(
+    async fn commit(
         &self,
         event_batch: EventBatch,
-    ) -> BoxFuture<'_, Result<CommitReceipt, RecordError>>;
+    ) -> Result<CommitReceipt, RecordError>;
 }
 ~~~
 
@@ -218,6 +219,7 @@ SessionStore 面向逻辑操作，允许后端自选物理布局。应用通过 
 ~~~rust
 /// Shared access to session discovery, consistent reads and writer acquisition.
 /// Cloning the owning Arc must preserve the same storage namespace.
+#[agent_oxide::async_trait]
 pub trait SessionStore: Send + Sync + 'static {
     /// Backend-specific ownership of a single session's append rights.
     type Writer: SessionWriter;
@@ -226,55 +228,56 @@ pub trait SessionStore: Send + Sync + 'static {
     ///
     /// # Errors
     /// Reject an existing ID on creation, a missing ID on reopen, or a busy writer.
-    fn open_writer(
+    async fn open_writer(
         &self,
         request: OpenWriterRequest,
-    ) -> impl Future<Output = Result<Self::Writer, StoreError>> + Send;
+    ) -> Result<Self::Writer, StoreError>;
 
     /// Return identity, title and the last committed sequence for this session.
     ///
     /// # Errors
     /// Report a missing session or unreadable metadata without creating a file.
-    fn metadata(
+    async fn metadata(
         &self,
         session_id: SessionId,
-    ) -> impl Future<Output = Result<SessionMetadata, StoreError>> + Send;
+    ) -> Result<SessionMetadata, StoreError>;
 
     /// List a bounded page of sessions using the query's filter and cursor.
     ///
     /// # Errors
     /// Reject invalid cursors and propagate backend read failures.
-    fn list_sessions(
+    async fn list_sessions(
         &self,
         query: SessionQuery,
-    ) -> impl Future<Output = Result<SessionPage, StoreError>> + Send;
+    ) -> Result<SessionPage, StoreError>;
 
     /// Read complete batches in ascending sequence order within the fixed window.
     ///
     /// # Errors
     /// Report gaps, corrupt records or unsupported schema versions explicitly.
-    fn read_page(
+    async fn read_page(
         &self,
         window: ReadWindow,
-    ) -> impl Future<Output = Result<RecordPage, StoreError>> + Send;
+    ) -> Result<RecordPage, StoreError>;
 }
 
 /// One writer task owns this handle. It never needs concurrent mutable access.
+#[agent_oxide::async_trait]
 pub trait SessionWriter: Send + 'static {
     /// Commit the whole batch, returning its original receipt on an exact retry.
     ///
     /// # Errors
     /// Distinguish a rejected write from a write whose outcome is unknown.
-    fn append_batch(
+    async fn append_batch(
         &mut self,
         batch: &RecordBatch,
-    ) -> impl Future<Output = Result<CommitReceipt, StoreError>> + Send;
+    ) -> Result<CommitReceipt, StoreError>;
 
     /// Consume this handle after all queued requests have been resolved.
     ///
     /// # Errors
     /// Surface failures during final synchronization or release of ownership.
-    fn close(self) -> impl Future<Output = Result<(), StoreError>> + Send;
+    async fn close(self) -> Result<(), StoreError>;
 }
 ~~~
 

@@ -275,6 +275,7 @@ mod tests {
 
     struct MockClient;
 
+    #[crate::async_trait]
     impl LLMClient for MockClient {
         async fn generate(
             &self,

@@ -72,7 +72,8 @@ and persistence limits.
 
 Your application owns the UI and orchestration. Agent Oxide connects an
 [`LLMClient`](src/core/provider/client.rs) to the [agent loop](src/core/engine/agent.rs).
-DeepSeek is included. Implement `LLMClient` to use another provider.
+DeepSeek is included. Implement `LLMClient` with `#[agent_oxide::async_trait]`
+to use another provider. Hooks can borrow a provider as `&dyn LLMClient`.
 
 When a model requests tools, hooks can approve or reject each call.
 Use [`BlockingTool` or `AsyncTool`](docs/runtime.md#tool-trait) for execution.

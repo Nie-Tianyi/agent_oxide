@@ -327,6 +327,7 @@ mod tests {
     /// Validate the transmitted policy before stalling provider startup.
     struct NeverOpens;
 
+    #[crate::async_trait]
     impl LLMClient for NeverOpens {
         async fn generate(
             &self,
@@ -742,6 +743,7 @@ mod tests {
         }
         /// Preserve both requests independently of the engine's event log.
         struct FailOnce(Arc<Mutex<Vec<CompletionRequest>>>);
+        #[crate::async_trait]
         impl LLMClient for FailOnce {
             async fn generate(
                 &self,
@@ -829,6 +831,7 @@ mod tests {
     /// First open fails. The next stream returns Length and a delayed usage
     /// chunk. Subsequent Stop responses deliberately omit usage.
     struct RetryingStream(std::sync::atomic::AtomicUsize);
+    #[crate::async_trait]
     impl LLMClient for RetryingStream {
         async fn generate(
             &self,
@@ -964,6 +967,7 @@ mod tests {
             failures: usize,
             calls: Arc<AtomicUsize>,
         }
+        #[crate::async_trait]
         impl LLMClient for RetryClient {
             async fn generate(
                 &self,

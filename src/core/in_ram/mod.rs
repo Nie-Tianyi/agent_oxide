@@ -66,6 +66,7 @@ impl InRAMStore {
             .ok_or(StoreError::Missing(id))
     }
 }
+#[crate::async_trait]
 impl SessionStore for InRAMStore {
     type Writer = InRAMWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError> {
@@ -164,6 +165,7 @@ impl SessionStore for InRAMStore {
         })
     }
 }
+#[crate::async_trait]
 impl SessionWriter for InRAMWriter {
     async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
         let mut state = lock(&self.session_log)?;

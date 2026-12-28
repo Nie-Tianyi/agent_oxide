@@ -33,6 +33,7 @@ struct MeasuredWriter {
     /// Completed durations only.
     samples: Samples,
 }
+#[agent_oxide::async_trait]
 impl SessionStore for MeasuredStore {
     type Writer = MeasuredWriter;
     async fn open_writer(&self, request: OpenWriterRequest) -> Result<Self::Writer, StoreError> {
@@ -51,6 +52,7 @@ impl SessionStore for MeasuredStore {
         self.store.read_page(window).await
     }
 }
+#[agent_oxide::async_trait]
 impl SessionWriter for MeasuredWriter {
     async fn append_batch(&mut self, batch: &RecordBatch) -> Result<CommitReceipt, StoreError> {
         let started = Instant::now();

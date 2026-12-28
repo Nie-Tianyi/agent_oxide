@@ -229,6 +229,7 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
     }
 
+    #[crate::async_trait]
     impl LLMClient for MockClient {
         async fn generate(
             &self,

@@ -16,6 +16,7 @@ pub(super) struct ScriptedClient {
     pub(super) responses: Mutex<VecDeque<CompletionResponse>>,
 }
 
+#[crate::async_trait]
 impl LLMClient for ScriptedClient {
     async fn generate(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         Ok(self
@@ -79,6 +80,7 @@ impl ScriptedStreamClient {
     }
 }
 
+#[crate::async_trait]
 impl LLMClient for ScriptedStreamClient {
     async fn generate(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         // Single-chunk fixtures can exercise the same step in either mode.
@@ -126,6 +128,36 @@ impl LLMClient for ScriptedStreamClient {
             .expect("unexpected model step");
         Ok(Box::pin(futures_util::stream::iter(chunks)))
     }
+}
+
+/// A single erased provider serves both auxiliary completions and streaming callers.
+#[tokio::test]
+async fn dynamic_provider_preserves_hook_failures_and_stream_chunks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::TryStreamExt;
+
+    // Fail the hook call first. Its error must not consume the following stream.
+    let client: Arc<dyn LLMClient> = Arc::new(ScriptedStreamClient::new([
+        vec![Err(ProviderError::InvalidRequest("fixture"))],
+        final_answer_chunks("answer"),
+    ]));
+    let mut hook = crate::HookContext::new(client.as_ref());
+    let request = || CompletionRequest::new("test", Vec::new());
+    assert!(matches!(
+        hook.generate(request()).await,
+        Err(ProviderError::InvalidRequest("fixture"))
+    ));
+    assert_eq!(hook.calls.len(), 1);
+    assert!(hook.calls[0].failed);
+
+    let chunks: Vec<_> = client.stream(request()).await?.try_collect().await?;
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(
+        chunks[0].choices[0].delta.content.as_deref(),
+        Some("answer")
+    );
+    assert_eq!(chunks[1].choices[0].finish_reason, Some(FinishReason::Stop));
+    Ok(())
 }
 
 /// Two-chunk final-answer stream: a content delta followed by the

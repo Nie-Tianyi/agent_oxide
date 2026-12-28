@@ -104,7 +104,9 @@ pub use tools::{
     ToolContext, ToolError, ToolRegistry, tool_to_def,
 };
 
-/// Attribute for implementing [AsyncTool] and asynchronous [AgentHook] callbacks.
+/// Use on implementations of asynchronous framework traits, including [LLMClient],
+/// [AsyncTool], [AgentHook], [events::EventRecorder], [persistence::SessionStore]
+/// and [persistence::SessionWriter].
 pub use async_trait::async_trait;
 
 /// Agent engine — ReAct loop, `AgentHook` lifecycle, `AgentEvent` streaming.

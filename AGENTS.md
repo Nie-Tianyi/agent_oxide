@@ -63,6 +63,8 @@ LLM generations, typed returns = structured output — down to the core
 
 - **`LLMClient` trait** ([src/core/provider/client.rs](src/core/provider/client.rs)):
   provider abstraction. `DeepSeekClient` is the reference provider.
+  Use `#[agent_oxide::async_trait]` on `LLMClient`, `EventRecorder`,
+  `SessionStore` and `SessionWriter` implementations.
 - **`Tool` trait** ([src/core/tools/tool.rs](src/core/tools/tool.rs)) supplies metadata.
   Implement `BlockingTool` for synchronous work or `AsyncTool` for nonblocking
   operations. Both return `Result<String, ToolError>` and use `ctx.progress()`

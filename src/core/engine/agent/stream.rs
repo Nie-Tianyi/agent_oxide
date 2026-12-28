@@ -427,6 +427,7 @@ mod tests {
     async fn stalled_stream_can_time_out_or_be_cancelled_without_committing_an_answer()
     -> Result<(), Box<dyn std::error::Error>> {
         struct Stalled(Arc<tokio::sync::Notify>);
+        #[crate::async_trait]
         impl LLMClient for Stalled {
             async fn generate(
                 &self,

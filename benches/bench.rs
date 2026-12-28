@@ -122,6 +122,7 @@ struct LocalModel {
     request_tool: bool,
 }
 
+#[agent_oxide::async_trait]
 impl LLMClient for LocalModel {
     async fn generate(
         &self,

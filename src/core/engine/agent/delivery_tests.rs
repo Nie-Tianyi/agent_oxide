@@ -39,31 +39,27 @@ struct Writer {
     /// One-based rejection position, zero disables injection.
     fail_at: usize,
 }
+#[crate::async_trait]
 impl EventRecorder for Writer {
-    fn commit(
-        &self,
-        batch: EventBatch,
-    ) -> futures_util::future::BoxFuture<'_, Result<CommitReceipt, RecordError>> {
-        Box::pin(async move {
-            // Yield before acknowledgement to exercise the asynchronous boundary.
-            tokio::task::yield_now().await;
-            assert_eq!(batch.events().len(), 1);
-            let mut timeline = self.log.lock().unwrap();
-            timeline.push(("commit", batch.events()[0].clone()));
-            let position = timeline.iter().filter(|entry| entry.0 == "commit").count();
-            if position == self.fail_at {
-                return Err(RecordError {
-                    batch_id: batch.id,
-                    last_confirmed: NonZeroU64::new(position as u64 - 1).map(SequenceNumber),
-                    source: std::io::Error::other("injected failure").into(),
-                });
-            }
-            let sequence = SequenceNumber(NonZeroU64::new(position as u64).unwrap());
-            Ok(CommitReceipt {
+    async fn commit(&self, batch: EventBatch) -> Result<CommitReceipt, RecordError> {
+        // Yield before acknowledgement to exercise the asynchronous boundary.
+        tokio::task::yield_now().await;
+        assert_eq!(batch.events().len(), 1);
+        let mut timeline = self.log.lock().unwrap();
+        timeline.push(("commit", batch.events()[0].clone()));
+        let position = timeline.iter().filter(|entry| entry.0 == "commit").count();
+        if position == self.fail_at {
+            return Err(RecordError {
                 batch_id: batch.id,
-                first: sequence,
-                last: sequence,
-            })
+                last_confirmed: NonZeroU64::new(position as u64 - 1).map(SequenceNumber),
+                source: std::io::Error::other("injected failure").into(),
+            });
+        }
+        let sequence = SequenceNumber(NonZeroU64::new(position as u64).unwrap());
+        Ok(CommitReceipt {
+            batch_id: batch.id,
+            first: sequence,
+            last: sequence,
         })
     }
 }

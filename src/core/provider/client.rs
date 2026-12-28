@@ -1,5 +1,3 @@
-use std::future::Future;
-
 use futures_util::stream::BoxStream;
 
 use super::error::ProviderError;
@@ -13,22 +11,18 @@ use super::stream::StreamChunk;
 /// and wire-protocol parsing. The rest of the agent framework only depends
 /// on this trait — never on a concrete provider type.
 ///
-/// Uses Rust 2024 native async traits with explicit `Send` bounds so
-/// the futures can be spawned across tokio tasks.
+/// Apply `#[agent_oxide::async_trait]` to provider implementations. Hooks can
+/// borrow any provider as `&dyn LLMClient` for auxiliary calls.
+#[crate::async_trait]
 pub trait LLMClient: Send + Sync {
     /// Send a non-streaming completion request.
-    fn generate(
-        &self,
-        req: CompletionRequest,
-    ) -> impl Future<Output = Result<CompletionResponse, ProviderError>> + Send;
+    async fn generate(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError>;
 
     /// Send a streaming completion request.
     ///
     /// Returns a [`BoxStream`] that yields chunks as they arrive.
-    fn stream(
+    async fn stream(
         &self,
         req: CompletionRequest,
-    ) -> impl Future<
-        Output = Result<BoxStream<'static, Result<StreamChunk, ProviderError>>, ProviderError>,
-    > + Send;
+    ) -> Result<BoxStream<'static, Result<StreamChunk, ProviderError>>, ProviderError>;
 }

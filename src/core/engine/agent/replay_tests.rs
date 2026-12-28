@@ -190,6 +190,7 @@ async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
     };
     /// Both gates signal before waiting indefinitely.
     struct Gate(Arc<tokio::sync::Notify>);
+    #[crate::async_trait]
     impl LLMClient for Gate {
         async fn generate(
             &self,

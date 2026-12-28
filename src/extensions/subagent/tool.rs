@@ -496,6 +496,7 @@ mod tests {
     #[derive(Clone)]
     struct MockClient;
 
+    #[crate::async_trait]
     impl LLMClient for MockClient {
         async fn generate(
             &self,
@@ -715,6 +716,7 @@ mod tests {
         /// Select the scripted response by model and current context.
         #[derive(Clone)]
         struct Delegation;
+        #[crate::async_trait]
         impl LLMClient for Delegation {
             async fn generate(
                 &self,
@@ -812,6 +814,7 @@ mod tests {
         use serde_json::json;
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Script(&'static str, AtomicUsize);
+        #[crate::async_trait]
         impl LLMClient for Script {
             async fn generate(
                 &self,

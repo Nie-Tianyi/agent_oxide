@@ -34,8 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking** Add `#[agent_oxide::async_trait]` to implementations of
+  `LLMClient`, `EventRecorder`, `SessionStore` and `SessionWriter`. Implement
+  `commit` as an `async fn` returning `Result<CommitReceipt, RecordError>`.
+  `HookContext::new` now accepts `&dyn LLMClient`.
+
 - **Breaking** `Message.content` and `UserCommand::Run` now use `MessageContent`.
-  Text constructors and `LLMClient` signatures are unchanged.
+  Text constructors are unchanged.
 - Agent Kit selects one output format for prompting and parsing. Generic
   callers of `run_generation` need a `'static` output type for type identity.
 - Complete `BuildConfig` literals need a `policy` field or `..Default::default()`.

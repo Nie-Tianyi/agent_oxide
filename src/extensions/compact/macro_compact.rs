@@ -434,6 +434,7 @@ mod tests {
     /// Panic if a skipped compaction reaches the model.
     struct PanicClient;
 
+    #[crate::async_trait]
     impl LLMClient for PanicClient {
         async fn generate(
             &self,
@@ -492,6 +493,7 @@ mod tests {
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
+    #[crate::async_trait]
     impl LLMClient for RecordingClient {
         async fn generate(
             &self,
@@ -731,6 +733,7 @@ mod tests {
     }
 
     struct FailingClient;
+    #[crate::async_trait]
     impl LLMClient for FailingClient {
         async fn generate(
             &self,
@@ -821,6 +824,7 @@ mod tests {
         struct CountingFailingClient {
             calls: Arc<std::sync::atomic::AtomicUsize>,
         }
+        #[crate::async_trait]
         impl LLMClient for CountingFailingClient {
             async fn generate(
                 &self,

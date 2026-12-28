@@ -15,7 +15,6 @@
 //! # }
 //! ```
 
-use futures_util::future::BoxFuture;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -275,12 +274,14 @@ pub trait EventObserver: Send + Sync {
 }
 
 /// The sole reliable consumer configured for an engine context.
+/// Annotate implementations with `#[agent_oxide::async_trait]`.
+#[crate::async_trait]
 pub trait EventRecorder: Send + Sync {
     /// Confirm the complete batch. Dropping the future cannot revoke queued work.
     ///
     /// # Errors
     /// Report failed and uncertain commits with the original batch identity.
-    fn commit(&self, event_batch: EventBatch) -> BoxFuture<'_, Result<CommitReceipt, RecordError>>;
+    async fn commit(&self, event_batch: EventBatch) -> Result<CommitReceipt, RecordError>;
 }
 
 /// Shared configuration collected by both public builders.
@@ -362,16 +363,15 @@ mod tests {
 
     /// Simulate a successful acknowledgement for a different request.
     struct WrongReceipt;
+    #[crate::async_trait]
     impl EventRecorder for WrongReceipt {
-        fn commit(&self, _batch: EventBatch) -> BoxFuture<'_, Result<CommitReceipt, RecordError>> {
-            Box::pin(async {
-                // A valid range cannot compensate for a mismatched identity.
-                let first = SequenceNumber(NonZeroU64::MIN);
-                Ok(CommitReceipt {
-                    batch_id: BatchId::fresh(),
-                    first,
-                    last: first,
-                })
+        async fn commit(&self, _batch: EventBatch) -> Result<CommitReceipt, RecordError> {
+            // A valid range cannot compensate for a mismatched identity.
+            let first = SequenceNumber(NonZeroU64::MIN);
+            Ok(CommitReceipt {
+                batch_id: BatchId::fresh(),
+                first,
+                last: first,
             })
         }
     }

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::engine::{Agent, AgentError, AgentHook, EngineContext, HookRegistration};
-use crate::memory::{Memory, PendingHints, SharedMemory};
+use crate::memory::{Memory, PendingHints};
 use crate::provider::{LLMClient, Message, Role};
 use crate::tools::ToolRegistry;
 
@@ -25,9 +25,6 @@ pub struct BuildConfig {
     pub streaming: bool,
     /// Provider deadlines and resource bounds shared by all runs.
     pub policy: crate::engine::ExecutionPolicy,
-    /// Shared memory override — auto-created (with the system prompt
-    /// seeded) when `None`.
-    pub memory: Option<SharedMemory>,
     /// A prepared session supplies its own system seed and restored context.
     pub session: Option<crate::persistence::Session>,
     /// Optional per-run counters shared with the caller.
@@ -47,7 +44,6 @@ impl std::fmt::Debug for BuildConfig {
             .field("policy", &self.policy)
             .field("session", &self.session.is_some())
             .field("metrics", &self.metrics.is_some())
-            .field("memory", &self.memory.is_some())
             .field("extra_hooks", &self.extra_hooks.len())
             .field("pending_hints", &self.pending_hints.is_some())
             .finish()
@@ -61,7 +57,6 @@ impl Default for BuildConfig {
             max_retries: crate::engine::DEFAULT_MAX_RETRIES,
             streaming: crate::engine::DEFAULT_STREAMING,
             policy: Default::default(),
-            memory: None,
             session: None,
             metrics: None,
             extra_hooks: Vec::new(),
@@ -106,12 +101,6 @@ impl BuildConfig {
     /// Replace all model parameters and resource limits. Validation runs at build time.
     pub fn execution_policy(mut self, policy: crate::engine::ExecutionPolicy) -> Self {
         self.policy = policy;
-        self
-    }
-
-    /// Use existing memory. Combining this with a session fails at build time.
-    pub fn memory(mut self, memory: SharedMemory) -> Self {
-        self.memory = Some(memory);
         self
     }
 
@@ -197,23 +186,14 @@ impl<C: LLMClient + 'static> AgentAssembler<C> {
     /// Assemble the agent or return the configuration or session ownership error.
     pub fn build(self) -> Result<Agent<C>, AgentError> {
         let context = if let Some(session) = self.config.session {
-            if self.config.memory.is_some() {
-                return Err(crate::persistence::StoreError::Invalid(
-                    "session already owns its initial context",
-                )
-                .into());
-            }
             EngineContext::from_session(self.client, session, Arc::new(self.tools), self.model)
         } else {
-            let memory = self.config.memory.unwrap_or_else(|| {
-                let mut mem = Memory::new();
-                if let Some(prompt) = self.system_prompt {
-                    mem.push(Message::new(Role::System, prompt));
-                }
-                mem.into()
-            });
-
-            EngineContext::builder(self.client, memory, Arc::new(self.tools), self.model)
+            // Only fresh contexts need the blueprint prompt. Sessions carry their own seed.
+            let mut memory = Memory::new();
+            if let Some(prompt) = self.system_prompt {
+                memory.push(Message::new(Role::System, prompt));
+            }
+            EngineContext::builder(self.client, memory.into(), Arc::new(self.tools), self.model)
         };
         let mut builder = context
             .registrations(self.config.extra_hooks)

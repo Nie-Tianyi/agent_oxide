@@ -61,8 +61,11 @@ async fn evaluate(client: impl LLMClient) -> Result<(), Box<dyn std::error::Erro
 
 Use `Session::create` for an empty context. For an advanced agent, pass
 the session to `EngineContext::from_session(client, session, tools, model)`.
-A session supplies both initial memory and its recorder. A second memory,
-system prompt or recorder is a build error. Each session accepts one
+A session supplies both initial memory and its recorder. Use `.session(session)`
+on `AgentBuilder` or `agent_kit::BuildConfig` to supply existing history.
+Without a session, both create fresh memory. Combining a session with
+`AgentBuilder::system_prompt` or a separate recorder fails at build time.
+Each session accepts one
 active run. `agent.flush().await` waits for earlier commits without duplicating
 messages. `agent.close().await` drains the writer and releases its lease.
 

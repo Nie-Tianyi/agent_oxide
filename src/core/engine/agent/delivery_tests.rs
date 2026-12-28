@@ -422,17 +422,9 @@ async fn overlapping_and_abandoned_session_runs_require_reopen() {
 
 /// A session exclusively supplies the initial context and recorder.
 #[tokio::test]
-async fn session_rejects_conflicting_memory_prompt_or_recorder() {
+async fn session_rejects_conflicting_prompt_or_recorder() {
     use crate::{in_ram::InRAMStore, persistence::Session};
     let store = Arc::new(InRAMStore::new());
-    let session = Session::create(store.clone()).await.unwrap();
-    assert!(matches!(
-        Agent::builder(client(), "model")
-            .session(session)
-            .memory(SharedMemory::default())
-            .build(),
-        Err(AgentError::Session(_))
-    ));
     let session = Session::create(store.clone()).await.unwrap();
     assert!(matches!(
         Agent::builder(client(), "model")
@@ -504,12 +496,10 @@ async fn repeated_system_prompts_reach_the_model_in_order() -> Result<(), Box<dy
 
 /// Validation must leave externally owned memory untouched on failure.
 #[test]
-fn duplicate_writers_and_poisoned_memory_fail_before_prompt_insertion() {
+fn context_builder_rejects_duplicate_writers_and_poisoned_memory() {
     let memory = SharedMemory::default();
     let writer = Arc::new(Writer::default());
-    let result = Agent::builder(client(), "model")
-        .memory(memory.clone())
-        .system_prompt("seed")
+    let result = EngineContext::builder(client(), memory.clone(), Default::default(), "model")
         .recorder(writer.clone())
         .recorder(writer)
         .build();
@@ -559,10 +549,10 @@ async fn stale_reply_edit_fails_run_without_losing_confirmed_answer()
         .read()?
         .patch("late", vec![crate::memory::ContextOperation::Clear])?;
     let model = ScriptedStreamClient::new([super::test_support::final_answer_chunks("saved")]);
-    let agent = Agent::builder(model, "m")
-        .memory(memory)
+    let context = EngineContext::builder(model, memory, Default::default(), "m")
         .hook(LateEdit(stale))
         .build()?;
+    let agent = Agent::new(context);
     let (sender, mut events) = mpsc::unbounded_channel();
     assert!(matches!(
         agent.run_with_events("hi", sender).await,

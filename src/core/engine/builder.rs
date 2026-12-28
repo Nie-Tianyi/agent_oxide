@@ -1,7 +1,7 @@
 //! Builder for [`Agent`] — the primary entry point for most users.
 //!
 //! [`AgentBuilder`] provides a fluent API for assembling an [`Agent`] with
-//! its LLM client, model, tools, memory, and hooks.  Compaction and other
+//! its LLM client, model, tools, session, and hooks.  Compaction and other
 //! policy concerns are handled by [`AgentHook`] implementations.
 //!
 //! # Quick start
@@ -35,7 +35,6 @@
 use crate::events::{EventObserver, EventRecorder};
 use std::sync::Arc;
 
-use crate::memory::SharedMemory;
 use crate::provider::{LLMClient, Message, Role};
 use crate::tools::{Tool, ToolRegistry};
 
@@ -54,7 +53,7 @@ use super::hooks::AgentHook;
 ///
 /// | Field | Default |
 /// |-------|---------|
-/// | [`memory`](Self::memory) | Auto-created empty [`crate::Memory`] |
+/// | [`session`](Self::session) | Fresh memory without a session |
 /// | [`tools`](Self::tool) | Empty registry |
 /// | [`hooks`](Self::hook) | Empty vec |
 /// | [`system_prompt`](Self::system_prompt) | No system messages |
@@ -81,27 +80,6 @@ impl<C: LLMClient> AgentBuilder<C> {
             tools: Vec::new(),
             system_prompts: Vec::new(),
         }
-    }
-
-    /// Provide a shared-memory instance.
-    ///
-    /// If not called, a fresh [`crate::Memory`] is created internally in
-    /// [`build`](Self::build). Use this to seed history or retain a read
-    /// handle. Only one live agent may claim the memory for writing.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use agent_oxide::prelude::*;
-    /// # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
-    /// let memory = SharedMemory::default();
-    /// let agent = Agent::builder(client, "m").memory(memory.clone()).build()?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn memory(mut self, memory: SharedMemory) -> Self {
-        self.inner.memory = Some(memory);
-        self
     }
 
     /// Register a single tool.
@@ -236,7 +214,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     }
 
     /// Attach a new or restored session. Seed prompts via Session::create_with_messages.
-    /// Explicit memory, prompt, recorder or a second session will fail validation.
+    /// An explicit system prompt, recorder or a second session will fail validation.
     pub fn session(mut self, session: crate::persistence::Session) -> Self {
         self.duplicate_session = self.inner.session.replace(session).is_some();
         self
@@ -265,8 +243,7 @@ impl<C: LLMClient> AgentBuilder<C> {
     /// Configuration and lock errors are reported before seeding the prompt.
     pub fn build(mut self) -> Result<Agent<C>, crate::AgentError> {
         if self.duplicate_session
-            || (self.inner.session.is_some()
-                && (self.inner.memory.is_some() || !self.system_prompts.is_empty()))
+            || (self.inner.session.is_some() && !self.system_prompts.is_empty())
         {
             return Err(crate::AgentError::Session(
                 crate::persistence::StoreError::Invalid("session already owns its initial context"),
@@ -421,44 +398,23 @@ mod tests {
         assert!(!agent.streaming());
     }
 
-    #[test]
-    fn explicit_memory_is_used_instead_of_auto_created() {
-        let mem: SharedMemory = SharedMemory::default();
-        mem.write()
-            .expect("memory lock poisoned")
-            .push(Message::new(Role::User, "hello"));
+    /// A prepared session supplies both the identity and the full initial history.
+    #[tokio::test]
+    async fn session_preserves_identity_and_seed_order() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{in_ram::InRAMStore, persistence::Session};
 
-        let agent = Agent::builder(MockClient, "m")
-            .memory(mem.clone())
-            .build()
-            .unwrap();
-
-        assert_eq!(
-            mem.with_read(|memory| memory.context_id().clone()).unwrap(),
-            *agent.session_id()
-        );
-        assert_eq!(
-            agent.memory().read().expect("memory lock poisoned").len(),
-            1
-        );
-    }
-
-    #[test]
-    fn system_prompt_with_explicit_memory_appends_to_it() {
-        let mem: SharedMemory = SharedMemory::default();
-        mem.write()
-            .unwrap()
-            .push(Message::new(Role::User, "existing"));
-
-        let agent = Agent::builder(MockClient, "m")
-            .memory(mem.clone())
-            .system_prompt("SYSTEM PROMPT")
-            .build()
-            .unwrap();
-
-        let messages = agent.memory().read().expect("memory lock poisoned");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages.messages()[0].role, Role::User);
-        assert_eq!(messages.messages()[1].role, Role::System);
+        // Distinct roles make reordering or duplicating the seed observable.
+        let seed = vec![
+            Message::new(Role::System, "prompt"),
+            Message::new(Role::User, "hello"),
+        ];
+        let session =
+            Session::create_with_messages(Arc::new(InRAMStore::new()), seed.clone()).await?;
+        let session_id = session.id();
+        let agent = Agent::builder(MockClient, "m").session(session).build()?;
+        assert_eq!(agent.session_id(), &session_id);
+        assert_eq!(agent.memory().read()?.messages(), seed.as_slice());
+        agent.close().await?;
+        Ok(())
     }
 }

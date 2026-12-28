@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shell output readers share a non-wrapping capture budget. Invalid timeout
   and capture limits fail before process creation.
 
+### Removed
+
+- Removed `AgentBuilder::memory`, `agent_kit::BuildConfig::memory` and the
+  `BuildConfig.memory` field. Pass a seeded or reopened session via `.session()`
+  for existing history. Use `agent.memory()` to read the current context.
+
 ## [0.10.0] - 2026-12-21
 
 We extensively refactored the memory and persistence modules to prepare for future agent evaluations.

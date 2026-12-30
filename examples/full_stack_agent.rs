@@ -35,6 +35,11 @@
 //!
 //! # Run it
 //!
+//! When `DEEPSEEK_API` is set, **the live demo automatically approves shell
+//! commands** that would normally require confirmation. The audit
+//! log records `user_approved` even though no human was asked. Use an isolated
+//! environment for the demo. In a real harness, ask the user or deny the request.
+//!
 //! ```text
 //! cargo run -p agent_oxide --example full_stack_agent          # assembly audit, no LLM
 //! DEEPSEEK_API=sk-... cargo run -p agent_oxide --example full_stack_agent
@@ -549,7 +554,7 @@ async fn drain_events(
                 match commands.send(agent_oxide::UserCommand::InterventionResponse {
                     request_id: request.request_id.clone(),
                     response: InterventionResponse {
-                        chosen: Some(0), // Approve for this offline demo only.
+                        chosen: Some(0), // The live demo selects "Approve" without user input.
                         custom_text: None,
                     },
                 }) {

@@ -263,21 +263,26 @@ impl AgentHook for MacroCompactHook {
 /// Keep unrelated system messages and the complete recent tool groups.
 fn summary_patch(
     memory: &crate::Memory,
-    mut history_len: usize,
+    mut remaining_to_remove: usize,
     summary: &str,
 ) -> Result<ContextPatch, crate::memory::ContextError> {
     let mut removed = Vec::new();
     let mut insert_at = 0;
+    // RemoveMany runs first, so only retained messages determine the system prefix.
+    let mut in_system_prefix = true;
     for (message, key) in memory.messages().iter().zip(memory.references()) {
         if message.role == Role::System {
             if message.content.starts_with(COMPACT_SUMMARY_MARKER) {
                 removed.push(*key);
-            } else {
+            } else if in_system_prefix {
                 insert_at += 1;
             }
-        } else if history_len > 0 {
+        } else if remaining_to_remove > 0 {
             removed.push(*key);
-            history_len -= 1;
+            remaining_to_remove -= 1;
+        } else {
+            // Keep looking for old summaries without moving the insertion point.
+            in_system_prefix = false;
         }
     }
 
@@ -322,6 +327,7 @@ fn compact_prefix(messages: &[Message], keep: usize) -> impl Iterator<Item = &Me
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{ContextError, Memory};
 
     /// Drain the selected prefix from a detached test history.
     fn drain_for_compact(messages: &mut Vec<Message>, keep_last_n: usize) -> Vec<Message> {
@@ -350,6 +356,83 @@ mod tests {
 
     fn sys_msg(content: &str) -> Message {
         Message::new(Role::System, content)
+    }
+
+    /// Exercise prefix selection and patch validation with a fixed summary instead of a model.
+    fn compact_with_fixed_summary(
+        messages: Vec<Message>,
+        keep_last_n: usize,
+    ) -> Result<Memory, ContextError> {
+        let memory = Memory::from(messages);
+        let history_len = compact_prefix(memory.messages(), keep_last_n).count();
+        let patch = summary_patch(&memory, history_len, "summary")?;
+        memory.patched(&patch)
+    }
+
+    /// A trailing instruction must stay after both halves of the retained tool exchange.
+    #[test]
+    fn trailing_system_message_keeps_tool_group_intact() -> Result<(), ContextError> {
+        use crate::{ToolCall, ToolCallFunction, ToolCallKind};
+
+        let request = Message::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                index: 0,
+                id: "lookup-1".into(),
+                kind: ToolCallKind::Function,
+                function: ToolCallFunction {
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        );
+        let result = Message::tool_result("lookup-1", "found");
+        let history = vec![
+            user_msg("old"),
+            request.clone(),
+            result.clone(),
+            sys_msg("later instruction"),
+        ];
+
+        let compacted = compact_with_fixed_summary(history, 2)?;
+        assert_eq!(
+            compacted.messages(),
+            [
+                sys_msg(&format!("{COMPACT_SUMMARY_MARKER}\n\nsummary")),
+                request,
+                result,
+                sys_msg("later instruction"),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Removing the old turn makes one instruction part of the prefix, but not the later one.
+    #[test]
+    fn summary_follows_only_the_retained_system_prefix() -> Result<(), ContextError> {
+        let history = vec![
+            sys_msg("initial"),
+            user_msg("old"),
+            sys_msg("updated policy"),
+            user_msg("recent"),
+            sys_msg("reminder"),
+            Message::new(Role::Assistant, "reply"),
+            sys_msg(&format!("{COMPACT_SUMMARY_MARKER}\n\nprevious")),
+        ];
+
+        let compacted = compact_with_fixed_summary(history, 2)?;
+        assert_eq!(
+            compacted.messages(),
+            [
+                sys_msg("initial"),
+                sys_msg("updated policy"),
+                sys_msg(&format!("{COMPACT_SUMMARY_MARKER}\n\nsummary")),
+                user_msg("recent"),
+                sys_msg("reminder"),
+                Message::new(Role::Assistant, "reply"),
+            ]
+        );
+        Ok(())
     }
 
     // ── drain_for_compact tests ────────────────────────────────────────────

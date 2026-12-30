@@ -348,6 +348,8 @@ arguments and results. Session files still contain the bodies needed for replay.
    generic placeholder.
 2. **MacroCompact** summarizes older history above the token threshold.
    It expands the retained suffix to keep whole tool groups together.
+   The new summary follows the consecutive system messages at the start
+   of the retained history. Later instructions keep their relative order.
    Empty or failed summaries leave the context intact. Replay uses saved
    summaries and never calls a model.
 

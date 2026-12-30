@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Macro compaction now keeps the summary ahead of retained conversation
+  turns even when later system messages follow a tool call and its results.
 - `MessageContent::Blocks` now holds a nonempty `MessageBlocks` so an empty
   array cannot make a session unreadable. Replace direct construction with
   `MessageContent::blocks(blocks)?`. Valid session records keep their JSON format.

@@ -85,8 +85,9 @@ pub use core::provider;
 pub use provider::{
     Choice, ChoiceMessage, ChunkChoice, CompletionRequest, CompletionResponse, ContentBlock,
     ContentError, Delta, FinishReason, FunctionDef, Image, ImageDetail, ImageSource, LLMClient,
-    Message, MessageContent, ProviderError, ReasoningEffort, Role, StreamChunk, ToolCall,
-    ToolCallFunction, ToolCallKind, ToolChoice, ToolChoiceFunction, ToolDef, ToolDefKind, Usage,
+    Message, MessageBlocks, MessageContent, ProviderError, ReasoningEffort, Role, StreamChunk,
+    ToolCall, ToolCallFunction, ToolCallKind, ToolChoice, ToolChoiceFunction, ToolDef, ToolDefKind,
+    Usage,
 };
 
 /// DeepSeek API client — implements `provider::LLMClient`.

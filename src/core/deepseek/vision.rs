@@ -39,9 +39,6 @@ fn validate(messages: &[Message]) -> Result<(), DeepSeekError> {
         let Some(blocks) = message.content.as_blocks() else {
             continue;
         };
-        if blocks.is_empty() {
-            return Err(DeepSeekError::InvalidRequest("empty message block array"));
-        }
         if message.role == Role::Assistant {
             return Err(DeepSeekError::InvalidRequest(
                 "assistant messages require plain text",

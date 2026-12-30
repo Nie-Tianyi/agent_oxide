@@ -36,6 +36,8 @@ cargo test -p agent_oxide parallel_results_follow_completion_but_memory_keeps_re
 
 ## 图文消息如何传递
 
+空数组 `[]` 无法恢复为消息，所以在写入会话前就要排除它。用 `MessageContent::blocks(blocks)?` 构造图文消息，空列表会返回 `ContentError`。构造消息和读取历史都通过 [`MessageBlocks::try_from`](../src/core/provider/content.rs) 检查列表长度。仅含一张图片的列表有效，纯文本消息也仍然允许空字符串。
+
 `run`、`run_with_events` 和托管命令 `Run` 都传递 `MessageContent`。运行中收到的图文追问与文字共用队列和容量限制，等工具结果全部写入后再进入上下文。启动 Hook 和 UI 只接收文本预览，每张图片显示为 `[Image]`。
 
 `CompletionRequest.messages` 保留内容块的原始顺序。`LLMClient` 仍只有 `generate` 和 `stream`。DeepSeek 发送前检查完整历史，由请求序列化层将图片映射为 `image_url` 或 `file`。新增 Provider 时应显式处理内容块，无法支持时返回 `ProviderError::InvalidRequest`，避免静默丢图。

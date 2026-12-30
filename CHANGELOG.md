@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MessageContent::Blocks` now holds a nonempty `MessageBlocks` so an empty
+  array cannot make a session unreadable. Replace direct construction with
+  `MessageContent::blocks(blocks)?`. Valid session records keep their JSON format.
 - JSONL writers and independent readers explicitly release their file locks.
   On Linux, a child process holding a duplicate descriptor no longer causes a
   spurious `Busy` when reopening a session immediately after close.

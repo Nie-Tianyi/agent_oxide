@@ -27,13 +27,8 @@ pub struct Message {
 impl Message {
     /// Build a message from structured input. Assistant output must remain text.
     pub fn with_content(role: Role, content: MessageContent) -> Result<Self, ContentError> {
-        if let Some(blocks) = content.as_blocks() {
-            if blocks.is_empty() {
-                return Err(ContentError("empty message block array"));
-            }
-            if role == Role::Assistant {
-                return Err(ContentError("assistant messages require plain text"));
-            }
+        if role == Role::Assistant && content.as_blocks().is_some() {
+            return Err(ContentError("assistant messages require plain text"));
         }
         Ok(Self {
             content,

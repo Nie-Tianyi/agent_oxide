@@ -10,7 +10,7 @@
 mod client;
 mod content;
 pub mod image;
-pub use content::{ContentBlock, MessageContent};
+pub use content::{ContentBlock, MessageBlocks, MessageContent};
 pub use image::{ContentError, Image, ImageDetail, ImageSource};
 mod error;
 mod message;

@@ -225,7 +225,6 @@ mod tests {
                 .with_detail(ImageDetail::Low)
                 .is_err()
         );
-        assert!(MessageContent::blocks(vec![]).is_err());
         Ok(())
     }
 

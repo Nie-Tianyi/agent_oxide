@@ -110,19 +110,18 @@ unsafe extern "system" {
 
 // ── Truncate output ──────────────────────────────────────────────────────────
 
-/// Truncate a string at `max` bytes, preserving a valid UTF-8 boundary.
+/// Keep the longest complete UTF-8 prefix within `max_bytes`.
 ///
-/// Uses [`crate::util::floor_char_boundary`] (MSRV-compatible stand-in for
-/// [`str::floor_char_boundary`], stable since Rust 1.91) to find the
-/// nearest character boundary at or below `max`, ensuring the result is
-/// always valid UTF-8. Appends a `"…\n[output truncated at {max} bytes]"`
-/// suffix when truncation occurs.
-pub fn truncate_output(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
+/// The truncation notice is appended outside the byte budget only when needed.
+pub fn truncate_output(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        text.to_owned()
     } else {
-        let boundary = crate::util::floor_char_boundary(s, max);
-        format!("{}…\n[output truncated at {max} bytes]", &s[..boundary])
+        let boundary = text.floor_char_boundary(max_bytes);
+        format!(
+            "{}…\n[output truncated at {max_bytes} bytes]",
+            &text[..boundary]
+        )
     }
 }
 

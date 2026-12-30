@@ -95,6 +95,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Removed `MemoryBuilder` and `Memory::builder()`. Use `Memory::new()` for
+  empty history or `Memory::from(messages)` for an existing message vector.
+- Removed the unused `compact::CompactError` and `compact::DEFAULT_COMPACT_CHAR_LIMIT`.
+  Macro compaction uses a prompt token budget (`DEFAULT_COMPACT_TOKEN_LIMIT`).
+- Removed `util::insert_before_history` and `util::floor_char_boundary`.
+  Use `Memory::system_patch` for marked system instructions and
+  `text.floor_char_boundary(max_bytes)` for UTF-8 truncation. The standard
+  method returns the string length for an index past the end.
+
 - Breaking change for tool authors. Replaced `Tool::execute_stream`, `Progress`
   and `ProgressStream` with typed execution traits and `ToolRegistry::execute`.
   See the [migration guide](docs/runtime.md#tool-trait).

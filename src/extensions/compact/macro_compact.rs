@@ -1,15 +1,11 @@
 //! Summarize old context through the hook client when the token budget is exceeded.
 //! Only a successful summary produces a patch. Failed attempts leave history intact.
 
-use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::engine::AgentHook;
 use crate::memory::{ContextOperation, ContextPatch, SharedMemory};
 use crate::provider::{CompletionRequest, Message, Role};
-
-/// Default character budget before macro-compaction triggers.
-pub const DEFAULT_COMPACT_CHAR_LIMIT: usize = 2_000_000;
 
 /// Default token budget before macro-compaction triggers.
 /// 1M tokens — conservative for modern 1M+ context windows,
@@ -24,23 +20,6 @@ pub const DEFAULT_KEEP_LAST_N: usize = 10;
 /// Each successful compaction incorporates the previous summary and
 /// replaces it with a single message carrying this prefix.
 pub const COMPACT_SUMMARY_MARKER: &str = "[COMPACT_SUMMARY]";
-
-/// Failure reported by the summarization model.
-#[derive(Debug, Clone)]
-pub enum CompactError {
-    /// The summarisation model returned an error.
-    SummariserFailed(String),
-}
-
-impl fmt::Display for CompactError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SummariserFailed(reason) => write!(f, "summariser failed: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for CompactError {}
 
 /// Propose a summary of older messages when the previous prompt exceeds the budget.
 /// The engine applies the patch only if the snapshot is still current. Failed or
@@ -470,15 +449,6 @@ mod tests {
         assert_eq!(Role::User.label(), "User");
         assert_eq!(Role::Assistant.label(), "Assistant");
         assert_eq!(Role::Tool.label(), "Tool");
-    }
-
-    #[test]
-    fn test_compact_error_display() {
-        assert!(
-            CompactError::SummariserFailed("test".into())
-                .to_string()
-                .contains("summariser failed")
-        );
     }
 
     // ── MacroCompactHook token-based threshold tests ──────────────────────

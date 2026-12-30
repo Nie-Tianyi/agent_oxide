@@ -19,6 +19,9 @@ use super::audit_logger::AuditLogger;
 use super::resource_tracker::{QuotaReservation, ResourceTracker};
 use super::shell_filter::{CommandVerdict, ShellFilter};
 
+/// Limit how much pasted denial text can enter the model context.
+const MAX_DENIAL_REASON_BYTES: usize = 200;
+
 /// Applies operation limits to every tool and approval policy to shell commands.
 pub struct SandboxHook {
     /// Compiled command policy.
@@ -99,17 +102,11 @@ impl SandboxHook {
             Ok(resp) => match resp.chosen {
                 Some(0) => Ok(()), // "Approve"
                 Some(2) => {
-                    // "Deny with reason…" — the custom text is the
-                    // reason, capped so a huge paste cannot flood the
-                    // context.
-                    let text = resp.custom_text.as_deref().unwrap_or("");
-                    let reason = text.trim();
+                    let reason = resp.custom_text.as_deref().unwrap_or_default().trim();
                     let reason = if reason.is_empty() {
                         "User denied shell command execution".to_string()
                     } else {
-                        // floor_char_boundary panics when max > len.
-                        let boundary =
-                            crate::util::floor_char_boundary(reason, reason.len().min(200));
+                        let boundary = reason.floor_char_boundary(MAX_DENIAL_REASON_BYTES);
                         format!(
                             "User denied shell command execution: {}",
                             &reason[..boundary]
@@ -425,6 +422,27 @@ mod tests {
             msg.contains("use pip install instead"),
             "custom denial reason must reach the model: {msg}"
         );
+    }
+
+    /// Leave one byte for a three-byte character to exercise the model-facing cutoff.
+    #[tokio::test]
+    async fn denial_reason_ends_before_a_partial_character()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let prefix = "a".repeat(MAX_DENIAL_REASON_BYTES - 1);
+        let error = run_approval_case(InterventionResponse {
+            chosen: Some(2),
+            custom_text: Some(format!("{prefix}字")),
+        })
+        .await
+        .err()
+        .ok_or("expected the command to be rejected")?;
+
+        let Some(AgentError::ToolRejected { reason, .. }) = error.downcast_ref::<AgentError>()
+        else {
+            return Err(error);
+        };
+        assert!(reason.ends_with(&prefix));
+        Ok(())
     }
 
     #[tokio::test]

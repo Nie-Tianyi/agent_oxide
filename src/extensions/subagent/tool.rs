@@ -22,10 +22,10 @@ use super::filter::filter_tools;
 
 /// Default timeout in seconds when `SubagentConfig::timeout_secs` is `None`.
 const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 300;
-/// Maximum chars of tool arguments to show in progress messages before truncating.
-const TRUNCATE_ARGS_CHARS: usize = 120;
-/// Maximum chars of tool output to show in summary before truncating.
-const OUTPUT_SUMMARY_CHARS: usize = 160;
+/// Maximum UTF-8 bytes of tool arguments shown before the ellipsis.
+const MAX_ARGUMENT_PREVIEW_BYTES: usize = 120;
+/// Maximum UTF-8 bytes of the first output line shown before the ellipsis.
+const MAX_OUTPUT_SUMMARY_BYTES: usize = 160;
 
 // ── SubagentTool ──────────────────────────────────────────────────────────────
 
@@ -373,8 +373,8 @@ fn forward_event_to_progress(
         AgentEvent::ToolCall {
             name, arguments, ..
         } => {
-            let args_summary = if arguments.len() > TRUNCATE_ARGS_CHARS {
-                let boundary = crate::util::floor_char_boundary(&arguments, TRUNCATE_ARGS_CHARS);
+            let args_summary = if arguments.len() > MAX_ARGUMENT_PREVIEW_BYTES {
+                let boundary = arguments.floor_char_boundary(MAX_ARGUMENT_PREVIEW_BYTES);
                 format!("{}…", &arguments[..boundary])
             } else {
                 arguments
@@ -410,8 +410,8 @@ fn forward_event_to_progress(
 fn summarize_output(output: &str) -> String {
     let first_line = output.lines().next().unwrap_or("");
     let trimmed = first_line.trim();
-    if trimmed.len() > OUTPUT_SUMMARY_CHARS {
-        let boundary = crate::util::floor_char_boundary(trimmed, OUTPUT_SUMMARY_CHARS);
+    if trimmed.len() > MAX_OUTPUT_SUMMARY_BYTES {
+        let boundary = trimmed.floor_char_boundary(MAX_OUTPUT_SUMMARY_BYTES);
         format!("{}…", &trimmed[..boundary])
     } else if trimmed.is_empty() {
         "(empty output)".into()
@@ -440,23 +440,15 @@ mod tests {
         }
     }
 
+    /// The ellipsis follows the longest prefix that fits the UTF-8 byte budget.
     #[test]
-    fn summarize_truncates_long_output() {
-        let long = "a".repeat(200);
-        let s = summarize_output(&long);
-        assert!(s.ends_with('…'));
-        assert!(s.len() <= OUTPUT_SUMMARY_CHARS + "…".len());
-    }
-
-    #[test]
-    fn summarize_truncates_cjk_boundary() {
-        // Chinese characters are 3 bytes each in UTF-8.
-        // 160 bytes could land mid-character; must not panic.
-        let cjk = "将".repeat(100); // 300 bytes, well over 160
-        let s = summarize_output(&cjk);
-        assert!(s.ends_with('…'));
-        // Should be on a valid char boundary — no panic is the real test.
-        assert!(s.len() <= OUTPUT_SUMMARY_CHARS + "…".len());
+    fn output_summary_preserves_complete_characters_at_the_byte_limit() {
+        for character in ["a", "将"] {
+            let prefix = character.repeat(MAX_OUTPUT_SUMMARY_BYTES / character.len());
+            assert_eq!(summarize_output(&prefix), prefix);
+            let overflow = format!("{prefix}{character}");
+            assert_eq!(summarize_output(&overflow), format!("{prefix}…"));
+        }
     }
 
     #[test]

@@ -41,33 +41,6 @@ impl Default for Memory {
     }
 }
 
-// ── Builder ───────────────────────────────────────────────────────────────────
-
-/// Assemble a detached conversation from initial provider messages.
-#[derive(Debug, Clone, Default)]
-pub struct MemoryBuilder {
-    /// Initial messages in provider order.
-    messages: Vec<Message>,
-}
-
-impl MemoryBuilder {
-    /// Create a new empty [`MemoryBuilder`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Pre-populate the builder with existing messages.
-    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
-        self.messages = messages;
-        self
-    }
-
-    /// Assign fresh identities to the initial conversation.
-    pub fn build(self) -> Memory {
-        self.messages.into()
-    }
-}
-
 // ── Construction ──────────────────────────────────────────────────────────────
 
 impl Memory {
@@ -79,13 +52,10 @@ impl Memory {
     pub fn with_capacity(cap: usize) -> Self {
         Vec::with_capacity(cap).into()
     }
-    /// Start assembling a detached conversation.
-    pub fn builder() -> MemoryBuilder {
-        MemoryBuilder::new()
-    }
 }
 
 impl From<Vec<Message>> for Memory {
+    /// Preserve message order and assign fresh identities in a detached conversation.
     fn from(messages: Vec<Message>) -> Self {
         Self {
             references: messages
@@ -208,24 +178,20 @@ mod tests {
         Message::new(Role::Assistant, content)
     }
 
+    /// Each initial message needs a revision reference before it can be edited.
     #[test]
     fn constructors_preserve_messages_and_reset_usage() {
-        let msgs = vec![user_msg("a"), assistant_msg("b")];
-        for (case, mem, count) in [
+        let messages = vec![user_msg("a"), assistant_msg("b")];
+        for (case, memory, count) in [
             ("new", Memory::new(), 0),
             ("default", Memory::default(), 0),
             ("capacity", Memory::with_capacity(5), 0),
-            ("empty builder", MemoryBuilder::new().build(), 0),
-            ("from", Memory::from(msgs.clone()), 2),
-            (
-                "builder",
-                Memory::builder().with_messages(msgs.clone()).build(),
-                2,
-            ),
+            ("from", Memory::from(messages.clone()), messages.len()),
         ] {
-            assert_eq!(mem.messages(), &msgs[..count], "{case}");
+            assert_eq!(memory.messages(), &messages[..count], "{case}");
+            assert_eq!(memory.references().len(), count, "{case}");
             assert!(
-                mem.last_usage.is_none() && mem.usage_totals == Default::default(),
+                memory.last_usage.is_none() && memory.usage_totals == Default::default(),
                 "{case}"
             );
         }

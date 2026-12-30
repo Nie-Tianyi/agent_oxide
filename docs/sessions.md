@@ -90,6 +90,10 @@ and synchronous, and avoid re-entering the handle. `read` clones the whole
 conversation. Changes to that copy stay local. Each entry in `messages()`
 has a matching ID and revision in `references()` for edits and replay.
 
+Use `Memory::new()` for an empty detached conversation, `Memory::with_capacity(n)`
+to reserve space, or `Memory::from(messages)` to take ownership of a `Vec<Message>`.
+Use `Session::create_with_messages` when the initial history needs to be recorded.
+
 A shared handle may be attached to one engine. Give hooks and subagents
 `session.shared_memory()` when assembling a session-backed agent.
 After attachment, readers from either session follow the agent across
@@ -355,5 +359,5 @@ arguments and results. Session files still contain the bodies needed for replay.
 
 [micro_compact.rs](../src/extensions/compact/micro_compact.rs) defines
 `DEFAULT_KEEP_RECENT_TOOL_OUTPUTS`. [macro_compact.rs](../src/extensions/compact/macro_compact.rs)
-defines `DEFAULT_COMPACT_TOKEN_LIMIT`, `DEFAULT_COMPACT_CHAR_LIMIT` and
-`DEFAULT_KEEP_LAST_N`. Import both hooks and their constants from `agent_oxide::compact`.
+defines `DEFAULT_COMPACT_TOKEN_LIMIT` and `DEFAULT_KEEP_LAST_N`. Import both
+hooks and their constants from `agent_oxide::compact`.

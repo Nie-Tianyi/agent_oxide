@@ -68,6 +68,34 @@ An optional `.observer(Arc::new(TracingObserver))` emits structured lifecycle
 logs. Read `metrics.snapshot()` on each frame. The event history for a run
 can be checked with `RunSnapshot::from_events(history.run(id).map(|(_, event)| event))`.
 
+### Provider error visibility
+
+The harness decides how much detail each audience sees. For example, an
+authorized developer console might show the provider's explanation for a
+rate limit. A customer-facing app might offer a retry and a support reference
+using the `run_id` from `RunStarted`.
+
+[`ProviderError::Api`](../src/core/provider/error.rs) includes the response
+body in its formatted text. A provider may echo user input or internal URLs.
+Direct callers can match `AgentError::Provider(ProviderError::Api { status, .. })`
+to choose a message by status. In `AgentEvent::RunFailed { error }`, the
+error is already a string. Apply the display policy before forwarding it to a browser or API
+client. Review hook logging separately. `on_llm_error` can see attempts
+that will be retried, and `on_run_finish` can receive the formatted error.
+
+**Subagents can pass errors to the parent model.** `SubagentTool` converts a
+child failure to a tool result. By default the text can reach `ToolFailure`,
+the next parent model request and full session history even if the parent
+run succeeds. To limit these copies, supply a child `LLMClient` that removes
+private details from generation, stream setup and stream item errors while
+preserving error variants and status codes for retries. `BodyPolicy::Mask`
+only changes the stored copy. [Tool error filters](runtime.md#protecting-sensitive-tool-errors)
+apply to tool failures and leave direct model errors and progress untouched.
+
+To test your policy, have a mock `LLMClient` return a unique, harmless marker
+in an API error body. Run it both directly and as a child. Check the UI,
+logs, next parent request and saved tool results for the marker.
+
 ### 2. SKILLs: SkillRegistry
 
 Skills are `.md` files (YAML frontmatter + body) discovered at startup:
@@ -218,7 +246,7 @@ The events you will render:
 | `ToolCall` / `ToolSuccessful` / `ToolFailure` | tool lifecycle |
 | `ToolProgress { id, name, message }` | real-time progress lines |
 | `InterventionRequired(InterventionRequest)` | **user decision needed** |
-| `RunCompleted { answer }` / `RunFailed { error }` | turn outcome |
+| `RunCompleted { answer }` / `RunFailed { error }` | Turn outcome. Check [provider error visibility](#provider-error-visibility) before forwarding failures. |
 | `Done` | sentinel — always last |
 
 ### 6. A minimal CLI

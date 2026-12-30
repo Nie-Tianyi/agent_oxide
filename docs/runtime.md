@@ -222,7 +222,7 @@ Single `mpsc::unbounded_channel`. Variants:
 | `ToolProgress { id, name, message }` | Real-time progress |
 | `InterventionRequired(InterventionRequest)` | Hook needs user decision |
 | `RunCompleted { answer }` | Success |
-| `RunFailed { error }` | Error |
+| `RunFailed { error }` | Formatted error text can contain a provider response body. The [harness controls what to display](harness-ui-guide.md#provider-error-visibility). |
 | `Cancelled` | User cancelled |
 | `Done` | Last event of one turn. Dropping the run future can skip delivery. |
 
@@ -313,3 +313,10 @@ has its own hook chain. Install any required approval, quota and audit hooks
 with `SubagentTool::with_child_hooks`. Child progress offers no reply channel,
 so interactive requests return `InterventionError::Disconnected`. Treat this
 as a denial when a tool needs approval.
+
+A child provider error can become a tool result in the parent's conversation.
+See [provider error visibility](harness-ui-guide.md#provider-error-visibility)
+when deciding what the parent model, users and session readers may see.
+
+A subagent timeout can leave a blocking tool running. Check whether the
+operation took effect before retrying a write.

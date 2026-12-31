@@ -36,9 +36,9 @@
 | --- | --- | --- |
 | events | core | 引擎提供类型化事件和运行身份，无消费者时跳过昂贵载荷构建 |
 | memory | core | 只维护当前上下文及必要统计，无第二份完整历史 |
-| persistence | core | 只定义跨后端的会话抽象、记录契约和通用回放语义 |
-| in_ram、jsonl | core | 随框架提供，应用显式选择后端后才记录 |
-| sqlite、mysql、postgres | core | 各自通过独立 Cargo feature 引入驱动，应用按需连接 |
+| persistence | core | 定义跨后端的会话抽象、记录契约和通用回放语义，组织各存储后端 |
+| in_ram、jsonl | core/persistence | 随框架提供，应用显式选择后端后才记录 |
+| sqlite、mysql、postgres | core/persistence | 各自通过独立 Cargo feature 引入驱动，应用按需连接 |
 | observability | core | 提供运行指标和结构化 tracing 适配，按需订阅，不安装全局日志订阅器 |
 | compact | extensions | Micro、Macro 独立选择，两者默认关闭 |
 | skills、sandbox、subagent、agent_kit | extensions | 保持现有位置，通过核心契约参与记录 |
@@ -59,27 +59,27 @@ src/core/
   memory/          消息身份、版本、上下文有序变更
   observability/   RunMetrics、统计规则、tracing 适配
   persistence/     Session、SessionStore、版本化记录、通用提交与回放契约
-  in_ram/          InRAMStore，进程内会话记录与契约测试参考实现
-  jsonl/           JsonlStore，单文件追加、锁、缓冲、残行恢复
-  sqlite/          SqliteStore，feature = persistence-sqlite
-  mysql/           MySqlStore，后续独立 feature
-  postgres/        PostgresStore，后续独立 feature
+    in_ram/        InRAMStore，进程内会话记录与契约测试参考实现
+    jsonl/         JsonlStore，单文件追加、锁、缓冲、残行恢复
+    sqlite/        SqliteStore，feature = persistence-sqlite
+    mysql/         MySqlStore，后续独立 feature
+    postgres/      PostgresStore，后续独立 feature
 src/extensions/
   compact/         压缩策略、阈值、摘要模型、保留策略
 ~~~
 
-沿用 provider 与 deepseek 的平级布局。每个后端依赖 persistence 并实现 SessionStore。persistence 不导入具体后端类型，文件操作、SQL、驱动错误转换、连接池、物理格式迁移和性能调优均由各后端负责。下游可在自己的 crate 内实现相同契约。
+每个存储后端都是 persistence 的子模块，实现 SessionStore。会话和回放逻辑只依赖通用契约，文件操作、SQL、驱动错误转换、连接池、物理格式迁移和性能调优均由各后端负责。下游可在自己的 crate 内实现相同契约。
 
-在 src/lib.rs 将各模块重新导出到 crate 根，提供 agent_oxide::observability 和 agent_oxide::events 等入口。删除原 extensions 下的 persistence 和 observability 导出。数据库模块与对应的根导出使用相同的 feature 条件。
+src/lib.rs 将 core 的一级模块重新导出到 crate 根，提供 agent_oxide::persistence、agent_oxide::observability 和 agent_oxide::events 等入口。应用从 agent_oxide::persistence 导入存储后端，数据库后端按 feature 启用。
 
 ~~~rust
 use agent_oxide::provider::LLMClient;
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::persistence::{Session, SessionStore};
-use agent_oxide::in_ram::InRAMStore;
-use agent_oxide::jsonl::JsonlStore;
+use agent_oxide::persistence::in_ram::InRAMStore;
+use agent_oxide::persistence::jsonl::JsonlStore;
 // 在 agent_oxide 依赖上启用 persistence-sqlite 后可用
-use agent_oxide::sqlite::SqliteStore;
+use agent_oxide::persistence::sqlite::SqliteStore;
 ~~~
 
 引擎执行路径只认识事件、观察者和记录接口。组装层连接 Session 与 EngineContext。观测和存储彼此独立，任何一方关闭都不影响另一方。核心事件不引用 CompactHook、SkillHook 或具体数据库类型。数据库驱动按 feature 启用，选型前验证 Rust 1.100、许可证及现有 unsafe 约束。
@@ -408,12 +408,12 @@ let final_answer = combine_run_and_close(run_result, close_result)?;
 | --- | --- | --- |
 | 0 基线 | 开发指南、engine/agent.rs、memory/buffer.rs、extensions/compact、observability、persistence | 落实教学代码标准。记录流式与普通运行、Hook 顺序、Done、旧 JSON 样本和并行工具的现状，标出预期改变的顺序。记录无订阅者性能基线 |
 | 1 模块边界 | core/mod.rs、extensions/mod.rs、lib.rs、core/events、两个 Builder | 迁移 persistence 和 observability，直接切换导入路径。引入实际运行 ID 和观察、记录接口。无存储配置不创建目录或后台任务 |
-| 2 最小闭环 | core/persistence、core/in_ram、engine/agent.rs、memory | 用 InRAMStore 接通 Session 与回放器，覆盖用户消息、LLM、工具、终态。验证同一实例重开、去重、冲突及错误传播，全程无文件 I/O |
-| 3 JSONL | core/jsonl、lib.rs | 复用 InRAMStore 的通用契约测试。一个文件完成多轮追加、关闭、跨进程重开。对残行、损坏、并发打开、磁盘写入失败和确认丢失注入故障。Loomis 完成联调准备 |
+| 2 最小闭环 | core/persistence、core/persistence/in_ram、engine/agent.rs、memory | 用 InRAMStore 接通 Session 与回放器，覆盖用户消息、LLM、工具、终态。验证同一实例重开、去重、冲突及错误传播，全程无文件 I/O |
+| 3 JSONL | core/persistence/jsonl、persistence/mod.rs | 复用 InRAMStore 的通用契约测试。一个文件完成多轮追加、关闭、跨进程重开。对残行、损坏、并发打开、磁盘写入失败和确认丢失注入故障。Loomis 完成联调准备 |
 | 4 上下文与切换 | memory、compact/mod.rs、skills/skill_hook.rs、agent_kit/context.rs、generation.rs、Loomis | 同一 Run 内多次 Micro 与 Macro 压缩，原始消息可查，重开后的下一次请求上下文逐项一致。关闭压缩也通过。此时才将 Loomis 默认写入切换到 JSONL，同步移除旧快照路径 |
 | 5 观测与日志 | engine 调用边界、observability、subagent/tool.rs | 实测 attempt、Length、并行工具耗时和拒绝。在线与回放指标一致。逐处去除重复业务日志，保留内部诊断 |
 | 6 双仓验收 | Loomis、示例、README、CHANGELOG、Harness 指南 | 两个工作区分别通过格式、Clippy 和测试，完成 Loomis 端到端验收。确认无旧接口依赖、无双写，标明中断与脱敏限制 |
-| 7 SQLite | Cargo.toml、core/sqlite、lib.rs、CI 特性矩阵 | 与 JSONL 复用契约套件，同一组事件恢复结果一致。默认依赖树无数据库驱动 |
+| 7 SQLite | Cargo.toml、core/persistence/sqlite、persistence/mod.rs、CI 特性矩阵 | 与 JSONL 复用契约套件，同一组事件恢复结果一致。默认依赖树无数据库驱动 |
 | 8 后续后端 | core/postgres、core/mysql、各自 feature 与根导出 | 每个后端单独验证真实事务、并发、迁移、断线后重试和查询性能，按需求发布 |
 
 PR 0–4 是历史完整性的关键路径。在所有上下文写入点接通前，PR 2–3 只在测试和显式联调中使用新路径，避免给真实会话留下不完整轨迹。PR 5 的计时和指标工作可在 PR 2 后开展，PR 6 依赖 PR 4、5。数据库接入不阻塞首版。检查点、数据库查询下推和压缩编码只在基准说明值得时加入。

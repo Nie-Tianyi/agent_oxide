@@ -135,7 +135,7 @@ async fn drive_session_writer<W: SessionWriter>(
 /// Exclusive session with a restored context and a single asynchronous writer.
 ///
 /// ```
-/// use agent_oxide::{in_ram::InRAMStore, persistence::{Session,StoreError}};
+/// use agent_oxide::persistence::{Session, StoreError, in_ram::InRAMStore};
 /// use std::sync::Arc;
 /// # #[tokio::main(flavor="current_thread")]
 /// # async fn main() -> Result<(),StoreError> {
@@ -351,7 +351,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::in_ram::{InRAMStore, InRAMWriter};
+    use crate::persistence::in_ram::{InRAMStore, InRAMWriter};
 
     /// Wrap a real log with a single acknowledgement failure.
     struct LostAck {

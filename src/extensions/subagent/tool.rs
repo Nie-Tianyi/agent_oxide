@@ -746,7 +746,7 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir()?;
-        let store = Arc::new(crate::jsonl::JsonlStore::new(directory.path()));
+        let store = Arc::new(crate::persistence::jsonl::JsonlStore::new(directory.path()));
         let session = Session::create(store.clone()).await?;
         let id = session.id();
         let mut definition = sample_def("research", "task", &[]);

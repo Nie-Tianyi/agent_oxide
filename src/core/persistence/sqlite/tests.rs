@@ -168,7 +168,7 @@ async fn session_lock_survives_independent_processes() -> TestResult {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "core::sqlite::tests::session_lock_survives_independent_processes",
+                "core::persistence::sqlite::tests::session_lock_survives_independent_processes",
             ])
             .env("OXIDE_SQLITE_TEST_PATH", &path)
             .env("OXIDE_SQLITE_TEST_ID", id.as_str())

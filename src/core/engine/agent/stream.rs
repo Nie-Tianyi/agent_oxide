@@ -383,7 +383,7 @@ mod tests {
                 Err(error),
             ];
             // A failed stream retains the user turn but no assistant preview.
-            let store = Arc::new(crate::in_ram::InRAMStore::new());
+            let store = Arc::new(crate::persistence::in_ram::InRAMStore::new());
             let session = crate::persistence::Session::create(store.clone())
                 .await
                 .unwrap();
@@ -484,9 +484,9 @@ mod tests {
             Err(AgentError::StreamTimeout)
         ));
 
-        use crate::persistence::{Session, load_trajectory};
+        use crate::persistence::{Session, in_ram::InRAMStore, load_trajectory};
         let entered = Arc::new(tokio::sync::Notify::new());
-        let store = Arc::new(crate::in_ram::InRAMStore::new());
+        let store = Arc::new(InRAMStore::new());
         let session = Session::create(store.clone()).await?;
         let id = session.id();
         let (stop, signal) = tokio::sync::watch::channel(false);

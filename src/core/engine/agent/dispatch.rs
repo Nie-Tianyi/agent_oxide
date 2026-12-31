@@ -770,7 +770,7 @@ mod tests {
                 unreachable!("non-streaming fixture")
             }
         }
-        let store = Arc::new(crate::in_ram::InRAMStore::new());
+        let store = Arc::new(crate::persistence::in_ram::InRAMStore::new());
         let session = Session::create(store.clone()).await?;
         let id = session.id();
         let inputs = Arc::default();
@@ -872,9 +872,8 @@ mod tests {
     async fn retries_length_and_trailing_usage_match_each_replayed_run()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
-            jsonl::JsonlStore,
             observability::{RunMetrics, RunSnapshot, RunState, TracingObserver},
-            persistence::{Session, load_trajectory},
+            persistence::{Session, jsonl::JsonlStore, load_trajectory},
         };
         let directory = tempfile::tempdir()?;
         let store = Arc::new(JsonlStore::new(directory.path()));

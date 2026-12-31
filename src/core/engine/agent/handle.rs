@@ -326,10 +326,12 @@ mod tests {
     /// Closed, which must not replace the original confirmed position or cause.
     #[tokio::test]
     async fn shutdown_clones_share_the_first_record_failure() -> TestResult {
+        use crate::persistence::{Session, jsonl::JsonlStore};
+
         let dir = tempfile::tempdir()?;
         let limit = std::num::NonZeroUsize::new(1200).ok_or("invalid test limit")?;
-        let store = Arc::new(crate::jsonl::JsonlStore::new(dir.path()).with_max_batch_bytes(limit));
-        let session = crate::persistence::Session::create(store).await?;
+        let store = Arc::new(JsonlStore::new(dir.path()).with_max_batch_bytes(limit));
+        let session = Session::create(store).await?;
         let (handle, mut events) = Agent::builder(client(), "test")
             .session(session)
             .build()?
@@ -654,7 +656,7 @@ mod tests {
     /// during the same wait must cancel promptly and release the session writer.
     #[tokio::test]
     async fn prepared_input_and_shutdown_replay_at_confirmed_boundaries() -> TestResult {
-        use crate::{in_ram::InRAMStore, persistence::Session};
+        use crate::persistence::{Session, in_ram::InRAMStore};
         for close in [false, true] {
             let store = Arc::new(InRAMStore::new());
             let session = Session::create(store.clone()).await?;

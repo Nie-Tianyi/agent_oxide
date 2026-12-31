@@ -60,6 +60,7 @@ use agent_oxide::compact::{
     MacroCompactHook, MicroCompactHook,
 };
 use agent_oxide::observability::{RunMetrics, TracingObserver};
+use agent_oxide::persistence::{Session, jsonl::JsonlStore};
 use agent_oxide::sandbox::audit_logger::AuditLogger;
 use agent_oxide::sandbox::resource_tracker::ResourceTracker;
 use agent_oxide::sandbox::{SandboxConfig, SandboxHook, ShellFilter, ShellTool, WorkspaceFs};
@@ -69,7 +70,6 @@ use agent_oxide::tools::ToolError;
 use agent_oxide::{
     Agent, AgentEvent, DeepSeekClient, InterventionResponse, Message, Role, ToolRegistry, tool,
 };
-use agent_oxide::{jsonl::JsonlStore, persistence::Session};
 
 // ── Configuration ────────────────────────────────────────────────────────────
 

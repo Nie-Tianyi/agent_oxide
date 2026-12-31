@@ -890,7 +890,7 @@ mod tests {
                     ))],
                 ]);
                 let executed = Arc::new(AtomicBool::new(false));
-                let store = Arc::new(crate::in_ram::InRAMStore::new());
+                let store = Arc::new(crate::persistence::in_ram::InRAMStore::new());
                 let session = crate::persistence::Session::create(store.clone())
                     .await
                     .unwrap();

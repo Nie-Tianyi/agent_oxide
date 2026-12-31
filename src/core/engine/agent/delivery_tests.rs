@@ -5,6 +5,7 @@ use super::{Agent, AgentError, AgentEvent};
 use crate::engine::{AgentHook, EngineContext};
 use crate::events::{EventKind, RecordError};
 use crate::memory::SharedMemory;
+use crate::persistence::{Session, StoreError, in_ram::InRAMStore};
 use crate::provider::{Message, Role, ToolCall};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -382,10 +383,6 @@ async fn failed_tool_commits_release_hooks_and_never_publish_half_a_group() -> R
 /// A dropped run cannot allow a later request to bypass an unresolved write.
 #[tokio::test]
 async fn overlapping_and_abandoned_session_runs_require_reopen() {
-    use crate::{
-        in_ram::InRAMStore,
-        persistence::{Session, StoreError},
-    };
     let store = Arc::new(InRAMStore::new());
     let session = Session::create(store.clone()).await.unwrap();
     let id = session.id();
@@ -419,7 +416,6 @@ async fn overlapping_and_abandoned_session_runs_require_reopen() {
 /// A session exclusively supplies the initial context and recorder.
 #[tokio::test]
 async fn session_rejects_conflicting_prompt_or_recorder() {
-    use crate::{in_ram::InRAMStore, persistence::Session};
     let store = Arc::new(InRAMStore::new());
     let session = Session::create(store.clone()).await.unwrap();
     assert!(matches!(
@@ -442,7 +438,6 @@ async fn session_rejects_conflicting_prompt_or_recorder() {
 #[tokio::test]
 async fn simple_builder_rejects_duplicate_sessions_and_session_recorders()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{in_ram::InRAMStore, persistence::Session};
     let store = Arc::new(InRAMStore::new());
     let first = Session::create(store.clone()).await?;
     let second = Session::create(store.clone()).await?;

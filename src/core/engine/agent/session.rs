@@ -88,6 +88,7 @@ mod tests {
     use super::super::test_support::client;
     use super::*;
     use crate::engine::EngineContext;
+    use crate::persistence::{Session, SessionStore, in_ram::InRAMStore};
     use crate::provider::Message;
     use std::sync::Arc;
 
@@ -115,7 +116,7 @@ mod tests {
     #[tokio::test]
     async fn switching_sessions_preserves_readers_and_isolates_history()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{PendingHints, in_ram::InRAMStore, persistence::Session};
+        use crate::PendingHints;
         let store = Arc::new(InRAMStore::new());
         let original = Session::create(store.clone()).await?;
         let original_id = original.id();
@@ -173,10 +174,6 @@ mod tests {
     #[tokio::test]
     async fn clear_and_rename_survive_reopen_without_resetting_usage()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{
-            in_ram::InRAMStore,
-            persistence::{Session, SessionStore},
-        };
         let store = Arc::new(InRAMStore::new());
         let session = Session::create(store.clone()).await?;
         let id = session.id();
@@ -210,10 +207,7 @@ mod tests {
     #[tokio::test]
     async fn rename_requires_session_and_masks_private_title()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{
-            in_ram::InRAMStore,
-            persistence::{BodyPolicy, Session, SessionStore, StoreError},
-        };
+        use crate::persistence::{BodyPolicy, StoreError};
         let detached = Agent::builder(client(), "model").build()?;
         assert!(matches!(
             detached.rename_session("unused").await,

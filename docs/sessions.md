@@ -33,8 +33,8 @@ store across runs. No directory, file, title generation or network service
 is needed for storage.
 
 ```rust,no_run
-use agent_oxide::{Agent, LLMClient, Message, Role, in_ram::InRAMStore};
-use agent_oxide::persistence::{Session, load_trajectory};
+use agent_oxide::{Agent, LLMClient, Message, Role};
+use agent_oxide::persistence::{Session, in_ram::InRAMStore, load_trajectory};
 use std::sync::Arc;
 
 async fn evaluate(client: impl LLMClient) -> Result<(), Box<dyn std::error::Error>> {
@@ -134,7 +134,7 @@ the blueprint prompt when creating it. Restored sessions own their prompt.
 ## JSONL sessions
 
 To keep sessions across restarts, replace the store in the example above with
-`Arc::new(agent_oxide::jsonl::JsonlStore::default())`. Each session has one
+`Arc::new(agent_oxide::persistence::jsonl::JsonlStore::default())`. Each session has one
 `.agent/sessions/<uuid>.jsonl` file. Use `JsonlStore::new(directory)` for
 a custom directory. Save the UUID and use `Session::open` with a fresh store
 after restart. Keep the directory private. Prompts and tool output are plaintext.
@@ -166,7 +166,7 @@ build has no database dependency. Open a local file in an existing private
 directory and share the store across sessions.
 
 ```rust
-use agent_oxide::{persistence::Session, sqlite::SqliteStore};
+use agent_oxide::persistence::{Session, sqlite::SqliteStore};
 use std::sync::Arc;
 
 async fn resume() -> Result<(), Box<dyn std::error::Error>> {
@@ -239,7 +239,7 @@ durable resumption. `list_session_ids` lists filenames without reading their
 bodies, so callers can handle an error for one file and continue with others.
 
 ```rust,no_run
-use agent_oxide::{jsonl::JsonlStore, persistence::{SessionQuery, SessionStore, StoreError}};
+use agent_oxide::persistence::{SessionQuery, SessionStore, StoreError, jsonl::JsonlStore};
 use std::num::NonZeroUsize;
 
 # async fn inspect() -> Result<(), StoreError> {

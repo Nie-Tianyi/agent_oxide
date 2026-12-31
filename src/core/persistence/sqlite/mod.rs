@@ -6,7 +6,7 @@
 //! `.locks` directory while in use. Each writer owns one OS lock until close.
 //!
 //! ```no_run
-//! use agent_oxide::{sqlite::SqliteStore, persistence::Session};
+//! use agent_oxide::persistence::{Session, sqlite::SqliteStore};
 //! use std::sync::Arc;
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let store = Arc::new(SqliteStore::open("sessions.db").await?);

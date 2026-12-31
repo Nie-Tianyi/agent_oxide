@@ -8,6 +8,11 @@ use super::{Agent, AgentEvent, RunOutcome};
 use crate::engine::{AgentHook, EngineContext};
 use crate::events::EventKind;
 use crate::memory::SharedMemory;
+#[cfg(feature = "persistence-sqlite")]
+use crate::persistence::sqlite::SqliteStore;
+use crate::persistence::{
+    Session, SessionStore, in_ram::InRAMStore, jsonl::JsonlStore, load_trajectory,
+};
 use crate::provider::{
     CompletionRequest, CompletionResponse, LLMClient, Message, ProviderError, Role, StreamChunk,
 };
@@ -89,9 +94,7 @@ async fn auxiliary_calls_preserve_order_usage_and_failure_on_replay()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::{
         HookContext,
-        in_ram::InRAMStore,
         observability::{RunMetrics, RunSnapshot},
-        persistence::{Session, load_trajectory},
     };
 
     /// Complete two startup requests and one failed profile request.
@@ -183,11 +186,7 @@ async fn auxiliary_calls_preserve_order_usage_and_failure_on_replay()
 #[tokio::test]
 async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        compact::MacroCompactHook,
-        jsonl::JsonlStore,
-        persistence::{Session, load_trajectory},
-    };
+    use crate::compact::MacroCompactHook;
     /// Both gates signal before waiting indefinitely.
     struct Gate(Arc<tokio::sync::Notify>);
     #[crate::async_trait]
@@ -280,11 +279,7 @@ async fn interrupted_summary_and_finish_reopen_at_confirmed_context()
 #[tokio::test]
 async fn cold_replay_preserves_original_tools_and_every_compacted_request()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        compact::{MacroCompactHook, MicroCompactHook},
-        jsonl::JsonlStore,
-        persistence::{Session, load_trajectory},
-    };
+    use crate::compact::{MacroCompactHook, MicroCompactHook};
     for compact in [true, false] {
         let directory = tempfile::tempdir()?;
         let store = || Arc::new(JsonlStore::new(directory.path()));
@@ -320,7 +315,7 @@ async fn cold_replay_preserves_original_tools_and_every_compacted_request()
         agent.close().await.unwrap();
         let history = load_trajectory(store().as_ref(), id.clone()).await.unwrap();
         #[cfg(feature = "persistence-sqlite")]
-        let history = crate::sqlite::tests::reopen_copy(&history).await?;
+        let history = crate::persistence::sqlite::tests::reopen_copy(&history).await?;
         let live = metrics.snapshot();
         assert_eq!(live.auxiliary_calls, if compact { 3 } else { 0 });
         assert_eq!(
@@ -396,7 +391,6 @@ async fn cold_replay_preserves_original_tools_and_every_compacted_request()
 
 #[tokio::test]
 async fn jsonl_replays_a_tool_group_after_cold_open() {
-    use crate::{jsonl::JsonlStore, persistence::Session};
     let directory = tempfile::tempdir().unwrap();
     let store = || Arc::new(JsonlStore::new(directory.path()));
     let session = Session::create(store()).await.unwrap();
@@ -423,28 +417,20 @@ async fn jsonl_replays_a_tool_group_after_cold_open() {
 #[tokio::test]
 async fn session_reopens_with_original_context_and_continues_without_duplicate_prompt()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        in_ram::InRAMStore,
-        persistence::{Session, load_trajectory, restore_memory},
-    };
+    use crate::persistence::restore_memory;
     for streaming in [false, true] {
         exercise(Arc::new(InRAMStore::new()), streaming).await;
         #[cfg(feature = "persistence-sqlite")]
         {
             let directory = tempfile::tempdir()?;
-            let store =
-                crate::sqlite::SqliteStore::open(directory.path().join("sessions.db")).await?;
+            let store = SqliteStore::open(directory.path().join("sessions.db")).await?;
             exercise(Arc::new(store), streaming).await;
         }
         let directory = tempfile::tempdir()?;
-        exercise(
-            Arc::new(crate::jsonl::JsonlStore::new(directory.path())),
-            streaming,
-        )
-        .await;
+        exercise(Arc::new(JsonlStore::new(directory.path())), streaming).await;
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
-    async fn exercise<S: crate::persistence::SessionStore>(store: Arc<S>, streaming: bool) {
+    async fn exercise<S: SessionStore>(store: Arc<S>, streaming: bool) {
         let session =
             Session::create_with_messages(store.clone(), vec![Message::new(Role::System, "seed")])
                 .await
@@ -543,7 +529,6 @@ impl AgentHook for MarkReply {
 #[tokio::test]
 async fn ordered_reply_edits_survive_cold_replay_and_idle_clear()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{jsonl::JsonlStore, persistence::Session};
     let directory = tempfile::tempdir()?;
     let store = || Arc::new(JsonlStore::new(directory.path()));
     let session = Session::create(store()).await?;
@@ -594,10 +579,7 @@ async fn ordered_reply_edits_survive_cold_replay_and_idle_clear()
 #[tokio::test]
 async fn image_history_survives_session_reopen_and_follow_up()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{
-        ContentBlock, Image, MessageContent,
-        persistence::{Session, SessionStore},
-    };
+    use crate::{ContentBlock, Image, MessageContent};
     /// The first run records the structured payload. The second run sends it again.
     async fn exercise<S: SessionStore>(store: Arc<S>) -> Result<(), Box<dyn std::error::Error>> {
         let session = Session::create(store.clone()).await?;
@@ -629,12 +611,12 @@ async fn image_history_survives_session_reopen_and_follow_up()
         assert_eq!(sent[0][2].content, "color?");
         Ok(())
     }
-    exercise(Arc::new(crate::in_ram::InRAMStore::new())).await?;
+    exercise(Arc::new(InRAMStore::new())).await?;
     let directory = tempfile::tempdir()?;
-    exercise(Arc::new(crate::jsonl::JsonlStore::new(directory.path()))).await?;
+    exercise(Arc::new(JsonlStore::new(directory.path()))).await?;
     #[cfg(feature = "persistence-sqlite")]
     exercise(Arc::new(
-        crate::sqlite::SqliteStore::open(directory.path().join("images.db")).await?,
+        SqliteStore::open(directory.path().join("images.db")).await?,
     ))
     .await?;
     Ok(())

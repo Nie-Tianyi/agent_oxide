@@ -2,11 +2,10 @@
 //! separately so an active JSONL lease cannot hide unrelated sessions.
 use agent_oxide::{
     events::SessionId,
-    jsonl::JsonlStore,
     persistence::{
-        SessionMetadata, SessionQuery, SessionStore, StoreError, Trajectory, load_trajectory,
+        SessionMetadata, SessionQuery, SessionStore, StoreError, Trajectory, jsonl::JsonlStore,
+        load_trajectory, sqlite::SqliteStore,
     },
-    sqlite::SqliteStore,
 };
 use axum::{
     Json,

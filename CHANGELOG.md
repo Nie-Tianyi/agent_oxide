@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking** — Import session backends from
+  `agent_oxide::persistence::{in_ram, jsonl, sqlite}`. The crate root, `core`
+  and prelude no longer export these modules directly. Import `SqliteStore`
+  from `agent_oxide::persistence::sqlite` with `persistence-sqlite` enabled.
+  Existing JSONL files and SQLite databases need no migration.
+
 - Raised the minimum supported Rust version from 1.88 to 1.100 for both
   workspace crates. The edition remains 2024. Removed the Rust 1.88
   compatibility cap on `uuid` 1.x.

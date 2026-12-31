@@ -399,7 +399,7 @@ async fn second_process_resumes_only_after_close() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "core::jsonl::tests::second_process_resumes_only_after_close",
+                "core::persistence::jsonl::tests::second_process_resumes_only_after_close",
             ])
             .env("OXIDE_JSONL_TEST_ROOT", root.path())
             .env("OXIDE_JSONL_TEST_ID", id.as_str())

@@ -78,9 +78,8 @@ mod tests {
     use super::*;
     use crate::{
         Agent, DeepSeekClient, Role,
-        jsonl::JsonlStore,
         memory::ContextOperation,
-        persistence::{Session, SessionStore, StoreError, load_trajectory},
+        persistence::{Session, SessionStore, StoreError, jsonl::JsonlStore, load_trajectory},
         provider::ToolCall,
     };
     use std::fs;

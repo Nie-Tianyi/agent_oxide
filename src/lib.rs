@@ -34,9 +34,8 @@
 //!
 //! # Module layout
 //!
-//! The source is organized as [`core`] (engine layer) and [`extensions`]
-//! (optional capabilities); every module is re-exported at the crate root,
-//! so the public API is flat — `agent_oxide::provider`, `agent_oxide::sandbox`, …
+//! The crate root re-exports the top-level modules of [`core`] and [`extensions`].
+//! Session storage backends live under [`persistence`].
 //!
 //! | Module | Role |
 //! |--------|------|
@@ -45,15 +44,15 @@
 //! | [`memory`] | Conversation memory buffer |
 //! | [`tools`] | `Tool` trait, `ToolRegistry`, `#[tool]` macro |
 //! | [`events`] | Execution facts, observers and recorders |
-//! | [`jsonl`] | Append-only session files |
-//! | `sqlite` | Transactional sessions with `persistence-sqlite` |
-//! | [`in_ram`] | Process-local session storage |
+//! | [`persistence`] | Session recording and replay |
+//! | [`persistence::in_ram`] | Process-local session storage |
+//! | [`persistence::jsonl`] | Append-only session files |
+//! | `persistence::sqlite` | Transactional sessions with `persistence-sqlite` |
 //! | [`engine`] | Agent ReAct loop, `AgentHook`, `AgentEvent` |
 //! | [`util`] | Shared utilities (`iso8601_now`) |
 //! | [`agent_kit`] | NVIDIA OO Agents-style ergonomics |
 //! | [`compact`] | Compaction hooks (micro/macro) |
 //! | [`observability`] | Full-chain tracing |
-//! | [`persistence`] | Conversation save/load |
 //! | [`sandbox`] | 5-layer security sandbox |
 //! | [`skills`] | Skill discovery, registry, `SkillTool` + `SkillHook` |
 //! | [`subagent`] | Spawn child agents as tools |
@@ -69,16 +68,10 @@ extern crate self as agent_oxide;
 pub mod core;
 /// Typed engine lifecycle events and delivery contracts.
 pub use core::events;
-/// Explicitly selected process-local session storage.
-pub use core::in_ram;
-/// Explicitly selected file-backed session storage.
-pub use core::jsonl;
 /// Confirmed run statistics and opt-in tracing.
 pub use core::observability;
-/// Conversation persistence — save/load threads.
+/// Session storage backends, recording and replay.
 pub use core::persistence;
-#[cfg(feature = "persistence-sqlite")]
-pub use core::sqlite;
 
 /// LLM provider abstraction — `LLMClient` trait and shared types.
 pub use core::provider;
@@ -154,14 +147,12 @@ pub use serde_json;
 
 /// Convenience prelude — the most commonly used types and macros.
 pub mod prelude {
-    #[cfg(feature = "persistence-sqlite")]
-    pub use crate::sqlite::{self, SqliteStore};
     pub use crate::{
         Agent, AgentBuilder, AgentHandle, AgentHook, AsyncTool, BlockingTool, ContentBlock,
         DeepSeekClient, HookContext, Image, ImageDetail, IntoRegisteredTool, LLMClient, Memory,
         Message, MessageContent, ReasoningEffort, RegisteredTool, Role, SharedMemory, Tool,
         ToolContext, ToolOutcome, ToolRegistry, UserCommand, UserCommandError, UserCommandSender,
-        agent_impl, agent_kit, compact, deepseek, engine, events, in_ram, jsonl, memory,
-        observability, persistence, provider, sandbox, skills, subagent, tool, tools, util,
+        agent_impl, agent_kit, compact, deepseek, engine, events, memory, observability,
+        persistence, provider, sandbox, skills, subagent, tool, tools, util,
     };
 }

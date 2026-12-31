@@ -17,7 +17,7 @@
 //! # async fn demo(client: DeepSeekClient) -> Result<(), Box<dyn std::error::Error>> {
 //! use agent_oxide::subagent::{SubagentRegistry, register_subagents};
 //! let model = "deepseek-chat";
-//! use agent_oxide::{in_ram::InRAMStore, persistence::Session};
+//! use agent_oxide::persistence::{Session, in_ram::InRAMStore};
 //! let session = Session::create(std::sync::Arc::new(InRAMStore::new())).await?;
 //! let memory = session.shared_memory();
 //! let registry = SubagentRegistry::discover(&["./agents".into()]);

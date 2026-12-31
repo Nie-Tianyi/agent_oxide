@@ -82,8 +82,10 @@ Independent calls can run concurrently. The UI receives results as they
 finish, while the next model request preserves the original call order.
 
 History stays in memory by default. Attach a [session](docs/sessions.md) to
-resume across restarts with JSONL or SQLite. SQLite requires the
-`persistence-sqlite` feature.
+record and replay runs. Choose a backend under
+[`agent_oxide::persistence`](src/core/persistence/mod.rs) for process-local
+replay (`in_ram::InRAMStore`) or recovery across restarts (`jsonl::JsonlStore`
+or `sqlite::SqliteStore`). SQLite requires the `persistence-sqlite` feature.
 
 ## Inspect saved sessions
 

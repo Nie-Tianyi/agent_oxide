@@ -4,11 +4,11 @@
 use agent_oxide::{
     Agent, DeepSeekClient, Message, Role,
     events::{CommitReceipt, SessionId},
-    jsonl::{JsonlStore, JsonlWriter},
     memory::ContextOperation,
     persistence::{
         OpenWriterRequest, ReadWindow, RecordBatch, RecordPage, Session, SessionMetadata,
         SessionPage, SessionQuery, SessionStore, SessionWriter, StoreError,
+        jsonl::{JsonlStore, JsonlWriter},
     },
 };
 use std::{

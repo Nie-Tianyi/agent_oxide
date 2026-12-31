@@ -253,7 +253,7 @@ struct JsonlSessionState {
 /// Directory-backed storage. Construction does no I/O.
 ///
 /// ```
-/// use agent_oxide::{jsonl::JsonlStore,persistence::Session};
+/// use agent_oxide::persistence::{Session, jsonl::JsonlStore};
 /// use std::sync::Arc;
 /// # #[tokio::main(flavor="current_thread")]
 /// # async fn main()->Result<(),Box<dyn std::error::Error>>{

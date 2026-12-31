@@ -407,7 +407,7 @@ mod tests {
     /// A prepared session supplies both the identity and the full initial history.
     #[tokio::test]
     async fn session_preserves_identity_and_seed_order() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{in_ram::InRAMStore, persistence::Session};
+        use crate::persistence::{Session, in_ram::InRAMStore};
 
         // Distinct roles make reordering or duplicating the seed observable.
         let seed = vec![

@@ -644,10 +644,7 @@ mod tests {
     #[tokio::test]
     async fn filtered_tool_failure_reaches_hooks_ui_and_replay_without_private_details()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{
-            in_ram::InRAMStore,
-            persistence::{Session, load_trajectory},
-        };
+        use crate::persistence::{Session, in_ram::InRAMStore, load_trajectory};
         for (fail_filter, expected) in [
             (false, "Verify access before retrying"),
             (true, "Tool execution failed. Error details withheld."),
@@ -1002,14 +999,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn parallel_results_follow_completion_but_memory_keeps_request_order()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::tools::Tool;
-        use crate::{
-            in_ram::InRAMStore,
-            persistence::{
-                OpenWriterRequest, Session, SessionStore, SessionWriter, StoreError,
-                load_trajectory,
-            },
+        use crate::persistence::{
+            OpenWriterRequest, Session, SessionStore, SessionWriter, StoreError,
+            in_ram::InRAMStore, load_trajectory,
         };
+        use crate::tools::Tool;
         /// The async branch waits for its blocking peer before completing.
         struct Batch(Arc<tokio::sync::Notify>);
         /// Wake the slow call from the blocking pool under the same concurrency limit.

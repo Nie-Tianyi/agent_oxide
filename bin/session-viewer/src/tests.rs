@@ -7,13 +7,11 @@ use agent_oxide::{
         AttemptFailure, BatchId, ChildRun, EngineEvent, EventKind, FailureStage, RecordedMessage,
         TokenTotals, ToolExecution, ToolStatus,
     },
-    jsonl::JsonlStore,
     memory::ContextOperation,
     persistence::{
         BodyPolicy, OpenWriterRequest, RecordBatch, Session, SessionRecord, SessionStore,
-        SessionWriter, Trajectory,
+        SessionWriter, Trajectory, jsonl::JsonlStore, sqlite::SqliteStore,
     },
-    sqlite::SqliteStore,
 };
 use serde_json::json;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};

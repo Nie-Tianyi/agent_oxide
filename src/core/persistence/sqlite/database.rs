@@ -1,11 +1,12 @@
-//! All SQL and filesystem calls execute on the owning worker. Batch headers,
-//! records and catalog changes become visible in the same transaction.
+//! The worker owns the connection and commits batch headers, records and catalog
+//! changes in one transaction. If a writer is abandoned, the last lease owner
+//! releases the file lock, even when the worker can no longer accept jobs.
 
 use super::*;
 use crate::persistence::wire::RecordV1;
 use sqlite_driver::{Connection, OpenFlags, State, Statement};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     num::NonZeroU64,
     path::PathBuf,
 };
@@ -75,6 +76,45 @@ fn io_error<'a>(
     }
 }
 
+/// Exclusive lock shared by a writer and its queued appends. A fork can leave
+/// another descriptor referring to the same Linux flock after our file closes.
+pub(super) struct SessionLease {
+    /// Taken on release so a subsequent drop cannot unlock twice.
+    file: Option<File>,
+    /// Identify the affected session lock in filesystem errors.
+    path: PathBuf,
+}
+
+impl SessionLease {
+    /// Unlock explicitly and close our descriptor even if the OS reports an error.
+    pub(super) fn release(&mut self) -> Result<(), StoreError> {
+        if let Some(file) = self.file.take() {
+            fs2::FileExt::unlock(&file).map_err(io_error(&self.path, "unlock session"))?;
+        }
+        Ok(())
+    }
+
+    /// Simulate a descriptor inherited across fork without extending the Rust lease.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn duplicate_descriptor(&self) -> Result<File, StoreError> {
+        self.file
+            .as_ref()
+            .ok_or(StoreError::Closed)?
+            .try_clone()
+            .map_err(io_error(&self.path, "duplicate session lock"))
+    }
+}
+
+impl Drop for SessionLease {
+    /// Cover failed creation, cancelled opens and writers dropped without close.
+    /// Preserve the caller's original error when there is no waiter for cleanup.
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            tracing::warn!(%error, "failed to release dropped SQLite session lock");
+        }
+    }
+}
+
 impl Database {
     /// Only writable opens may initialize an empty file or configure WAL.
     pub(super) fn open(path: &Path, read_only: bool) -> DbResult<Self> {
@@ -125,7 +165,7 @@ impl Database {
     }
 
     /// Keep the lock inode stable across close and process death. Never unlink it.
-    pub(super) fn acquire(&mut self, request: OpenWriterRequest) -> DbResult<File> {
+    pub(super) fn acquire(&mut self, request: OpenWriterRequest) -> DbResult<SessionLease> {
         let id = match &request {
             OpenWriterRequest::CreateNew(first) => {
                 if first.expected_last_sequence() != 0 {
@@ -150,14 +190,14 @@ impl Database {
         let directory = PathBuf::from(directory);
         fs::create_dir_all(&directory).map_err(io_error(&directory, "create lock directory"))?;
         let path = directory.join(format!("{}.lock", id.as_str()));
-        let lease = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(&path)
             .map_err(io_error(&path, "open lease"))?;
-        if let Err(error) = fs2::FileExt::try_lock_exclusive(&lease) {
+        if let Err(error) = fs2::FileExt::try_lock_exclusive(&file) {
             if error.kind() == std::io::ErrorKind::WouldBlock
                 || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
             {
@@ -165,6 +205,11 @@ impl Database {
             }
             return Err(io_error(&path, "lock session")(error).into());
         }
+        // Guard the lock before the first fallible write, including creation.
+        let lease = SessionLease {
+            file: Some(file),
+            path,
+        };
         if let OpenWriterRequest::CreateNew(first) = request {
             self.append(&first, true)?;
         }

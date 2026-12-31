@@ -144,6 +144,37 @@ async fn abort_and_busy_preserve_the_previous_commit() -> TestResult {
     Ok(())
 }
 
+/// Keep a duplicate descriptor open across close to reproduce Linux fork
+/// inheritance without depending on the timing of another test's child process.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn close_releases_session_lock_while_a_duplicate_is_open() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("inherited.db");
+    let owner = Arc::new(SqliteStore::open(&path).await?);
+    let competing = SqliteStore::open(&path).await?;
+    let session = Session::create(owner.clone()).await?;
+    let id = session.id();
+    session.close().await?;
+
+    // Duplicate the OS descriptor without retaining a second writer reference.
+    let writer = owner
+        .open_writer(OpenWriterRequest::Resume(id.clone()))
+        .await?;
+    let inherited = writer.lease.duplicate_descriptor()?;
+    assert!(matches!(
+        competing.open_writer(OpenWriterRequest::Resume(id.clone())).await,
+        Err(StoreError::Busy(busy)) if busy == id
+    ));
+
+    // A successful close must allow an independent writer to acquire immediately.
+    writer.close().await?;
+    let resumed = competing.open_writer(OpenWriterRequest::Resume(id)).await?;
+    drop(inherited);
+    resumed.close().await?;
+    Ok(())
+}
+
 /// A second process can read the committed prefix and acquire only after release.
 #[tokio::test]
 async fn session_lock_survives_independent_processes() -> TestResult {
@@ -237,6 +268,9 @@ async fn cancelled_waiter_preserves_lease_and_exact_retry() -> TestResult {
     let mut writer = owner
         .open_writer(OpenWriterRequest::Resume(id.clone()))
         .await?;
+    // The last queued job must also explicitly unlock when the writer is dropped.
+    #[cfg(target_os = "linux")]
+    let inherited = writer.lease.duplicate_descriptor()?;
     let batch = RecordBatch::new(
         id.clone(),
         BatchId::fresh(),
@@ -270,6 +304,8 @@ async fn cancelled_waiter_preserves_lease_and_exact_retry() -> TestResult {
     let mut resumed = other
         .open_writer(OpenWriterRequest::Resume(id.clone()))
         .await?;
+    #[cfg(target_os = "linux")]
+    drop(inherited);
     assert_eq!(resumed.append_batch(&batch).await?, batch.receipt());
     assert_eq!(
         other.metadata(id).await?.last_sequence,

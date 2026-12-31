@@ -3,7 +3,9 @@
 //! cancel queued work. The thread exits after the last sender and queued job.
 //!
 //! Use a local file with a single canonical name and preserve its adjacent
-//! `.locks` directory while in use. Each writer owns one OS lock until close.
+//! `.locks` directory while in use. Closing a writer waits for queued appends
+//! and releases its session lock. Dropping the writer leaves the lock with
+//! any outstanding appends until the last one finishes.
 //!
 //! ```no_run
 //! use agent_oxide::persistence::{Session, sqlite::SqliteStore};
@@ -23,8 +25,8 @@ mod database;
 pub(crate) mod tests;
 
 use crate::{events::*, persistence::*};
-use database::{Database, DbResult};
-use std::{fs::File, path::Path, sync::Arc};
+use database::{Database, DbResult, SessionLease};
+use std::{path::Path, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
 /// Synchronous database access never escapes the worker.
@@ -126,7 +128,7 @@ pub struct SqliteWriter {
     /// Reject cross-session submissions.
     id: SessionId,
     /// Queued writes retain the lock even if their waiter disappears.
-    lease: Arc<File>,
+    lease: Arc<SessionLease>,
 }
 
 #[crate::async_trait]
@@ -185,11 +187,16 @@ impl SessionWriter for SqliteWriter {
             })
             .await
     }
+    /// Queue release after every accepted append, including cancelled waiters.
+    /// Return any unlock failure before acknowledging close to the caller.
     async fn close(self) -> Result<(), StoreError> {
-        // Queue a barrier behind any previously cancelled append.
         self.store
             .call("release writer", Some(self.id), move |_| {
-                drop(self.lease);
+                // FIFO execution leaves this job as the sole owner. If that
+                // invariant changes, keep the lock with the remaining owners.
+                let mut lease = Arc::try_unwrap(self.lease)
+                    .map_err(|_| StoreError::Invalid("SQLite lease still shared at close"))?;
+                lease.release()?;
                 Ok(())
             })
             .await

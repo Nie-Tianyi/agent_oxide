@@ -13,7 +13,7 @@ walk-through that builds the code step by step.
 
 ```toml
 [dependencies]
-agent_oxide = "0.10.0"
+agent_oxide = "0.11.0"
 # agent_oxide re-exports the procedural macros.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

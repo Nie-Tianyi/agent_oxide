@@ -9,7 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-agent_oxide = { version = "0.10.0", path = "../..", features = ["persistence-sqlite"] }
+agent_oxide = { version = "0.11.0", path = "../..", features = ["persistence-sqlite"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 serde = { workspace = true }

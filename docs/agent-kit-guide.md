@@ -25,7 +25,7 @@ Three runnable, end-to-end examples live in `examples/`
 
 ```toml
 [dependencies]
-agent_oxide = "0.10.0"
+agent_oxide = "0.11.0"
 # agent_oxide re-exports the procedural macros.
 tokio = { version = "1", features = ["full"] }
 ```

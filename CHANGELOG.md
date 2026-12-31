@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-31
+
+This release adds image input, a local session viewer and configurable
+execution limits. It requires Rust 1.100 or later.
+
+See the [0.10 to 0.11 migration guide](docs/migration-guide-0.10.0-to-0.11.0.md)
+for changes to tools, messages, session setup and async traits.
+
 ### Added
 
 - Standalone `session-viewer` workspace crate for browsing
@@ -48,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from `agent_oxide::persistence::sqlite` with `persistence-sqlite` enabled.
   Existing JSONL files and SQLite databases need no migration.
 
-- Raised the minimum supported Rust version from 1.88 to 1.100 for both
-  workspace crates. The edition remains 2024. Removed the Rust 1.88
+- **Breaking** Raised the minimum supported Rust version from 1.88 to 1.100
+  across the workspace. The edition remains 2024. Removed the Rust 1.88
   compatibility cap on `uuid` 1.x.
 
 - **Breaking** Add `#[agent_oxide::async_trait]` to implementations of
@@ -62,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent Kit selects one output format for prompting and parsing. Generic
   callers of `run_generation` need a `'static` output type for type identity.
 - Complete `BuildConfig` literals need a `policy` field or `..Default::default()`.
-  Exhaustive matches on `ContextError` must handle `PromptQueueFull`.
+  Exhaustive matches must handle `ContextError::PromptQueueFull` and
+  `ToolError::Observation`.
 - The sandbox enforces `max_steps_per_session` across runs. Each confirmed
   model response requesting tools consumes one step, including denied batches.
 - `SkillHook::new` restores session skills from saved messages on first use
@@ -639,7 +648,8 @@ Breaking changes above are documented with before/after code in
   (`collapsible_if`); no behavioral change.
 
 
-[Unreleased]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.7.0...v0.9.0
 [0.6.0]: https://github.com/Nie-Tianyi/agent_oxide/compare/v0.5.0...v0.6.0

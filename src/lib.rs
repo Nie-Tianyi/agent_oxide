@@ -9,7 +9,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! agent_oxide = "0.10.0"
+//! agent_oxide = "0.11.0"
 //! tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 //! ```
 //!

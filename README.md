@@ -15,7 +15,7 @@ Use Rust 1.100 or later. Add these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-agent_oxide = "0.10.0"
+agent_oxide = "0.11.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `DEEPSEEK_API` unset and run `cargo run --example feedback_agent` to check
 tool registration, argument schemas, and tool execution offline.
 
-## Image input (unreleased)
+## Image input
 
 Set `DEEPSEEK_API` and run `cargo run --example deepseek_vision -- chart.png`
 from this checkout. The [example](examples/deepseek_vision.rs) sends the
@@ -115,7 +115,7 @@ the default framework build or `cargo build --workspace` to include the viewer.
 | Set timeouts, limit concurrency, or add hooks | [Runtime guide](docs/runtime.md) |
 | Require approval for shell commands | [Sandbox guide](docs/sandbox-architecture.md) · [Full example](examples/full_stack_agent.rs) |
 | Edit context, replay a session, or measure token usage | [Sessions and observability](docs/sessions.md) |
-| Upgrade from 0.9 | [Migration guide](docs/migration-guide-0.9.0-to-0.10.0.md) |
+| Upgrade an existing application | [0.10 to 0.11](docs/migration-guide-0.10.0-to-0.11.0.md) · [0.9 to 0.10](docs/migration-guide-0.9.0-to-0.10.0.md) |
 | Follow one run through the source | [贡献者架构导读（中文）](docs/core-architecture.zh-CN.md) |
 
 [API reference](https://docs.rs/agent_oxide) · [Beginner guide](docs/beginner-developer-guide.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)

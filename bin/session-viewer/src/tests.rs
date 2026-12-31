@@ -393,13 +393,16 @@ async fn catalog_isolates_busy_files_corruption_and_single_file_scope() -> TestR
     let page = Source::directory(root.path()).page(None).await?;
     let entries = page["sessions"].as_array().ok_or("missing listing")?;
     assert_eq!(entries.len(), 3);
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|item| item["error"].is_string())
-            .count(),
-        2
-    );
+    // Both diagnostics are available even if the language changes after paging.
+    let failures: Vec<_> = entries
+        .iter()
+        .filter(|item| item["error"].is_string())
+        .collect();
+    assert_eq!(failures.len(), 2);
+    for failure in failures {
+        assert!(failure["error_en"].is_string());
+        assert!(!failure.to_string().contains("broken"));
+    }
     let single = Source::open(file(&id)).await?;
     assert_eq!(single.page(None).await?["sessions"][0]["id"], id.as_str());
     assert!(matches!(
@@ -439,6 +442,19 @@ async fn loopback_serves_bundled_views_and_rejects_cross_site_reads() -> TestRes
             .to_str()?
             .contains("default-src 'none'")
     );
+    // Preferences must initialize before the stylesheet can paint the page.
+    let html = page.text().await?;
+    let preferences = html.find("/i18n.js").ok_or("missing language bundle")?;
+    assert!(preferences < html.find("/viewer.css").ok_or("missing stylesheet")?);
+    let bundle = client
+        .get(format!("{url}/i18n.js"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        bundle.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
     assert_eq!(client.get(&api).send().await?.status(), 403);
     assert_eq!(
         get("").header("host", "example.com").send().await?.status(),
@@ -452,7 +468,13 @@ async fn loopback_serves_bundled_views_and_rejects_cross_site_reads() -> TestRes
             .status(),
         403
     );
-    assert_eq!(get("/not-a-uuid").send().await?.status(), 400);
+    // Each failure includes both safe messages without disclosing the input.
+    let invalid = get("/not-a-uuid").send().await?;
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(
+        invalid.json::<Value>().await?,
+        json!({"error": "标识符无效", "error_en": "Invalid identifier."})
+    );
     let path = format!("/{}", id.as_str());
     let history = get(&path)
         .send()

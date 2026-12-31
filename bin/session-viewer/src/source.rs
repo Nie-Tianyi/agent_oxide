@@ -44,42 +44,86 @@ pub(super) enum ViewerError {
 impl IntoResponse for ViewerError {
     /// Preserve actionable distinctions for clients without exposing internals.
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        let (status, body) = match self {
             Self::Store(error) => diagnostic(&error),
-            Self::InvalidId => (StatusCode::BAD_REQUEST, "标识符无效".into()),
-            Self::Missing => (StatusCode::NOT_FOUND, "找不到会话或运行记录".into()),
-            Self::Worker => (StatusCode::INTERNAL_SERVER_ERROR, "无法生成会话快照".into()),
+            Self::InvalidId => (
+                StatusCode::BAD_REQUEST,
+                error_body("标识符无效", "Invalid identifier."),
+            ),
+            Self::Missing => (
+                StatusCode::NOT_FOUND,
+                error_body("找不到会话或运行记录", "Session or run not found."),
+            ),
+            Self::Worker => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_body("无法生成会话快照", "Could not build the session snapshot."),
+            ),
         };
-        (status, Json(json!({"error":message}))).into_response()
+        (status, Json(body)).into_response()
     }
 }
 
+/// Preserve the original Chinese field and include its English translation
+/// so a language change does not require retrying a failed read.
+fn error_body(chinese: &str, english: &str) -> Value {
+    json!({"error": chinese, "error_en": english})
+}
+
 /// Explain safe recovery actions. Never stringify arbitrary driver errors.
-fn diagnostic(error: &StoreError) -> (StatusCode, String) {
+fn diagnostic(error: &StoreError) -> (StatusCode, Value) {
     match error {
-        StoreError::Busy(_) | StoreError::Transient(_) => {
-            (StatusCode::CONFLICT, "占用中，请在写入结束后刷新".into())
-        }
-        StoreError::Missing(_) => (StatusCode::NOT_FOUND, "会话已移除，请刷新列表".into()),
+        StoreError::Busy(_) | StoreError::Transient(_) => (
+            StatusCode::CONFLICT,
+            error_body(
+                "占用中，请在写入结束后刷新",
+                "Session busy. Refresh after writing finishes.",
+            ),
+        ),
+        StoreError::Missing(_) => (
+            StatusCode::NOT_FOUND,
+            error_body(
+                "会话已移除，请刷新列表",
+                "Session removed. Refresh the list.",
+            ),
+        ),
         StoreError::Corrupt(_, seq) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("记录 #{seq} 损坏或顺序异常"),
+            error_body(
+                &format!("记录 #{seq} 损坏或顺序异常"),
+                &format!("Record #{seq} is corrupt or out of order."),
+            ),
         ),
         StoreError::IncompleteTail(_, offset) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("文件尾行不完整，起始字节 {offset}"),
+            error_body(
+                &format!("文件尾行不完整，起始字节 {offset}"),
+                &format!("Incomplete final line starting at byte {offset}."),
+            ),
         ),
         StoreError::UnsupportedVersion(_, _, version) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("暂不支持记录版本 {version}"),
+            error_body(
+                &format!("暂不支持记录版本 {version}"),
+                &format!("Unsupported record version {version}."),
+            ),
         ),
-        StoreError::TooLarge { .. } => {
-            (StatusCode::UNPROCESSABLE_ENTITY, "记录超过大小限制".into())
-        }
-        StoreError::Invalid(_) => (StatusCode::BAD_REQUEST, "会话或分页位置无效，请刷新".into()),
+        StoreError::TooLarge { .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error_body("记录超过大小限制", "Record exceeds the size limit."),
+        ),
+        StoreError::Invalid(_) => (
+            StatusCode::BAD_REQUEST,
+            error_body(
+                "会话或分页位置无效，请刷新",
+                "Invalid session or page position. Refresh the list.",
+            ),
+        ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "读取失败，请检查文件格式和访问权限".into(),
+            error_body(
+                "读取失败，请检查文件格式和访问权限",
+                "Read failed. Check the file format and permissions.",
+            ),
         ),
     }
 }
@@ -148,7 +192,12 @@ impl Source {
                 for id in ids {
                     sessions.push(match store.metadata(id.clone()).await {
                         Ok(metadata) => summary(metadata),
-                        Err(error) => json!({"id":id.as_str(), "error":diagnostic(&error).1}),
+                        Err(error) => {
+                            // Share both safe messages with the full-session endpoint.
+                            let (_, mut item) = diagnostic(&error);
+                            item["id"] = json!(id.as_str());
+                            item
+                        }
                     });
                 }
                 ("JSONL", sessions, next)

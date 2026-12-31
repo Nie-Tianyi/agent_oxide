@@ -3,6 +3,10 @@
 // All icons are bundled. Session text is added through text nodes, except
 // for the server's filtered Markdown blocks.
 const paths = {
+  language: "M2 5h12M8 2v3M12 5C11 11 8 15 3 18M5 9c1 3 3 5 6 7M13 21l4.5-12L22 21M14.5 17h6",
+  system: "M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 17v4M8 21h8",
+  light: "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+  dark: "M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z",
   panel: "M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1M9 4v16",
   search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5",
   chat: "M21 15a3 3 0 0 1-3 3H9l-6 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3Z M8 9h8M8 13h5",
@@ -39,19 +43,126 @@ function icon(name) {
   return svg;
 }
 document.querySelectorAll("[data-icon]").forEach(node => node.prepend(icon(node.dataset.icon)));
+for (const [attribute, property] of Object.entries({
+  label: "textContent", title: "title", aria: "ariaLabel", placeholder: "placeholder",
+})) {
+  for (const node of document.querySelectorAll("[data-" + attribute + "]")) {
+    bind(node, property, label(node.dataset[attribute]));
+  }
+}
+
+function updatePreferences() {
+  for (const [id, value] of [["language", root.lang], ["theme", theme]]) {
+    const trigger = $(id);
+    trigger.value = value;
+    for (const option of $(id + "-menu").children) {
+      const selected = option.value === value;
+      option.setAttribute("aria-checked", String(selected));
+      if (selected) {
+        $(id + "-name").textContent = option.textContent;
+        // The visible name collapses to an icon in narrow windows.
+        trigger.ariaLabel = t(id) + " · " + option.textContent;
+      }
+    }
+  }
+  $("theme-icon").replaceChildren(icon(theme));
+}
+
+// Only one preference menu is open at a time. Moving focus through its
+// choices previews nothing until the user activates a button.
+let openPreference;
+function closePreference(restoreFocus) {
+  if (!openPreference) return;
+  const trigger = openPreference;
+  openPreference = null;
+  $(trigger.id + "-menu").hidden = true;
+  trigger.setAttribute("aria-expanded", "false");
+  if (restoreFocus) trigger.focus();
+}
+function dismissOutside(event) {
+  if (openPreference && !openPreference.parentElement.contains(event.target)) closePreference(false);
+}
+document.addEventListener("pointerdown", dismissOutside);
+document.addEventListener("focusin", dismissOutside);
+
+function setupPreference(id, choose) {
+  const trigger = $(id);
+  const menu = $(id + "-menu");
+  const options = [...menu.children];
+  function open(option) {
+    closePreference(false);
+    openPreference = trigger;
+    trigger.setAttribute("aria-expanded", "true");
+    menu.hidden = false;
+    option.focus();
+  }
+  trigger.onclick = () => {
+    if (menu.hidden) open(menu.querySelector('[aria-checked="true"]'));
+    else closePreference(true);
+  };
+  trigger.onkeydown = event => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    open(event.key === "ArrowDown" ? options[0] : options.at(-1));
+  };
+  menu.onkeydown = event => {
+    const index = options.indexOf(event.target);
+    let next;
+    switch (event.key) {
+      case "ArrowDown": next = (index + 1) % options.length; break;
+      case "ArrowUp": next = (index + options.length - 1) % options.length; break;
+      case "Home": next = 0; break;
+      case "End": next = options.length - 1; break;
+      // Let the browser continue tabbing from the trigger in either direction.
+      case "Tab": closePreference(true); return;
+      default: return;
+    }
+    event.preventDefault();
+    options[next].focus();
+  };
+  for (const option of options) {
+    const check = icon("succeeded");
+    check.classList.add("check");
+    option.append(check);
+    option.onclick = () => {
+      closePreference(true);
+      if (trigger.value === option.value) return;
+      choose(option.value);
+      savePreference(id, option.value);
+      updatePreferences();
+    };
+  }
+}
+setupPreference("language", value => {
+  root.lang = value;
+  translatePage();
+  // Localized fallback titles participate in search as well as display.
+  list();
+});
+setupPreference("theme", value => {
+  theme = value;
+  applyTheme();
+});
+updatePreferences();
 
 function el(tag, className, ...children) {
   const element = document.createElement(tag);
   if (className) element.className = className;
-  element.append(...children.filter(child => child != null));
+  for (const child of children) {
+    if (typeof child === "function") {
+      const text = document.createTextNode("");
+      bind(text, "nodeValue", child);
+      element.append(text);
+    } else if (child != null) element.append(child);
+  }
   return element;
 }
 const span = (cls, ...children) => el("span", cls, ...children);
 const div = (cls, ...children) => el("div", cls, ...children);
 function button(cls, title, action, ...children) {
   const node = el("button", cls, ...children);
-  node.title = title;
-  node.setAttribute("aria-label", title);
+  bind(node, "title", title);
+  bind(node, "ariaLabel", title);
   node.onclick = action;
   return node;
 }
@@ -67,27 +178,29 @@ function disclosure(cls, label, createBody) {
 let noticeTimer;
 function notify(text) {
   clearTimeout(noticeTimer);
-  $("notice").textContent = text;
+  bind($("notice"), "textContent", text);
   $("notice").hidden = false;
   noticeTimer = setTimeout(() => $("notice").hidden = true, 2200);
 }
 async function copy(text) {
   try {
     await navigator.clipboard.writeText(text);
-    notify("已复制");
+    notify(label("copied"));
   } catch {
-    notify("浏览器未允许复制，请手动选择文本");
+    notify(label("copyDenied"));
   }
 }
-const copyButton = text => button("icon-button copy", "复制", () => copy(text), icon("copy"));
-const format = number => number?.toLocaleString("zh-CN") ?? "未知";
+const copyButton = text => button("icon-button copy", label("copy"),
+  () => copy(typeof text === "function" ? text() : text), icon("copy"));
 const displayId = id => id.slice(0, 8) + "…" + id.slice(-4);
-const statusNames = {succeeded:"成功", failed:"失败", rejected:"已拒绝", unfinished:"未完成", cancelled:"已取消"};
-const roleNames = {user:"你", assistant:"Agent", tool:"工具", system:"系统提示词"};
-const failureNames = {request:"请求失败", stream:"流式响应失败", validation:"响应校验失败", cancelled:"已取消"};
-const opNames = {insert:"插入", replace:"替换", remove:"移除", remove_many:"批量移除", clear:"清空", move:"移动"};
+const joined = (...parts) => () => parts.map(part => typeof part === "function" ? part() : part).join(" · ");
+// Provider-defined finish reasons must remain visible verbatim.
+function enumLabel(prefix, value) {
+  const key = prefix + "_" + value;
+  return Object.hasOwn(messages, key) ? label(key) : value;
+}
 function status(state = "unfinished") {
-  return span("status " + state, icon(state), statusNames[state]);
+  return span("status " + state, icon(state), label(state));
 }
 function time(duration) {
   if (!duration) return "—";
@@ -97,7 +210,7 @@ function time(duration) {
 }
 function tokens(totals) {
   if (!totals.missing) return format(totals.total);
-  return totals.total ? format(totals.total) + " + 未知" : "未知";
+  return totals.total ? format(totals.total) + " + " + t("unknown") : t("unknown");
 }
 function pretty(text) {
   if (!text || !/^\s*[\[{]/.test(text)) return text;
@@ -117,11 +230,13 @@ function literal(raw) {
   const pre = el("pre", "literal", large ? raw.slice(0,1600) + "…" : pretty(raw));
   const area = div("code", pre, copyButton(raw));
   if (large) {
-    const expand = button("text-button expand", "展开或收起全文", () => {
+    const expand = el("button", "text-button expand");
+    bind(expand, "textContent", label("expand"));
+    expand.onclick = () => {
       const show = !area.classList.toggle("short");
       pre.textContent = show ? pretty(raw) : raw.slice(0,1600) + "…";
-      expand.textContent = show ? "收起全文" : "展开全文";
-    }, "展开全文");
+      bind(expand, "textContent", label(show ? "collapse" : "expand"));
+    };
     area.classList.add("short");
     area.append(expand);
   }
@@ -129,14 +244,14 @@ function literal(raw) {
 }
 function blockView(block) {
   if (block.image === "inline") {
-    return disclosure("fold", span("", icon("image"), "查看内联图片"), () => {
+    return disclosure("fold", span("", icon("image"), label("viewImage")), () => {
       const image = el("img");
-      image.alt = "内联图片";
+      bind(image, "alt", label("inlineImage"));
       if (/^data:image\/(png|jpeg|gif|webp);base64,/.test(block.data)) image.src = block.data;
       return image;
     });
   }
-  if (block.image) return div("muted attachment", icon("image"), block.image === "file" ? "文件引用" : "外部图片 · 未加载");
+  if (block.image) return div("muted attachment", icon("image"), label(block.image === "file" ? "fileImage" : "remoteImage"));
   if (!block.html) return block.text ? literal(block.text) : null;
   const body = div("markdown");
   body.innerHTML = block.html;
@@ -154,7 +269,7 @@ function blockView(block) {
 }
 function messageBody(message) {
   const body = div("body");
-  if (message.reasoning) body.append(disclosure("fold", span("", icon("thought"), "思考过程"), () => literal(message.reasoning)));
+  if (message.reasoning) body.append(disclosure("fold", span("", icon("thought"), label("reasoning")), () => literal(message.reasoning)));
   for (const block of message.blocks) {
     const node = blockView(block);
     if (node) body.append(node);
@@ -162,38 +277,40 @@ function messageBody(message) {
   if (message.calls) body.append(literal(JSON.stringify(message.calls, null, 2)));
   return body;
 }
-function transcript(message, label, model) {
+function messageText(message) {
+  return message.blocks.map(block => block.text ?? t("image")).join("");
+}
+function transcript(message, author, model) {
   const user = message.role === "user";
-  const text = message.blocks.map(block => block.text ?? "[图片]").join("");
   const head = div("author", span("avatar", icon(user ? "user" : "agent")),
-    el("strong", "", label || message.name || roleNames[message.role]),
-    model ? span("model", model) : null, text ? copyButton(text) : null);
+    el("strong", "", author || message.name || label("role_" + message.role)),
+    model ? span("model", model) : null, messageText(message) ? copyButton(() => messageText(message)) : null);
   return div("message " + message.role, head, messageBody(message));
 }
 function fieldList(pairs) {
   const list = el("dl");
   for (const [name, value] of pairs) {
-    if (value != null) list.append(el("dt","",name), el("dd","",value));
+    if (value != null) list.append(el("dt","",label(name)), el("dd","",value));
   }
   return list;
 }
-const heading = text => el("h3", "section-title", text);
+const heading = key => el("h3", "section-title", label(key));
 function toolDetails(call, committed, masked) {
   const execution = call.execution;
   const details = div("tool-details", fieldList([
-    ["调用 ID", call.id], ["状态", status(call.status)], ["批准执行", call.intent ? "#" + call.intent : "未记录"],
-    ["执行耗时", time(execution?.elapsed)], ["结果序号", call.seq], ["工具组提交", committed ? "#" + committed : "未提交"],
+    ["callId", call.id], ["status", status(call.status)], ["intent", call.intent ? "#" + call.intent : label("unrecorded")],
+    ["executionTime", time(execution?.elapsed)], ["resultSeq", call.seq], ["commit", committed ? "#" + committed : label("uncommitted")],
   ]));
   if (execution?.interventions?.length) {
-    details.append(heading("审批与交互"), literal(JSON.stringify(execution.interventions, null, 2)));
+    details.append(heading("interventions"), literal(JSON.stringify(execution.interventions, null, 2)));
   }
   const child = execution?.child;
-  if (child) details.append(heading("子任务"), fieldList([
-    ["Run ID", child.run_id], ["状态", status(child.succeeded ? "succeeded" : "failed")],
-    ["步骤", child.steps], ["模型尝试", child.attempts], ["Token", tokens(child.tokens)],
+  if (child) details.append(heading("child"), fieldList([
+    ["runId", child.run_id], ["status", status(child.succeeded ? "succeeded" : "failed")],
+    ["steps", child.steps], ["attempts", child.attempts], ["tokens", () => tokens(child.tokens)],
   ]));
-  details.append(heading("输入参数"), masked ? "已脱敏" : literal(call.args), heading("输出结果"),
-    call.result ? messageBody(call.result) : "尚无结果");
+  details.append(heading("args"), masked ? span("", label("masked")) : literal(call.args), heading("output"),
+    call.result ? messageBody(call.result) : span("", label("noResult")));
   return details;
 }
 function toolGroup(model) {
@@ -201,35 +318,36 @@ function toolGroup(model) {
   for (const call of model.tools) {
     const masked = snapshot.origin === "masked";
     const row = span("tool-summary", status(call.status), el("code","",call.name),
-      span("arg", masked ? "已脱敏" : call.args.slice(0, 120)), span("time", time(call.execution?.elapsed)));
+      span("arg", masked ? label("masked") : call.args.slice(0, 120)), span("time", time(call.execution?.elapsed)));
     group.append(disclosure("tool", row, () => toolDetails(call, model.committed, masked)));
   }
   return group;
 }
 function editDetails(edit) {
-  const area = div("changes", fieldList([["来源",edit.origin],["编辑前版本",edit.version],["记录序号",edit.seq]]));
+  const area = div("changes", fieldList([["origin",edit.origin],["version",edit.version],["sequence",edit.seq]]));
   for (const {op,message,...metadata} of edit.changes) {
-    area.append(heading(opNames[op]));
+    area.append(heading(op));
     if (Object.keys(metadata).length) area.append(literal(JSON.stringify(metadata,null,2)));
     if (message) area.append(messageBody(message));
   }
   return area;
 }
 function editRow(edit) {
-  return disclosure("fold edit", span("", icon("settings"), "上下文编辑 · " + edit.origin + " · " + edit.changes.length + " 项"), () => editDetails(edit));
+  return disclosure("fold edit", span("", icon("settings"),
+    joined(label("contextEdit"), edit.origin, label("changes", edit.changes.length))), () => editDetails(edit));
 }
 function metrics(run) {
-  return div("metrics", span("", icon("tree"), run.steps + " 步"),
-    span("", icon("tool"), run.tool_calls + " 次工具执行"),
-    span("", icon("tokens"), tokens(run.tokens) + " Token"));
+  return div("metrics", span("", icon("tree"), label("stepCount", run.steps)),
+    span("", icon("tool"), label("toolCount", run.tool_calls)),
+    span("", icon("tokens"), () => t("tokenCount", tokens(run.tokens))));
 }
 function conversation(run, number) {
   const section = el("article","turn");
-  section.append(div("run-label", "第 " + number + " 轮", status(run.status)));
+  section.append(div("run-label", label("run", number), status(run.status)));
   let agentBlock;
   for (const node of run.nodes) {
     if (node.kind === "input") {
-      section.append(transcript(node.message, node.hint ? "补充提示" : null));
+      section.append(transcript(node.message, node.hint ? label("hint") : null));
       agentBlock = null;
     }
     if (node.kind === "edit") {
@@ -238,13 +356,13 @@ function conversation(run, number) {
     }
     if (node.kind !== "model") continue;
     if (node.failure) {
-      section.append(button("failure", "定位失败的调用", () => switchTab("trace", run.id, node.seq),
+      section.append(button("failure", label("locateFailure"), () => switchTab("trace", run.id, node.seq),
         status(node.failure.stage === "cancelled" ? "cancelled" : "failed"),
-        failureNames[node.failure.stage] + " · 第 " + node.attempt + " 次尝试", icon("arrow")));
+        joined(label(node.failure.stage), label("attempt", node.attempt)), icon("arrow")));
       agentBlock = null;
     } else if (node.response) {
       if (!agentBlock || agentBlock.dataset.model !== node.model) {
-        agentBlock = transcript(node.response, "Agent", node.model);
+        agentBlock = transcript(node.response, label("role_assistant"), node.model);
         agentBlock.dataset.model = node.model;
         section.append(agentBlock);
       } else {
@@ -259,106 +377,112 @@ function conversation(run, number) {
       if (node.tools.length) agentBlock.append(toolGroup(node));
     }
   }
-  section.append(div("turn-end",metrics(run),button("text-button","查看本轮执行轨迹",
-    () => switchTab("trace",run.id), "查看轨迹",icon("arrow"))));
+  section.append(div("turn-end",metrics(run),button("text-button",label("viewTrace"),
+    () => switchTab("trace",run.id), label("viewTrace"),icon("arrow"))));
   return section;
 }
 
 function usageFields(usage) {
-  return [["输入 Token",format(usage?.prompt_tokens)],["输出 Token",format(usage?.completion_tokens)],["合计 Token",format(usage?.total_tokens)]];
+  const count = n => n == null ? label("unknown") : () => format(n);
+  return [["prompt", count(usage?.prompt_tokens)], ["completion", count(usage?.completion_tokens)], ["total", count(usage?.total_tokens)]];
 }
 function modelDetails(node) {
   const failure = node.failure;
   const area = div("model-details",fieldList([
-    ["模型",node.model],["调用序号",node.seq],["响应序号",node.end],["步骤",node.step],["尝试",node.attempt],
-    ["上下文版本",node.context_version],["消息数量",node.context_len],["工具定义",node.tool_count],
-    ["推理强度",node.effort],["生成上限",node.limit],["流式响应",node.streaming ? "是" : "否"],
-    ["耗时",time(failure?.elapsed ?? node.elapsed)],["结束原因",failure?.reason ?? node.reason],
-    ["失败阶段",failure?.stage],["计划退避",failure?.backoff ? time(failure.backoff) : null],
+    ["model",node.model],["callSeq",node.seq],["responseSeq",node.end],["stepNumber",node.step],["attemptNumber",node.attempt],
+    ["contextVersion",node.context_version],["messageCount",node.context_len],["toolDefinitions",node.tool_count],
+    ["effort",enumLabel("effort",node.effort)],["limit",node.limit],["streaming",label(node.streaming ? "yes" : "no")],
+    ["elapsed",time(failure?.elapsed ?? node.elapsed)],["reason",enumLabel("reason",failure?.reason ?? node.reason)],
+    ["failureStage",failure ? label(failure.stage) : null],["backoff",failure?.backoff ? time(failure.backoff) : null],
     ...usageFields(failure?.usage ?? node.usage),
   ]));
-  if (node.response) area.append(heading("模型回复"), messageBody(node.response));
+  if (node.response) area.append(heading("response"), messageBody(node.response));
   if (node.tools.length) area.append(toolGroup(node));
   return area;
 }
 function runDetails(run) {
   const area = div("",fieldList([
-    ["Run ID",run.id],["状态",status(run.status)],["步骤",run.steps],["模型尝试",run.attempts],
-    ["实际重试",run.retries],["请求工具",run.requests],["已执行",run.tool_calls],["已拒绝",run.rejected],
-    ["模型累计耗时",time(run.model_time)],["工具累计耗时",time(run.tool_time)],
+    ["runId",run.id],["status",status(run.status)],["steps",run.steps],["attempts",run.attempts],
+    ["retries",run.retries],["requests",run.requests],["executed",run.tool_calls],["rejected",run.rejected],
+    ["modelTime",time(run.model_time)],["toolTime",time(run.tool_time)],
   ]));
-  for (const [title,usage] of [["主模型",run.direct],["辅助模型",run.auxiliary],["子任务",run.children]]) {
-    area.append(heading(title),fieldList([
-      ["已知输入",format(usage.prompt)],["已知输出",format(usage.completion)],
-      ["缺失用量",usage.missing + " 次"],["合计 Token",tokens(usage)],
+  for (const key of ["direct", "auxiliary", "children"]) {
+    const usage = run[key];
+    area.append(heading(key),fieldList([
+      ["knownInput",() => format(usage.prompt)],["knownOutput",() => format(usage.completion)],
+      ["missingUsage",label("missingCount",usage.missing)],["total",() => tokens(usage)],
     ]));
   }
   return area;
 }
 function closeDetails() {
   $("inspector").hidden = true;
+  bind($("detail-title"), "textContent", "");
   $("details").replaceChildren();
   document.querySelector(".selected-node")?.classList.remove("selected-node");
 }
 function showDetails(row, title, body) {
   closeDetails();
   row.classList.add("selected-node");
-  $("detail-title").textContent = title;
+  bind($("detail-title"), "textContent", title);
   $("details").append(body);
   $("details").scrollTop = 0;
   $("inspector").hidden = false;
   row.scrollIntoView({block:"nearest"});
 }
 function traceRow(type, title, state, elapsed, detail, createBody) {
-  const row = button("trace-row", type + " · " + title,
-    () => showDetails(row, type + " · " + title, createBody()),
-    span("kind",type), span("node-title",title), span("extra",detail), state ? status(state) : null,
+  const description = joined(label(type), title);
+  const row = button("trace-row", description,
+    () => showDetails(row, description, createBody()),
+    span("kind",label(type)), span("node-title",title), span("extra",detail), state ? status(state) : null,
     span("time",elapsed ? time(elapsed) : ""),icon("chevron"));
   return row;
 }
 function trace(run, number) {
   const section = el("article","run");
-  const header = button("run-head", "查看第 " + number + " 轮统计",
-    () => showDetails(header,"Run #" + number, runDetails(run)),
-    el("strong","","Run #" + number),status(run.status), span("model",displayId(run.id)), icon("chevron"));
+  const header = button("run-head", label("runStats", number),
+    () => showDetails(header,label("run", number), runDetails(run)),
+    el("strong","",label("run", number)),status(run.status), span("model",displayId(run.id)), icon("chevron"));
   const info = metrics(run);
-  info.append(span("",icon("refresh"),run.attempts + " 次尝试 · " + run.retries + " 次重试"));
+  info.append(span("",icon("refresh"),joined(label("attemptCount", run.attempts), label("retryCount", run.retries))));
   section.append(header, info);
   let rows = div("rows");
   section.append(rows);
   for (const node of run.nodes) {
     if (node.kind === "step") {
       rows = div("rows");
-      const step = el("details","step",el("summary","",icon("chevron"),"Step " + node.step),rows);
+      const step = el("details","step",el("summary","",icon("chevron"),label("step", node.step)),rows);
       step.open = true;
       section.append(step);
     } else if (node.kind === "model") {
       const fail = node.failure;
       const state = fail ? (fail.stage === "cancelled" ? "cancelled" : "failed") : node.response ? "succeeded" : "unfinished";
-      const info = fail ? failureNames[fail.stage] : node.response ? format(node.usage?.total_tokens) + " Token" : "无响应记录";
-      const row = traceRow("LLM",node.model,state,fail?.elapsed ?? node.elapsed,
-        "尝试 " + node.attempt + " · " + info, () => modelDetails(node));
+      const info = fail ? label(fail.stage) : node.response
+        ? () => t("tokenCount", node.usage ? format(node.usage.total_tokens) : t("unknown"))
+        : label("noResponse");
+      const row = traceRow("modelCall",node.model,state,fail?.elapsed ?? node.elapsed,
+        joined(label("attempt", node.attempt), info), () => modelDetails(node));
       row.dataset.seq = node.seq;
       rows.append(row);
       // Trace follows completion sequence. Conversation retains request order.
       const ordered = [...node.tools].sort((a,b) => (a.seq ?? Infinity) - (b.seq ?? Infinity));
       for (const call of ordered) {
-        rows.append(traceRow("Tool",call.name,call.status || "unfinished",call.execution?.elapsed,
-          call.seq ? "#" + call.seq : "缺少结果",() => toolDetails(call,node.committed,snapshot.origin === "masked")));
+        rows.append(traceRow("role_tool",call.name,call.status || "unfinished",call.execution?.elapsed,
+          call.seq ? "#" + call.seq : label("missingResult"),() => toolDetails(call,node.committed,snapshot.origin === "masked")));
       }
     } else if (node.kind === "input") {
-      const title = node.message.blocks.map(block => block.text ?? "[图片]").join("").slice(0,90);
-      rows.append(traceRow(node.hint ? "Hint" : "Input",title,null,null,"#" + node.seq,() => messageBody(node.message)));
+      const title = () => messageText(node.message).slice(0,90);
+      rows.append(traceRow(node.hint ? "hint" : "input",title,null,null,"#" + node.seq,() => messageBody(node.message)));
     } else if (node.kind === "edit") {
-      rows.append(traceRow("Edit",node.origin,null,null,node.changes.length + " 项", () => editDetails(node)));
+      rows.append(traceRow("edit",node.origin,null,null,label("changes",node.changes.length), () => editDetails(node)));
     } else if (node.kind === "aux") {
       const call = node.call;
-      rows.append(traceRow("Hook",call.purpose,call.failed ? "failed" : "succeeded",call.elapsed,call.model,
-        () => fieldList([["模型",call.model],["用途",call.purpose],["耗时",time(call.elapsed)],
-          ["结束原因",call.reason],...usageFields(call.usage)])));
+      rows.append(traceRow("hook",call.purpose,call.failed ? "failed" : "succeeded",call.elapsed,call.model,
+        () => fieldList([["model",call.model],["purpose",call.purpose],["elapsed",time(call.elapsed)],
+          ["reason",enumLabel("reason",call.reason)],...usageFields(call.usage)])));
     }
   }
-  section.append(button("text-button back", "返回本轮对话",() => switchTab("chat",run.id),icon("chat"),"查看对话"));
+  section.append(button("text-button back", label("viewChat"),() => switchTab("chat",run.id),icon("chat"),label("viewChat")));
   return section;
 }
 
@@ -394,8 +518,8 @@ function render(id, seq) {
   if (!snapshot) return;
   const page = document.createDocumentFragment();
   if (snapshot.initial.length) {
-    page.append(disclosure("fold seed",span("",icon("settings"),"初始上下文",span("count",snapshot.initial.length)),
-      () => div("initial",...snapshot.initial.map(message => div("",heading(roleNames[message.role]),messageBody(message))))));
+    page.append(disclosure("fold seed",span("",icon("settings"),label("initial"),span("count",snapshot.initial.length)),
+      () => div("initial",...snapshot.initial.map(message => div("",heading("role_" + message.role),messageBody(message))))));
   }
   let number = 0;
   let target;
@@ -409,33 +533,36 @@ function render(id, seq) {
     page.append(article);
     if (entry.id === id) target = article;
   }
-  if (!number && !snapshot.entries.length) page.append(empty("暂无运行记录","此会话还没有保存模型调用。"));
-  $("summary").textContent = number + " 轮 · " + format(snapshot.through) + " 条记录";
+  if (!number && !snapshot.entries.length) page.append(empty(label("noRuns"),label("noCalls")));
+  bind($("summary"), "textContent", label("summary", number, snapshot.through));
   $("content").replaceChildren(page);
   $("scroll").scrollTop = 0;
   target?.scrollIntoView({block:"start"});
   if (seq != null) target?.querySelector('[data-seq="' + seq + '"]')?.click();
 }
 function titleFor(entry) {
-  if (entry.origin === "masked") return "已脱敏会话";
-  return entry.title?.trim() || "未命名会话";
+  if (entry.origin === "masked") return t("maskedSession");
+  return entry.title?.trim() || t("untitled");
+}
+function diagnostic(result) {
+  return () => (root.lang === "en" ? result.error_en : result.error) || t("readFailed");
 }
 function list() {
   const query = $("search").value.trim().toLowerCase();
   const matches = sessions.filter(item => (titleFor(item) + " " + item.id).toLowerCase().includes(query));
   $("count").textContent = matches.length;
   const entries = matches.map(item => {
-    const label = titleFor(item);
-    const row = button("session",label + " · " + item.id,() => {
+    const title = titleFor(item);
+    const row = button("session",title + " · " + item.id,() => {
       if (narrow.matches) sidebar(false);
       select(item);
     }, icon(item.error ? "unfinished" : "chat"),
-      span("caption",span("label",label),span(item.error ? "warning" : "uuid", item.error || displayId(item.id))));
+      span("caption",span("label",title),item.error ? span("warning", diagnostic(item)) : span("uuid", displayId(item.id))));
     if (item.id === current?.id) row.setAttribute("aria-current","true");
     return row;
   });
-  if (loadingCatalog) entries.push(div("hint","正在读取会话…"));
-  else if (!entries.length) entries.push(div("hint",query ? "没有匹配的会话" : "暂无会话"));
+  if (loadingCatalog) entries.push(div("hint",label("loadingSessions")));
+  else if (!entries.length) entries.push(div("hint",label(query ? "noMatches" : "noSessions")));
   $("sessions").replaceChildren(...entries);
 }
 async function get(path, signal) {
@@ -444,11 +571,15 @@ async function get(path, signal) {
     response = await fetch("/api/sessions" + path,{headers:{"X-Oxide-Viewer":"1"},signal,cache:"no-store"});
   } catch (error) {
     if (signal?.aborted) throw error;
-    throw new Error("连接已断开，请确认本地查看器仍在运行。");
+    throw new Error("disconnected", {cause: error});
   }
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "读取会话失败");
+  if (!response.ok) throw new Error("readFailed", {cause: result});
   return result;
+}
+function errorDescription(error) {
+  if (error.cause?.error) return diagnostic(error.cause);
+  return label(error.message === "disconnected" ? "disconnected" : "readFailed");
 }
 async function select(item, anchor) {
   sessionRequest?.abort();
@@ -457,13 +588,13 @@ async function select(item, anchor) {
   snapshot = null;
   closeDetails();
   list();
-  $("title").textContent = titleFor(item);
+  bind($("title"), "textContent", () => titleFor(item));
   $("identity").hidden = false;
   $("identity").replaceChildren(displayId(item.id),icon("copy"));
   $("identity").onclick = () => copy(item.id);
   $("masked").hidden = item.origin !== "masked";
-  $("summary").textContent = "";
-  $("content").replaceChildren(div("hint","正在读取记录…"));
+  bind($("summary"), "textContent", "");
+  $("content").replaceChildren(div("hint",label("loadingRecords")));
   try {
     const data = await get("/" + encodeURIComponent(item.id),request.signal);
     if (request.signal.aborted) return;
@@ -474,7 +605,7 @@ async function select(item, anchor) {
     list();
     render(anchor);
   } catch (error) {
-    if (!request.signal.aborted) $("content").replaceChildren(empty("无法查看此会话",error.message,"unfinished"));
+    if (!request.signal.aborted) $("content").replaceChildren(empty(label("sessionError"),errorDescription(error),"unfinished"));
   }
 }
 async function refresh() {
@@ -489,7 +620,7 @@ async function refresh() {
   try {
     do {
       const page = await get(next ? "?after=" + encodeURIComponent(next) : "");
-      $("format").textContent = page.format;
+      bind($("format"), "textContent", page.format);
       sessions.push(...page.sessions);
       next = page.next;
       list();
@@ -504,14 +635,14 @@ async function refresh() {
       sessionRequest?.abort();
       closeDetails();
       current = snapshot = null;
-      $("title").textContent = "会话查看器";
+      bind($("title"), "textContent", label("viewer"));
       $("identity").hidden = $("masked").hidden = true;
-      $("summary").textContent = "";
-      $("content").replaceChildren(empty("暂未发现会话","保存 Agent Oxide 会话后点击刷新，或启动时指定会话目录、JSONL 文件或 SQLite 数据库。","database"));
+      bind($("summary"), "textContent", "");
+      $("content").replaceChildren(empty(label("empty"),label("emptyHelp"),"database"));
     }
   } catch (error) {
-    if (snapshot) notify(error.message);
-    else $("content").replaceChildren(empty("无法读取会话列表",error.message,"unfinished"));
+    if (snapshot) notify(errorDescription(error));
+    else $("content").replaceChildren(empty(label("catalogError"),errorDescription(error),"unfinished"));
   } finally {
     loadingCatalog = false;
     $("refresh").disabled = false;
@@ -528,6 +659,10 @@ $("trace").onclick = () => switchTab("trace");
 narrow.onchange = () => document.body.classList.remove("hide-nav","show-nav");
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
+    if (openPreference) {
+      closePreference(true);
+      return;
+    }
     closeDetails();
     if (narrow.matches) sidebar(false);
   }

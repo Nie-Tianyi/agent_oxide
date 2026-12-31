@@ -74,6 +74,15 @@ fn router(source: Source, address: SocketAddr) -> Router {
             }),
         )
         .route(
+            "/i18n.js",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../assets/i18n.js"),
+                )
+            }),
+        )
+        .route(
             "/viewer.js",
             get(async || {
                 (

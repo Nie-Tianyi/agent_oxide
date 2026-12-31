@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Session Viewer · Agent Oxide</title>
+  <title data-label="pageTitle">Session Viewer · Agent Oxide</title>
   <link rel="icon" href="data:,">
+  <script src="/i18n.js"></script>
   <link rel="stylesheet" href="/viewer.css">
   <script defer src="/viewer.js"></script>
 </head>
 <body>
-  <aside id="sidebar" aria-label="会话列表">
+  <aside id="sidebar" data-aria="sessions">
     <div class="brand">
       <svg viewBox="0 0 36 36" aria-hidden="true" width="32" height="32">
         <path fill="#138572" d="m18 1 15 8.5v17L18 35 3 26.5v-17z"/>
@@ -17,41 +18,65 @@
         <path fill="#42b99c" d="m18 1 15 8.5L18 18 3 9.5z"/>
         <path fill="none" stroke="white" stroke-width="2.6" stroke-linejoin="round" d="m18 10 7 4v8l-7 4-7-4v-8z"/>
       </svg>
-      Session Viewer
-      <button id="close-nav" class="icon-button" data-icon="x" aria-label="关闭会话列表"></button>
+      <span data-label="viewer"></span>
+      <button id="close-nav" class="icon-button" data-icon="x" data-aria="closeNav"></button>
     </div>
     <label class="search">
       <span data-icon="search"></span>
-      <input id="search" type="search" placeholder="搜索会话标题或 ID" aria-label="搜索会话标题或 ID" autocomplete="off">
+      <input id="search" type="search" data-aria="search" data-placeholder="search" autocomplete="off">
       <kbd>/</kbd>
     </label>
-    <div class="nav-label">会话列表 <span id="count"></span></div>
-    <nav id="sessions" aria-label="选择会话"></nav>
-    <div class="source"><span data-icon="database"></span><strong id="format">本地会话</strong>
-      <span class="readonly"><span data-icon="lock"></span>只读</span>
+    <div class="nav-label"><span data-label="sessions"></span> <span id="count"></span></div>
+    <nav id="sessions" data-aria="chooseSession"></nav>
+    <div class="source"><span data-icon="database"></span><strong id="format" data-label="local"></strong>
+      <span class="readonly"><span data-icon="lock"></span><span data-label="readOnly"></span></span>
     </div>
   </aside>
-  <button id="shade" tabindex="-1" aria-label="收起会话列表"></button>
+  <button id="shade" tabindex="-1" data-aria="closeNav"></button>
   <main>
     <header>
       <div class="top">
-        <button id="nav" class="icon-button" data-icon="panel" aria-label="切换会话列表" title="切换会话列表"></button>
-        <h1 id="title">会话查看器</h1>
-        <button id="identity" class="button" hidden title="复制会话 ID"></button>
-        <span class="badge" id="masked" hidden>已脱敏</span>
-        <button class="button" id="refresh" data-icon="refresh" title="刷新会话">刷新</button>
+        <button id="nav" class="icon-button" data-icon="panel" data-aria="toggleNav" data-title="toggleNav"></button>
+        <h1 id="title" data-label="viewer"></h1>
+        <button id="identity" class="button" hidden data-title="copyId"></button>
+        <span class="badge" id="masked" hidden data-label="masked"></span>
+        <div class="actions">
+          <div class="preference">
+            <button class="button" id="language" data-title="language" data-icon="language"
+                    aria-haspopup="menu" aria-expanded="false" aria-controls="language-menu">
+              <span class="choice" id="language-name"></span>
+            </button>
+            <div class="preference-menu" id="language-menu" role="menu" data-aria="language" hidden>
+              <button role="menuitemradio" tabindex="-1" value="zh-CN" lang="zh-CN">中文</button>
+              <button role="menuitemradio" tabindex="-1" value="en" lang="en">English</button>
+            </div>
+          </div>
+          <div class="preference">
+            <button class="button" id="theme" data-title="theme"
+                    aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu">
+              <span id="theme-icon"></span>
+              <span class="choice" id="theme-name"></span>
+            </button>
+            <div class="preference-menu" id="theme-menu" role="menu" data-aria="theme" hidden>
+              <button role="menuitemradio" tabindex="-1" value="system" data-icon="system"><span data-label="system"></span></button>
+              <button role="menuitemradio" tabindex="-1" value="light" data-icon="light"><span data-label="light"></span></button>
+              <button role="menuitemradio" tabindex="-1" value="dark" data-icon="dark"><span data-label="dark"></span></button>
+            </div>
+          </div>
+          <button class="button" id="refresh" data-icon="refresh" data-aria="refreshSessions" data-title="refreshSessions"><span data-label="refresh"></span></button>
+        </div>
       </div>
       <div class="tabs">
-        <button id="chat" data-icon="chat" aria-pressed="true">对话</button>
-        <button id="trace" data-icon="tree" aria-pressed="false">执行轨迹</button>
+        <button id="chat" data-icon="chat" aria-pressed="true"><span data-label="chat"></span></button>
+        <button id="trace" data-icon="tree" aria-pressed="false"><span data-label="trace"></span></button>
         <span id="summary"></span>
       </div>
     </header>
     <div class="workspace">
       <div id="scroll"><div id="content" aria-live="polite"></div></div>
-      <aside id="inspector" hidden aria-label="节点详情">
+      <aside id="inspector" hidden data-aria="inspector">
         <div class="detail-head"><strong id="detail-title"></strong>
-          <button id="close-detail" data-icon="x" aria-label="关闭详情" class="icon-button"></button>
+          <button id="close-detail" data-icon="x" data-aria="closeDetails" class="icon-button"></button>
         </div>
         <div id="details"></div>
       </aside>

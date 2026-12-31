@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   local JSONL and SQLite sessions in conversation and execution trace views.
   Includes read-only store constructors and paginated JSONL ID discovery
   so busy or damaged files can be reported individually.
+  The viewer supports English and Simplified Chinese, with light, dark
+  and system themes. Both menus mark the active choice and support keyboard
+  navigation. The browser remembers preferences per viewer address.
 
 - `BlockingTool` and `AsyncTool` share registration, per-call progress via
   `ToolContext::progress` and a single result. Use `#[tool(..., mode = "async")]`

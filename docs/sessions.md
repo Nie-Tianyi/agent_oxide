@@ -206,22 +206,31 @@ cargo run -p session-viewer -- ./sessions.db
 
 For repeated use, install with
 `cargo install --path bin/session-viewer --locked`
-and run `session-viewer [path]`. The binary includes the Chinese-language
+and run `session-viewer [path]`. The binary includes the English and Chinese
 web interface and the SQLite driver. No API key, model, Node.js or external
 assets are required. Stop the server with Ctrl+C.
+
+Use the controls in the upper right to choose **English** or **中文** and
+**System**, **Light** or **Dark**. The viewer starts in Simplified Chinese
+for Chinese browser locales and English otherwise. **System** follows the
+operating system's color scheme. Switching languages keeps the current
+session and open details in place and leaves recorded content unchanged.
+The browser saves these preferences for the current address when local
+storage is available. A new port after a restart gets its own preferences.
 
 - Press `/` to search session titles and IDs. A JSONL file must keep its
   canonical lowercase UUID filename. A database must carry the Agent Oxide
   application ID and a supported schema. Missing explicit paths fail on startup.
-- **对话** shows messages in the original history. Expand the initial context,
+- **Conversation** (对话) shows the original messages. Expand the initial context,
   reasoning, edits and tool rows on demand. Inline images require a click.
   Remote image URLs and provider file handles appear as placeholders.
-- **执行轨迹** groups each run by step and model attempt. Click a row for
+- **Trace** (执行轨迹) groups each run by step and model attempt. Click a row for
   details or the run heading for usage split by main model, hooks and children.
   Conversation tools use request order. Trace results use completion order.
   Elapsed values belong to individual calls. A missing sample remains unknown.
-- **查看轨迹** and **查看对话** jump to the same run. Both tabs share a fixed
-  snapshot of the selected session. **刷新** reloads it and the catalog.
+- **View trace** (查看轨迹) and **View conversation** (查看对话) jump to the same
+  run. Both tabs share a fixed snapshot of the selected session. **Refresh**
+  (刷新) reloads it and the catalog.
   The viewer loads the full selected history into memory, including folded
   output. Masked archives retain their stored placeholders.
 
